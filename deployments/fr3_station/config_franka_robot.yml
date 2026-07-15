@@ -1,0 +1,102 @@
+# Single FR3. Section format (key->dict-with-robot_ip) is what follower.launch.py
+# detects as a robot entry; one entry = single arm.
+FR3:
+  namespace: "fr3"
+  robot_ip: "172.16.0.2"
+  arm_id: "fr3"
+  mock_hardware: false
+  load_gripper: false          # Robotiq is a separate container, not the Franka Hand
+
+  controller_names:
+    - safe_gravity_compensation_controller  # THE gravity-comp / ready-state controller (safety_scale 0.2 -> repellers armed)
+    - joint_follower_controller
+    - cartesian_impedance_controller   # DROID-faithful task-space path (opt-in; policy output_mode=cartesian_pose)
+
+  # The franka-vr node publishes absolute joint positions here for the 1 kHz follower
+  # (cartesian VR delta -> in-node mujoco IK -> joint positions). Renamed from the legacy
+  # GELLO topic for clarity; resolves to /fr3/follower/vr/joint_states.
+  target_topic_name: "follower/vr/joint_states"
+
+  activate_controller: false   # controller-coordinator manages activation (UI teleop/start -> get_ready
+                               # -> READY/gravity-comp, start_syncing -> OPERATING/joint_follower).
+                               # Re-enabled now that the cpuset fix (isolated cores) stops the RT-starvation
+                               # that previously made the coordinator drop teleop.
+  sync_after_activation: true  # MotionGenerator syncs to first target on activate
+
+  # DROID HybridJointImpedanceControl gains (matched to droid/config/fr3/franka_hardware.yaml).
+  # The controller computes Kp = Jᵀ·Kx·J + Kq and Kd = Jᵀ·Kxd·J + Kqd each cycle:
+  #   - cartesian_stiffness/damping (Kx/Kxd) are the dominant task-space impedance,
+  #   - k_gains/d_gains (Kq/Kqd) are the small joint null-space terms.
+  # These REPLACE the old pure-joint k=[240..]/d=[20..]; with the hybrid law those would
+  # be far too stiff. Do not interpret k_gains here as standalone joint stiffness.
+  k_alpha: 0.99  # accepted by the controller for compatibility; damping now uses raw dq like DROID
+  # DROID/polymetis production evaluates the hybrid impedance Jacobian at
+  # panda_hand_tcp = flange + 0.1034 m along the flange z-axis (robot_model=
+  # franka_panda_tcp, ee_link_name=panda_hand_tcp), Pinocchio LOCAL_WORLD_ALIGNED
+  # (base-frame/world-aligned, same family as libfranka's zeroJacobian). No
+  # libfranka Frame enum lands exactly there: kEndEffector sits at this rig's
+  # Desk F_T_EE = flange + 0.174 m, kJoint7 at flange - 0.107 m. "tcp" queries
+  # the Jacobian at kFlange and applies the explicit tcp_z_offset correction in
+  # the controller (see joint_follower_controller.cpp parseJacobianFrame /
+  # calculateTauDGains_) -- this is the exact-parity setting, not an alias for
+  # any single libfranka Frame enum.
+  jacobian_frame: "tcp"
+  tcp_z_offset: 0.1034  # flange -> panda_hand_tcp offset [m] along flange +z
+  # Commanded-torque low-pass cutoff [Hz]. DROID ran libfranka's 100 Hz torque LPF;
+  # franka_hardware's effort path applies NO LPF (its low_pass_filter members serve only the
+  # position/cartesian paths) but DOES torque-rate-limit by default (kMaxTorqueRate, hardcoded
+  # torque_command_rate_limiter_active_{true} in robot.hpp:333, no param). So this single LPF
+  # + that limiter == DROID's one control_loop.cpp pass exactly. Do NOT add another
+  # torque-domain limiter in the controller — that WOULD double-apply. >=1000 disables (A/B).
+  torque_lpf_cutoff_hz: 100.0
+  # DROID/Polymetis clamps callback torques before libfranka LPF/rate limiting.
+  enable_torque_clamp: true
+  torque_limits: [86.0, 86.0, 86.0, 86.0, 11.5, 11.5, 11.5]
+  k_gains: [40.0, 30.0, 50.0, 25.0, 35.0, 25.0, 10.0]   # DROID default_Kq  (joint null-space)
+  d_gains: [4.0, 6.0, 5.0, 5.0, 3.0, 2.0, 1.0]           # DROID default_Kqd (joint null-space)
+  # NOTE: 400 came from droid/config/fr3/franka_hardware.yaml, which is orphaned (never
+  # loaded). DROID's actual runtime value is polymetis conf default_Kx = 750 (verified in
+  # a resolved hydra run log). Kq/Kqd/Kxd are identical in both files.
+  cartesian_stiffness: [750.0, 750.0, 750.0, 15.0, 15.0, 15.0]  # DROID runtime default_Kx
+  cartesian_damping:   [37.0, 37.0, 37.0, 2.0, 2.0, 2.0]        # DROID default_Kxd
+
+  # Client-side safety controller (DROID/polymetis parity). polymetis runs this at
+  # 1 kHz in franka_panda_client.cpp checkStateLimits(): a repulsive spring near a
+  # cartesian workspace box, joint position limits, and joint velocity limits,
+  # ADDED to the impedance torque before the torque clamp/LPF above. Labs lacked
+  # this layer entirely (no z-floor cushion, no j7 velocity damper/position
+  # spring) -- confirmed active in DROID production and the likely explanation for
+  # labs' table-crash reflexes and wrist instability. Values below are the DROID
+  # production defaults (polymetis/conf/robot_client/franka_hardware.yaml,
+  # limits: lines 39-83, safety_controller: lines 91-100).
+  safety_controller_active: true
+  cartesian_pos_upper: [1.0, 0.4, 1.0]
+  cartesian_pos_lower: [0.1, -0.4, -0.05]
+  # Deviation from DROID: joint 6 uses FR3 limits (hard stops [0.4398, 4.6216]
+  # inset 0.1 rad), not DROID's PANDA values [0.08, 3.65] -- on FR3 the PANDA
+  # upper bound trips the repeller at legal wrist poses and the lower bound sits
+  # outside the hard stop (no protection). Matches safe_gravity_compensation.
+  joint_pos_upper: [2.80, 1.66, 2.80, -0.17, 2.80, 4.52, 2.80]
+  joint_pos_lower: [-2.80, -1.66, -2.80, -2.97, -2.80, 0.54, -2.80]
+  joint_vel_safety_limit: [2.075, 2.075, 2.075, 2.075, 2.51, 2.51, 2.51]
+  safety_margin_cartesian_pos: 0.05
+  safety_margin_joint_pos: 0.2
+  safety_margin_joint_vel: 0.5
+  safety_stiffness_cartesian_pos: 200.0
+  safety_stiffness_joint_pos: 50.0
+  safety_stiffness_joint_vel: 20.0
+
+  # Franka home (matches the DROID reset pose family).
+  reset_position:
+    - 0.0
+    - -0.7853981633974483   # -pi/4
+    - 0.0
+    - -2.356194490192345    # -3*pi/4
+    - 0.0
+    - 1.5707963267948966    # pi/2
+    - 0.7853981633974483    # pi/4
+
+  upper_torque_thresholds_acceleration: [40.0, 40.0, 40.0, 40.0, 40.0, 40.0, 40.0]
+  upper_torque_thresholds_nominal:      [40.0, 40.0, 40.0, 40.0, 40.0, 40.0, 40.0]
+  upper_force_thresholds_acceleration:  [40.0, 40.0, 40.0, 40.0, 40.0, 40.0]
+  upper_force_thresholds_nominal:       [40.0, 40.0, 40.0, 40.0, 40.0, 40.0]

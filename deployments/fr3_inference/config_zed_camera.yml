@@ -1,0 +1,56 @@
+define: &common_camera_parameters
+  general:
+      pub_resolution: NATIVE       # DROID ft5: publish the full grab (1280x720) so obs_builder
+      pub_downscale_factor: 4.0    #   DOWNscales to 480x640 like the original DROID runs
+      grab_resolution: HD720       #   (not an upscale from 320x180)
+      pub_frame_rate: 30.0
+  video:
+      publish_rgb: true
+      publish_left_right: false   # DROID/openpi uses the left RGB only
+      publish_raw: false
+      publish_gray: false
+      publish_stereo: false
+  depth:
+      depth_mode: 'NONE'          # disable depth: save bandwidth + GPU for the 3-cam load
+      publish_depth_map: false
+      publish_point_cloud: false
+      publish_depth_info: false
+      publish_disparity: false
+  pos_tracking:
+      pos_tracking_enabled: false
+      publish_tf: false
+      publish_map_tf: false
+  sensors:
+      publish_imu: false
+      publish_imu_raw: false
+      publish_cam_imu_transf: false
+      publish_mag: false
+      publish_baro: false
+      publish_temp: false
+  mapping:
+      mapping_enabled: false
+  region_of_interest:
+      publish_roi_mask: false
+
+# Three ZED views: 2 exterior + 1 wrist. Topics become
+# /<camera_name>/zed_node/rgb/image_rect_color (see config_station.yml).
+# Serials auto-detected from the connected cameras' USB HID interfaces (= ZED SDK
+# serial numbers). Confirm against the SDK once the container runs (the wrapper logs
+# the serial it opens). exterior_1/exterior_2 are interchangeable — swap if the
+# physical left/right placement is reversed.
+zed-cameras:
+  - ros2_launch_args:
+      camera_name: exterior_1
+      camera_model: zed2i
+      serial_number: '31535196'
+    <<: *common_camera_parameters
+  - ros2_launch_args:
+      camera_name: exterior_2
+      camera_model: zed2i
+      serial_number: '38759518'
+    <<: *common_camera_parameters
+  - ros2_launch_args:
+      camera_name: wrist
+      camera_model: zedm
+      serial_number: '14147769'
+    <<: *common_camera_parameters

@@ -6,7 +6,7 @@ LEFT:
   load_gripper: false
 
   controller_names:
-    - gravity_compensation_controller
+    - safe_gravity_compensation_controller  # THE gravity-comp / ready-state controller (safety_scale 0.2 -> repellers armed)
     - joint_follower_controller
 
   target_topic_name: "follower/gello/joint_states"
@@ -84,7 +84,7 @@ RIGHT:
   load_gripper: false
 
   controller_names:
-    - gravity_compensation_controller
+    - safe_gravity_compensation_controller  # THE gravity-comp / ready-state controller (safety_scale 0.2 -> repellers armed)
     - joint_follower_controller
 
   target_topic_name: "follower/gello/joint_states"

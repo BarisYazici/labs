@@ -1,0 +1,7 @@
+FR3:
+  namespace: "fr3"
+  # Our owned ready-state controller. Repelling torques scale with safety_scale
+  # (follower_controllers.yaml, currently 0.2 -> repellers armed; 0.0 would be
+  # bit-identical to stock gravity comp).
+  ready_controller: "safe_gravity_compensation_controller"
+  operating_controller: "joint_follower_controller"

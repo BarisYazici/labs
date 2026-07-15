@@ -1,0 +1,58 @@
+version: '3'
+
+vars:
+  SERVICES:
+    - ros-py-base
+    - franka-ros2
+    - franka-policy
+    - franka-robot
+    - controller-coordinator
+    - robotiq-gripper
+    - zed-camera
+  # SINGLE SOURCE of the compose profile set for this deployment.
+  PROFILES: robot,cameras,policy
+  OTHER_DEPLOYMENT: fr3_station
+
+tasks:
+  build:
+    desc: "Build images for the inference stack (BUILD_TARGET=prod for production)"
+    cmds:
+      - for: {var: SERVICES}
+        cmd: task -d ../../ build SERVICE={{.ITEM}} BUILD_TARGET=${BUILD_TARGET:-dev} NO_CACHE=${NO_CACHE:-0}
+
+  _preflight:
+    internal: true
+    preconditions:
+      - sh: '[ -z "$(docker ps -q --filter label=com.docker.compose.project={{.OTHER_DEPLOYMENT}})" ]'
+        msg: "{{.OTHER_DEPLOYMENT}} is running and shares the physical robot. Run 'task stop' (repo root) first."
+      - sh: '[ "$(sysctl -n kernel.sched_rt_runtime_us)" = "-1" ]'
+        msg: "RT throttling still enabled. Apply host tuning first: sudo ../common/host_rt_tune.sh"
+      - sh: 'grep -q performance /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor'
+        msg: "cpufreq governor is not 'performance'. Apply host tuning first: sudo ../common/host_rt_tune.sh"
+
+  start:
+    desc: Start the inference stack with docker compose
+    deps: [_preflight]
+    cmds:
+      - COMPOSE_PROFILES={{.PROFILES}} docker compose up -d
+
+  stop:
+    desc: Stop the inference stack
+    cmds:
+      - docker compose down
+
+  restart:
+    desc: "Restart the inference stack (all, or one container with SERVICE=name)"
+    cmds:
+      - |
+        if [[ -n "{{.SERVICE}}" ]]; then
+          docker restart {{.SERVICE}}
+        else
+          task stop
+          task start
+        fi
+
+  logs:
+    desc: "Show container logs (usage: task logs [SERVICE=name])"
+    cmds:
+      - docker compose logs -f {{.SERVICE}}

@@ -62,6 +62,27 @@ The following services are available for deployment. Core services are always re
 
 ## Available Deployments
 
+### fr3_station / fr3_inference
+
+Single-FR3 lab rig, split into two deployments that share the physical robot
+but are never run together: [`fr3_station`](fr3_station/README.md) (VR teleop
++ data collection pipeline) and [`fr3_inference`](fr3_inference/README.md)
+(remote ACT policy inference, robot+cameras+policy only, no data pipeline).
+Shared files (`cyclonedds.xml`, `host_rt_tune.sh`) live in `deployments/common/`.
+Mutual exclusion is enforced by the `task start-vr` / `task start-inference`
+RT preflight (repo root); `task stop` (no args) stops both.
+
+**Which one do you want?** Recording new teleop demonstrations or running the
+data collection pipeline -> `fr3_station`. Running a trained policy
+autonomously against the remote GPU inference server, no data pipeline ->
+`fr3_inference`. They cannot run at the same time (same physical robot, same
+control topic).
+
+From the repo root: `task start-vr` (alias `task vr`) starts `fr3_station`,
+`task start-inference` (alias `task inference`) starts `fr3_inference`, and
+`task stop` (no args) stops **both**. See each deployment's README for its
+Quickstart.
+
 ### example_station
 
 Reference implementation demonstrating a dual-arm Franka bimanual setup with multiple cameras and teleoperation modalities, specifically tailored to the Franka Vision and Manipulation Kit.

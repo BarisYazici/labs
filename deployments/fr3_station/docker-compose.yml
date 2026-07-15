@@ -1,0 +1,246 @@
+# fr3_station: single FR3 + Robotiq 2F-85 + 3 ZED, VR (Quest) teleop.
+# ROS 2 Jazzy. Middleware is switchable via RMW_IMPLEMENTATION (default CycloneDDS):
+#   - First bring-up: CycloneDDS (all images already ship it; lowest risk).
+#   - Zenoh (follow-on): set RMW_IMPLEMENTATION=rmw_zenoh_cpp in .env AND start the
+#     `zenoh` profile (`docker compose --profile zenoh up`) so the zenoh-router runs.
+#     Requires rmw_zenoh in every image (franka-robot/franka-vr already have it; add
+#     ros-*-rmw-zenoh-cpp to the other labs images first).
+# franka_ros2 runs kIgnore on a non-RT kernel; franka-robot is best-effort RT tuned
+# (cpuset + SYS_NICE + ulimits) and the host should run ../common/host_rt_tune.sh first
+# (enforced by 'task start-vr' preflight).
+name: fr3_station
+
+x-ros-environment: &common-ros-env
+  ROS_DOMAIN_ID: 58   # isolated domain (was 100) to avoid cross-talk with others on the lab network
+  RMW_IMPLEMENTATION: ${RMW_IMPLEMENTATION:-rmw_cyclonedds_cpp}
+  CYCLONEDDS_URI: file:///workspace/cyclonedds.xml
+
+x-app-environment: &common-app-env
+  LOG_LEVEL: INFO
+
+# Common host-networked service scaffolding (privileged ROS 2 nodes on the host bus).
+x-host-service: &host-service
+  network_mode: host
+  restart: unless-stopped
+  stop_signal: SIGINT
+  privileged: true
+  ipc: host
+  pid: host
+  stdin_open: true
+  tty: true
+
+# Shared volume mounts (anchored scalars — YAML cannot merge list items via <<).
+x-localtime-volume: &localtime-mount /etc/localtime:/etc/localtime:ro
+x-cyclonedds-volume: &cyclonedds-mount ../common/cyclonedds.xml:/workspace/cyclonedds.xml:ro
+
+services:
+  # --- middleware: Zenoh router. Only starts under the `zenoh` profile; unused on DDS. ----
+  zenoh-router:
+    image: registry.localhost/labs/zenoh-router:latest
+    container_name: zenoh-router
+    profiles: ["zenoh"]
+    network_mode: host
+    restart: unless-stopped
+    stop_signal: SIGINT
+    environment:
+      ROS_DOMAIN_ID: 58
+      RMW_IMPLEMENTATION: rmw_zenoh_cpp
+
+  # --- pipeline ---------------------------------------------------------------
+  data-collection:
+    image: registry.localhost/labs/data-collection:latest
+    container_name: data-collection
+    <<: *host-service
+    volumes:
+      - /dev:/dev
+      - /tmp/.X11-unix:/tmp/.X11-unix:rw
+      - *localtime-mount
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - /tmp/.docker.xauth:/tmp/.docker.xauth:rw
+      - ./config_station.yml:/workspace/config_station.yml
+      - ./config_tasks.yml:/workspace/config_tasks.yml
+      - ./config_data_collection.yml:/workspace/config_data_collection.yml
+      - *cyclonedds-mount
+      - ${DATA_ROOT:-../../data}:/workspace/data
+    environment:
+      <<: [*common-ros-env, *common-app-env]
+      XAUTHORITY: /tmp/.docker.xauth
+      DISPLAY: ${DISPLAY}
+      TERM: ${TERM}
+      QT_X11_NO_MITSHM: 1
+      TF_CPP_MIN_LOG_LEVEL: 1
+      # Optional remote policy-inference endpoint; consumed by the `remote`
+      # target in config_data_collection.yml (empty -> target skipped).
+      GPU_INFER_ENDPOINT: ${GPU_INFER_ENDPOINT:-}
+
+  data-recorder:
+    image: registry.localhost/labs/data-recorder:latest
+    container_name: data-recorder
+    <<: *host-service
+    shm_size: '1gb'
+    volumes:
+      - *localtime-mount
+      - *cyclonedds-mount
+      - ${DATA_ROOT:-../../data}:/workspace/data
+      - ./config_data_recorder.yml:/workspace/config_data_recorder.yml
+    environment:
+      <<: [*common-ros-env, *common-app-env]
+      DISPLAY: ${DISPLAY}
+
+  data-processor:
+    image: registry.localhost/labs/data-processor:latest
+    container_name: data-processor
+    network_mode: host
+    restart: unless-stopped
+    privileged: true
+    stdin_open: true
+    tty: true
+    environment:
+      <<: *common-app-env
+    volumes:
+      - /etc/localtime:/etc/localtime:ro
+      - ${DATA_ROOT:-../../data}:/workspace/data
+      - ./config_data_processor.yml:/workspace/config_data_processor.yml
+
+  data-collection-ui:
+    image: registry.localhost/labs/data-collection-ui:latest
+    container_name: data-collection-ui
+    restart: unless-stopped
+    network_mode: host
+    volumes:
+      - ./config_data_collection.yml:/workspace/config_data_collection.yml
+
+  # --- input: VR (Quest) teleop. Profile `teleop` — MUTUALLY EXCLUSIVE with `policy`.
+  franka-vr:
+    image: registry.localhost/labs/franka-vr:latest
+    container_name: franka-vr
+    profiles: ["teleop"]
+    <<: *host-service            # includes privileged (Quest USB/adb)
+    shm_size: '1gb'
+    volumes:
+      - /dev:/dev               # Quest adb passthrough
+      - *localtime-mount
+      - *cyclonedds-mount
+      - ./config_vr.yml:/workspace/config_vr.yml
+      # Persist Quest adb authorization across container recreates: present the
+      # host's already-authorized adb key (the headset has "always allow" set for
+      # it) so the in-container adb is trusted without re-prompting on the headset.
+      - ${HOME}/.android/adbkey:/root/.android/adbkey:ro
+      - ${HOME}/.android/adbkey.pub:/root/.android/adbkey.pub:ro
+    environment:
+      <<: [*common-ros-env, *common-app-env]
+      # ZENOH_ROUTER_CONFIG_URI: /workspace/zenoh_router_config.json5  # used only under zenoh
+      # OCULUS_READER_IP: 192.168.x.x   # set for Wi-Fi adb instead of USB
+
+  # --- actuators --------------------------------------------------------------
+  franka-robot:
+    image: registry.localhost/labs/franka-robot:latest
+    container_name: franka-robot
+    profiles: ["robot"]
+    <<: *host-service
+    volumes:
+      - /tmp/.X11-unix:/tmp/.X11-unix
+      - *cyclonedds-mount
+      - ./config_franka_robot.yml:/workspace/config_franka_robot.yml
+    environment:
+      <<: [*common-ros-env, *common-app-env]
+      COLLISION_SCALE: '1.5'
+      CONTROLLER_TYPE: ${CONTROLLER_TYPE:-joint}
+    # Best-effort RT (non-RT kernel): pin to dedicated cores + allow SCHED_FIFO.
+    # Cores MUST match the kernel's isolcpus/nohz_full set (currently 6,7,14,15);
+    # was "2-7" which leaked the 1 kHz thread onto non-isolated cores 2-5 and
+    # tripped communication_constraints_violation under host load.
+    cpuset: "6,7,14,15"
+    cap_add:
+      - SYS_NICE
+    ulimits:
+      rtprio: 99
+      rttime: -1
+      memlock: 8428281856
+
+  controller-coordinator:
+    image: registry.localhost/labs/controller-coordinator:latest
+    container_name: controller-coordinator
+    profiles: ["robot"]
+    <<: *host-service
+    shm_size: '1gb'
+    volumes:
+      - /dev:/dev
+      - /tmp/.X11-unix:/tmp/.X11-unix:rw
+      - *localtime-mount
+      - *cyclonedds-mount
+      - ./config_controller_coordinator.yml:/workspace/config_controller_coordinator.yml
+    environment:
+      <<: [*common-ros-env, *common-app-env]
+      XAUTHORITY: /tmp/.docker.xauth
+      DISPLAY: ${DISPLAY}
+      TERM: ${TERM}
+      QT_X11_NO_MITSHM: 1
+      TF_CPP_MIN_LOG_LEVEL: 1
+
+  robotiq-gripper:
+    image: registry.localhost/labs/robotiq-gripper:latest
+    container_name: robotiq-gripper
+    profiles: ["robot"]
+    <<: *host-service
+    volumes:
+      - /dev:/dev
+      - /tmp/.X11-unix:/tmp/.X11-unix
+      - *cyclonedds-mount
+      - ./config_robotiq_gripper.yml:/workspace/config_robotiq_gripper.yml
+    environment:
+      <<: [*common-ros-env, *common-app-env]
+      FAKE_HARDWARE: false
+
+  # --- sensors: one ZED container launches all cameras in config_zed_camera.yml
+  zed-camera:
+    image: registry.localhost/labs/zed-camera:latest
+    container_name: zed-camera
+    profiles: ["cameras"]
+    <<: *host-service
+    environment:
+      <<: [*common-ros-env, *common-app-env]
+      DISPLAY: ${DISPLAY}
+    volumes:
+      - /tmp/.X11-unix:/tmp/.X11-unix
+      - /usr/local/zed/resources:/usr/local/zed/resources
+      - *localtime-mount
+      - /tmp/.docker.xauth:/tmp/.docker.xauth:rw
+      - *cyclonedds-mount
+      - ./config_zed_camera.yml:/workspace/config_zed_camera.yml
+    runtime: nvidia
+
+  # --- persistence ------------------------------------------------------------
+  migrate:
+    image: registry.localhost/labs/migrate:latest
+    container_name: migrate
+    network_mode: host
+    depends_on:
+      - postgres
+    stdin_open: true
+    tty: true
+    environment:
+      DATABASE_URL: 'postgres://postgres:postgres@localhost:5433/labs?sslmode=disable'
+    volumes:
+      - /etc/localtime:/etc/localtime:ro
+
+  postgres:
+    image: postgres:18rc1
+    container_name: postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_DB: ${POSTGRES_DB:-labs}
+    ports:
+      - '5433:5432'
+    volumes:
+      - labs_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U $${POSTGRES_USER:-postgres}']
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  labs_postgres_data:

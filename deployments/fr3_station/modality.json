@@ -1,0 +1,20 @@
+{
+  "state": {
+    "cartesian_position": {"start": 0, "end": 6},
+    "gripper_position": {"start": 6, "end": 7},
+    "joint_position": {"start": 7, "end": 14},
+    "external_wrench": {"start": 14, "end": 20}
+  },
+  "action": {
+    "cartesian_position": {"start": 0, "end": 6},
+    "gripper_position": {"start": 6, "end": 7}
+  },
+  "video": {
+    "exterior_image_1_left": {"original_key": "observation.images.exterior_1"},
+    "exterior_image_2_left": {"original_key": "observation.images.exterior_2"},
+    "wrist_image_left": {"original_key": "observation.images.wrist"}
+  },
+  "annotation": {
+    "human.action.task_description": {"original_key": "task_index"}
+  }
+}

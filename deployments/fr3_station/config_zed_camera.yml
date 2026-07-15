@@ -1,0 +1,75 @@
+define: &common_camera_parameters
+  general:
+      pub_resolution: CUSTOM       # RECORDING: publish 640x360 (grab HD720 / 2.0).
+      pub_downscale_factor: 2.0    # NOTE: the DROID-ft5 INFERENCE deployment overrides this to
+      grab_resolution: HD720       #   NATIVE (obs_builder downscales); that split lands in Phase 3.
+      pub_frame_rate: 30.0
+  video:
+      publish_rgb: true
+      publish_left_right: false   # DROID/openpi uses the left RGB only
+      publish_raw: false
+      publish_gray: false
+      publish_stereo: false
+  depth:
+      depth_mode: 'NONE'          # disable depth: save bandwidth + GPU for the 3-cam load
+      publish_depth_map: false
+      publish_point_cloud: false
+      publish_depth_info: false
+      publish_disparity: false
+  pos_tracking:
+      pos_tracking_enabled: false
+      publish_tf: false
+      publish_map_tf: false
+  sensors:
+      publish_imu: false
+      publish_imu_raw: false
+      publish_cam_imu_transf: false
+      publish_mag: false
+      publish_baro: false
+      publish_temp: false
+  mapping:
+      mapping_enabled: false
+  region_of_interest:
+      publish_roi_mask: false
+  # H.264 capture path: the recorder subscribes to the wrapper's ffmpeg image_transport
+  # topic (.../image_rect_color/ffmpeg) so it stores compressed H.264 packets instead of
+  # raw bgra8 (~40x smaller MCAPs).
+  # image_transport's ffmpeg plugin (v3.x) declares its encoder params under the PER-TOPIC
+  # prefix `zed_node.rgb.image_rect_color.ffmpeg.*` (schema: encoder / bit_rate /
+  # encoder_av_options / gop_size), NOT the legacy `ffmpeg_image_transport.*` namespace.
+  # With the wrong namespace NONE of the params applied, so bit_rate stayed at the plugin's
+  # -1 sentinel and libx264's avcodec_open2 failed ("Generic error in an external library").
+  # We publish rgb only (publish_left_right/raw/gray = false), so only rgb needs params.
+  # max_b_frames defaults to 0 -> 1 packet == 1 frame (decode order == capture order), which
+  # keeps the data-processor's packet-copy and dataset-builder's capture-time alignment exact.
+  zed_node:
+    rgb:
+      image_rect_color:
+        ffmpeg:
+            encoder: 'libx264'
+            bit_rate: 4194304                              # ~4 Mbit/s per 640x360 stream; the -1 default breaks avcodec_open2
+            gop_size: 15                                   # keyframe ~every 0.5s @30fps: bounds frames lost to mid-GOP recording start
+            encoder_av_options: 'preset:ultrafast,tune:zerolatency'  # low CPU for 3 cams + no lookahead (in-order packets)
+
+# Three ZED views: 2 exterior + 1 wrist. Topics become
+# /<camera_name>/zed_node/rgb/image_rect_color (see config_station.yml).
+# Serials auto-detected from the connected cameras' USB HID interfaces (= ZED SDK
+# serial numbers). Confirm against the SDK once the container runs (the wrapper logs
+# the serial it opens). exterior_1/exterior_2 are interchangeable — swap if the
+# physical left/right placement is reversed.
+zed-cameras:
+  - ros2_launch_args:
+      camera_name: exterior_1
+      camera_model: zed2i
+      serial_number: '31535196'
+    <<: *common_camera_parameters
+  - ros2_launch_args:
+      camera_name: exterior_2
+      camera_model: zed2i
+      serial_number: '38759518'
+    <<: *common_camera_parameters
+  - ros2_launch_args:
+      camera_name: wrist
+      camera_model: zedm
+      serial_number: '14147769'
+    <<: *common_camera_parameters

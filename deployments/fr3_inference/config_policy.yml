@@ -1,0 +1,78 @@
+# franka-policy remote ACT inference config (fr3_inference defaults).
+# Mounted to /workspace/config_policy.yml; copied to the package share dir by
+# entrypoint.sh and loaded as a ROS 2 parameter file by main.launch.py. Uses the
+# `/**` wildcard node key so the params load regardless of the node's namespace
+# (the node runs under /fr3, FQN /fr3/franka_policy — a `franka_policy:` key would
+# NOT match a namespaced node and would silently fall back to defaults).
+/**:
+  ros__parameters:
+    namespace: fr3
+    control_hz: 15.0
+    # ${GPU_INFER_ENDPOINT} is NOT expanded by the ROS param loader; the node
+    # runs os.path.expandvars() on it at startup (compose sets the env var).
+    endpoint: ${GPU_INFER_ENDPOINT}      # e.g. ws://<your-gpu-host>:8765; `fake` = in-process transport
+    task: "pick up the object"
+    # DROID-faithful temporal-ensembling cadence: the node maps `per_step` to
+    # refill_threshold 1.0, re-inferring on every 15 Hz tick. LATENCY CAVEAT: the
+    # GPU server must sustain a < 1/control_hz round-trip or the buffer underruns
+    # and the tick HOLDs (republishes measured q) until the next chunk lands. Set
+    # `chunked_async` to re-infer only below refill_threshold (lower load, but a
+    # chunk-boundary discontinuity on each refill).
+    cadence: per_step                     # per_step (default) | chunked_async
+    refill_threshold: 0.5                 # chunked_async only: re-infer below this fraction
+    jpeg_quality: 95                     # match droid collection (camera_server q=95)
+    # ft5 (DROID) trained at 480x640; ZED reverted to NATIVE (config_zed_camera.yml)
+    # so obs_builder DOWNscales 1280x720 -> 480x640 exactly as the original DROID runs
+    # (not an upscale from 320x180, which would blur the frames vs training).
+    image_size: [480, 640]               # H, W (ft5 DROID training res; ZED NATIVE downscales to this)
+    # Policy state/action layout. The first deployed checkpoint
+    # (act_wrench_dagger_ft4) is the rot6d dagger model: state/action =
+    # [xyz(3), rot6d(6), gripper(1)] = 10-dim, wrap-free rotation. Set to
+    # `euler` for the legacy 7-dim [xyz, rpy, gripper] checkpoints instead.
+    # 2026-07-07: switched back to rot6d to run the DROID act_wrench_dagger_ft5
+    # checkpoint (10-dim [xyz, rot6d(6), grip], 10-dim rot6d action -> IK).
+    # DROID setup: the act_wrench_dagger_ft5 checkpoint = rot6d 10-dim
+    # [xyz(3), rot6d(6), grip(1)], wrap-free rotation -> cartesian IK path.
+    action_space: rot6d                   # rot6d | euler
+    # Per-step joint-delta clamp (rad) for the policy IK. 0.13 * 15Hz ~= 1.95
+    # rad/s, under droid's polymetis joint_vel cap (2.075) and the FR3 hard
+    # limit (~2.6). The stock VR 0.2 (=3.0 rad/s) trips the joint_velocity_violation
+    # reflex because labs lacks polymetis's limit_rate/safety layer. 0.13 is the
+    # droid-faithful value for the ft5 checkpoint; raise cautiously if too slow.
+    max_joint_delta: 0.13
+    # This Robotiq rig needs invert=true (same as config_vr.yml): the policy's
+    # gripper action is 0=open..1=closed and the width-percent client is inverted
+    # on this hardware. Shipping false drives the gripper backwards.
+    gripper_invert: true
+    # Per-tick gripper-delta clamp (fraction of full travel, policy convention
+    # 0=open..1=closed). Matches DROID's max_gripper_delta=0.25/step so the
+    # commanded gripper is RATED instead of jumping to the absolute target each
+    # tick (a full open<->close ramps over ~4 ticks). Applied before gripper_invert.
+    gripper_max_delta: 0.25
+    # Node output interface. `joint_target` (default): mujoco IK -> absolute joint
+    # targets to the joint_follower_controller (existing behavior). `cartesian_pose`:
+    # skip the arm IK and publish the absolute EE pose (PoseStamped) on
+    # policy/target_pose for the new cartesian_impedance_controller (DROID-faithful
+    # path). Gripper is unchanged (rated + inverted Float32) in both modes.
+    output_mode: joint_target             # joint_target (default) | cartesian_pose
+    # World-Z scene calibration (meters), added to the commanded target position
+    # (positive raises the commanded pose). NOT a frame fix (POLICY_EE_SITE /
+    # wrist_tcp_site handles that) -- this compensates for the physical table
+    # height differing slightly from the training scene. Measured 2026-07-02:
+    # hardware testing showed a residual ~1cm over-descent (the gripper presses
+    # into the table, Robotiq deflecting to claw mode).
+    ee_z_offset: 0.01
+    # Image-staleness gate. Incident 2026-07-03: a ZED camera died and was
+    # rebooted ~90 min later while inference kept running -- the node only
+    # checked that a frame had EVER arrived for each role, never how OLD the
+    # latest one was, so the policy silently ran on a frozen frame paired with
+    # live proprio the whole time. Now _build_observation holds (same as a
+    # buffer underrun) whenever any role's latest frame exceeds this age.
+    # 0.5s = 15 frames missed at the nominal 30fps ZED rate -- generous enough
+    # to ride out normal jitter / a dropped BEST_EFFORT sample, tight enough to
+    # catch a genuinely dead camera fast. Set <= 0 to disable (bring-up only).
+    max_image_age_s: 0.5
+    camera_topics:
+      wrist: /wrist/zed_node/rgb/image_rect_color
+      exterior_1: /exterior_1/zed_node/rgb/image_rect_color
+      exterior_2: /exterior_2/zed_node/rgb/image_rect_color

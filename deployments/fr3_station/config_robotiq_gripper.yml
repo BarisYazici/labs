@@ -1,0 +1,5 @@
+# Robotiq 2F-85 over RS-485 (FTDI 0403:6015, behind the Dell WD19S dock).
+# Auto-detected by-id path (stable across reboots; -> /dev/ttyUSB0).
+FR3:
+  com_port: '/dev/serial/by-id/usb-FTDI_USB_TO_RS-485_DAAL90NC-if00-port0'
+  namespace: 'fr3/follower/gripper'

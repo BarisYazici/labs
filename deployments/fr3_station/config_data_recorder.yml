@@ -1,0 +1,37 @@
+url: "0.0.0.0:3002"
+output_path: "/workspace/data/raw_episodes"
+ros_topics:
+  - '/parameter_events'
+  - '/rosout'
+  - '/tf'
+  - '/tf_static'
+  # --- Observation: robot state ---
+  # current_pose (geometry_msgs/PoseStamped, measured EE pose) is the DROID
+  # cartesian_position[6] state; header-stamped so the clock-sync guard covers it.
+  # measured_joint_states -> 7 and gripper joint_states -> 1 are extras after the
+  # DROID subset. external_wrench (WrenchStamped) -> 6 is added to observation.state
+  # via config_station ROBOT_OBSERVER. external_joint_torques is recorded raw here
+  # for force tasks but is NOT yet in observation.state (no builder handler for its
+  # message type -- verify before relying on it in the dataset).
+  - '/fr3/franka_robot_state_broadcaster/current_pose'
+  - '/fr3/franka_robot_state_broadcaster/measured_joint_states'
+  - '/fr3/follower/gripper/joint_states'
+  - '/fr3/franka_robot_state_broadcaster/external_wrench_in_stiffness_frame'
+  - '/fr3/franka_robot_state_broadcaster/external_joint_torques'
+  # --- Action (teleop follower_topics) ---
+  - '/fr3/follower/vr/cartesian_pose'                                   # DROID cartesian_position[6]
+  - '/fr3/follower/gripper/gripper_client/target_gripper_width_percent' # gripper[1]
+  # KEPT for backward compat / DROID saves every action space; published directly by
+  # the VR node (bridge no longer mirrors jv). Ignored by the exporter (not in the manifest).
+  - '/fr3/leader/vr/joint_velocity'
+  # --- Observation: cameras (ZED) ---
+  # Record the ZED wrapper's already-H.264-encoded image_transport topic
+  # (ffmpeg_image_transport_msgs/FFMPEGPacket) instead of raw bgra8 sensor_msgs/Image.
+  # This shrinks the raw MCAP ~40x (~80MB/s of raw pixels -> a few MB/s of H.264).
+  # The data-processor packet-copies these into .../rgb/compressed_video (no re-encode);
+  # the dataset-builder decodes that exactly as before. Recording the typed FFMPEGPacket
+  # requires ros-jazzy-ffmpeg-image-transport-msgs in the data-recorder image, and the ZED
+  # ffmpeg publisher must run with tune:zerolatency (see config_zed_camera.yml).
+  - '/exterior_1/zed_node/rgb/image_rect_color/ffmpeg'
+  - '/exterior_2/zed_node/rgb/image_rect_color/ffmpeg'
+  - '/wrist/zed_node/rgb/image_rect_color/ffmpeg'
