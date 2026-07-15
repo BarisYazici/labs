@@ -1,0 +1,14 @@
+services:
+  zenoh-router:
+    build:
+      context: .
+      dockerfile: zenoh-router.dockerfile
+    image: zenoh-router:${ROS_DISTRIBUTION:-jazzy}
+    network_mode: host
+    stop_signal: SIGINT
+    environment:
+      - RMW_IMPLEMENTATION=rmw_zenoh_cpp
+      # Optional explicit router config; defaults are fine for single-host.
+      # - ZENOH_ROUTER_CONFIG_URI=/zenoh_router_config.json5
+    # volumes:
+    #   - ../../deployments/fr3_station/zenoh_router_config.json5:/zenoh_router_config.json5

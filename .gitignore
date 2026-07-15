@@ -228,8 +228,25 @@ data/*
 # Deployments folders
 deployments/*
 !deployments/example_station
+!deployments/fr3_station
+!deployments/fr3_inference
+!deployments/common
 
 # Custom
 tmp
 *.db
 *.tar
+services/input/franka-vr/TODO.md
+
+# Library packages don't pin a lockfile; deployable services do (their images
+# need reproducible builds). franka_ik consumers pin it via their own uv.lock.
+services/libs/*/uv.lock
+
+# Local-only artifacts pulled from the tracked repo (impl plans and machine-specific glue)
+.local-only/
+
+# Internal design/handoff docs we added -- keep local, out of the public repo
+/docs/design/
+/docs/franka-policy/
+# Generated docs-site build output
+docs-site/site/

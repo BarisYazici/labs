@@ -6,6 +6,12 @@ includes:
   install:
     dir: .
     taskfile: Taskfile.install.yml
+  station:
+    dir: deployments/fr3_station
+    taskfile: deployments/fr3_station/Taskfile.yml
+  inference:
+    dir: deployments/fr3_inference
+    taskfile: deployments/fr3_inference/Taskfile.yml
 
 vars:
   PRETTIER_VERSION: 3.6.2
@@ -30,6 +36,14 @@ tasks:
       - |
         echo "Available services:"
         find services -name "docker-compose.yml" -type f | grep -v "third_party" | xargs -I{} dirname {} | xargs -I{} basename {} | sort
+
+  lerobot-export:
+    desc: "Convert raw episodes -> ONE LeRobot dataset, synchronised (usage: task lerobot-export DATASET=name [INPUT=..] [DEPLOYMENT=..] [FPS=20] [LIMIT=0])"
+    preconditions:
+      - sh: '[ -n "{{.DATASET}}" ]'
+        msg: "DATASET is required. Usage: task lerobot-export DATASET=name"
+    cmds:
+      - bash scripts/lerobot_export.sh DATASET={{.DATASET}} INPUT={{.INPUT}} OUTPUT={{.OUTPUT}} DEPLOYMENT={{.DEPLOYMENT}} FPS={{.FPS}} LIMIT={{.LIMIT}}
 
   build:
     desc: "Build service container (usage: task build SERVICE=name)"
@@ -65,20 +79,30 @@ tasks:
         cd "$SERVICE_PATH"
         docker compose up -d
 
+  start-vr:
+    desc: "Start fr3_station (VR teleop + data collection); refuses to run while fr3_inference is up"
+    aliases: [vr]
+    cmds:
+      - task: station:start-prod
+
+  start-inference:
+    desc: "Start fr3_inference (remote ACT policy); refuses to run while fr3_station is up"
+    aliases: [inference]
+    cmds:
+      - task: inference:start
+
   stop:
-    desc: "Stop service container (usage: task stop SERVICE=name)"
-    preconditions:
-      - sh: '[ -n "{{.SERVICE}}" ]'
-        msg: "SERVICE is required. Usage: task stop SERVICE=name"
+    desc: "Stop a service (SERVICE=name) or, with no SERVICE, stop BOTH robot deployments"
     cmds:
       - |
-        SERVICE_PATH=$(find services -type d -name "{{.SERVICE}}" 2>/dev/null | head -1)
-        if [ -z "$SERVICE_PATH" ]; then
-          echo "Error: Service not found: {{.SERVICE}}" >&2
-          exit 1
+        if [ -n "{{.SERVICE}}" ]; then
+          SERVICE_PATH=$(find services -type d -name "{{.SERVICE}}" 2>/dev/null | head -1)
+          if [ -z "$SERVICE_PATH" ]; then echo "Error: Service not found: {{.SERVICE}}" >&2; exit 1; fi
+          cd "$SERVICE_PATH" && docker compose down
+        else
+          docker compose -p fr3_station down --remove-orphans
+          docker compose -p fr3_inference down --remove-orphans
         fi
-        cd "$SERVICE_PATH"
-        docker compose down
 
   restart:
     desc: "Restart service container (usage: task restart SERVICE=name)"

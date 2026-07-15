@@ -129,6 +129,12 @@ Please refer to the [Deployments README.md](deployments/README.md) for further i
 
 Kindly note that most individual services also contain `README.md` files for service-specific development guidelines.
 
+> **Single-FR3 lab rig?** If you're bringing up the `fr3_station` (VR teleop +
+> data collection) or `fr3_inference` (remote ACT policy) deployment, skip
+> ahead to their step-by-step Quickstarts:
+> [`deployments/fr3_station/README.md`](deployments/fr3_station/README.md#quickstart-fresh-machine) /
+> [`deployments/fr3_inference/README.md`](deployments/fr3_inference/README.md#quickstart-fresh-machine).
+
 #### Running & Managing the Stack
 
 Manage all services from a deployment directory (e.g. `deployments/example_station/`):

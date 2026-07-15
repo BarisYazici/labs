@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "franka_ik"
+version = "0.1.0"
+description = "Shared ROS-free Franka IK: stock-faithful QP solver, teleop mapper, FR3 MJCF model."
+requires-python = ">=3.10"
+dependencies = ["numpy<2", "scipy", "mujoco"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+franka_ik = ["assets/franka/*.xml"]
