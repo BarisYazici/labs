@@ -1,0 +1,22 @@
+# GPU inference server deps (tested on an RTX 6000 Ada, py3.12).
+#
+# THIS PINNED SET IS THE PROVEN STANDALONE ENV (the `--standalone` path of
+# setup_env.sh). It is ONLY needed when the shared lerobot venv is unavailable.
+# The DEFAULT, faster bootstrap LAYERS the shared, read-only venv
+# (/opt/venvs/lerobot) onto a dedicated venv and installs just
+# `websockets` — see setup_env.sh and README.md. Do NOT install this file into
+# the shared venv; confine all writes to $INSTALL_ROOT.
+#
+# torch MUST come from the cu128 index (RTX 6000 Ada / CUDA 12.8). Install it via:
+#   pip install --index-url https://download.pytorch.org/whl/cu128 torch==2.10.0
+# then `pip install -r requirements.txt` for the rest. setup_env.sh does this.
+
+# --- wire transport (new; replaces the old zerorpc) ---
+websockets
+
+# --- policy stack (proven versions on the layered shared env) ---
+torch==2.10.0                       # from the cu128 index (see above)
+lerobot==0.5.1                      # ACTPolicy + make_pre_post_processors + predict_action
+numpy==2.2.6
+opencv-python-headless==4.13.0.92   # cv2.imdecode — must match training's encode/decode
+msgpack==1.2.0

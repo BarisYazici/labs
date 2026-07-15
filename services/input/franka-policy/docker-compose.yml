@@ -1,0 +1,23 @@
+services:
+  franka-policy:
+    build:
+      # Context is services/ so the shared franka_ik package (services/libs/franka_ik)
+      # is reachable; the dockerfile installs it as a proper package (no more
+      # cross-service source COPY / PYTHONPATH glue onto franka-vr).
+      context: ../..
+      dockerfile: input/franka-policy/franka-policy.dockerfile
+      target: ${BUILD_TARGET:-dev}
+    image: ${DOCKER_REGISTRY:-registry.localhost}/labs/franka-policy:${DOCKER_TAG:-latest}
+    network_mode: host          # ROS 2 / DDS loopback + websocket to the GPU server
+    ipc: host
+    pid: host
+    stop_signal: SIGINT
+    environment:
+      - ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-58}
+      # CycloneDDS by default; flip to rmw_zenoh_cpp for the Zenoh follow-on.
+      - RMW_IMPLEMENTATION=${RMW_IMPLEMENTATION:-rmw_cyclonedds_cpp}
+      # - ZENOH_ROUTER_CONFIG_URI=/workspace/zenoh_router_config.json5  # used only under zenoh
+      # Remote ACT inference server (websocket+msgpack); see config_policy.yml endpoint.
+      - GPU_INFER_ENDPOINT=${GPU_INFER_ENDPOINT:-fake}
+    volumes:
+      - ./config_policy.yml:/workspace/config_policy.yml

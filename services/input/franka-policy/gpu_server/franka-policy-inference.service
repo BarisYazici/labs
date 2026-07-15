@@ -1,0 +1,44 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# franka-policy-inference.service — OPTIONAL systemd unit TEMPLATE.
+#
+# For surviving reboots instead of tmux (./run.sh). This is a TEMPLATE: all paths
+# assume ~/franka_policy on the GPU host. Adjust User= and paths to your box.
+#
+# ── Install as a SYSTEM unit (survives logout; needs sudo) ──────────────────
+#   sudo cp franka-policy-inference.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now franka-policy-inference
+#   journalctl -u franka-policy-inference -f        # per-predict latency logs
+#
+# ── OR install as a USER unit (no sudo; needs `loginctl enable-linger <user>`) ─
+#   mkdir -p ~/.config/systemd/user
+#   cp franka-policy-inference.service ~/.config/systemd/user/
+#   # then DELETE the `User=` line below (a user unit already runs as you)
+#   systemctl --user daemon-reload
+#   loginctl enable-linger <user>     # keep it running after logout
+#   systemctl --user enable --now franka-policy-inference
+#   journalctl --user -u franka-policy-inference -f
+#
+# NOTE: stop tmux first — only ONE server may bind :8765 (./run.sh stop).
+# Point --ckpt at your lerobot pretrained_model directory.
+# ─────────────────────────────────────────────────────────────────────────────
+[Unit]
+Description=franka-policy ACT remote inference server (websocket+msgpack)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=<user>
+WorkingDirectory=/home/<user>/franka_policy/gpu_server
+ExecStart=/home/<user>/venvs/franka_policy/bin/python \
+  /home/<user>/franka_policy/gpu_server/franka_policy_server.py \
+  --ckpt /home/<user>/checkpoints/pretrained_model \
+  --bind tcp://0.0.0.0:8765 \
+  --chunk 1
+Restart=on-failure
+RestartSec=3
+# Logs go to the journal (journalctl -u franka-policy-inference -f).
+
+[Install]
+WantedBy=multi-user.target
