@@ -1,0 +1,27 @@
+/* Minimal brand tweaks for the LABS docs site (black Franka mark). */
+
+/* Constrain the header logo to a sensible size. */
+.md-header__button.md-logo img {
+  height: 1.6rem;
+  width: auto;
+}
+
+/* Match the nav-side logo sizing too. */
+.md-nav__title .md-logo img {
+  height: 1.6rem;
+  width: auto;
+}
+
+/* Subtle accent: tint the top header a touch darker than pure black. */
+.md-header {
+  background-color: #0d0d0d;
+}
+
+/* Keep link/accent color consistent with the indigo accent in mkdocs.yml. */
+.md-typeset a {
+  color: #3f51b5;
+}
+
+.md-typeset a:hover {
+  color: #5c6bc0;
+}

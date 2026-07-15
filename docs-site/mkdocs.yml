@@ -1,0 +1,61 @@
+site_name: LABS — FR3 VR Teleoperation Setup
+site_description: Follow-along setup guide for the LABS Franka FR3 VR teleoperation system
+site_url: https://barisyazici.github.io/labs/   # TODO: confirm final GitHub Pages repo/URL
+docs_dir: docs
+
+theme:
+  name: material
+  logo: assets/franka-logo.svg
+  favicon: assets/franka-logo.svg
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: black
+      accent: indigo
+      toggle:
+        icon: material/weather-night
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: black
+      accent: indigo
+      toggle:
+        icon: material/weather-sunny
+        name: Switch to light mode
+  features:
+    - navigation.instant
+    - navigation.tracking
+    - navigation.top
+    - toc.follow
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+
+extra_css:
+  - stylesheets/extra.css
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - md_in_html
+  - toc:
+      permalink: true
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.superfences
+  - pymdownx.details
+  - pymdownx.tabbed:
+      alternate_style: true
+
+plugins:
+  - search
+
+nav:
+  - Overview: index.md
+  - Prerequisites: prerequisites.md
+  - Connect the robot: connect-robot.md
+  - Connect the cameras: connect-cameras.md
+  - Connect the VR headset: connect-vr-headset.md
+  - Start teleoperation: start-teleop.md
+  - Managing the stack: common-commands.md
+  - Troubleshooting: troubleshooting.md
