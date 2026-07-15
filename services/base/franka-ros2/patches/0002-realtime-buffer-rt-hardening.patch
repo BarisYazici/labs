@@ -1,0 +1,65 @@
+diff --git a/realtime_tools/realtime_tools/include/realtime_tools/realtime_buffer.hpp b/realtime_tools/realtime_tools/include/realtime_tools/realtime_buffer.hpp
+index cad69db..2ebf5a4 100644
+--- a/realtime_tools/realtime_tools/include/realtime_tools/realtime_buffer.hpp
++++ b/realtime_tools/realtime_tools/include/realtime_tools/realtime_buffer.hpp
+@@ -37,6 +37,9 @@
+ #include <mutex>
+ #include <thread>
+ 
++// labs: priority-inheriting mutex (see mutex_ member below).
++#include "realtime_tools/mutex.hpp"
++
+ namespace realtime_tools
+ {
+ template <class T>
+@@ -100,7 +103,7 @@ public:
+   T * readFromRT()
+   {
+     // Check if the data is currently being written to (is locked)
+-    std::unique_lock<std::mutex> guard(mutex_, std::try_to_lock);
++    std::unique_lock<prio_inherit_mutex> guard(mutex_, std::try_to_lock);
+     if (guard.owns_lock()) {
+       // swap pointers
+       if (new_data_available_) {
+@@ -115,7 +118,7 @@ public:
+ 
+   T * readFromNonRT() const
+   {
+-    std::lock_guard<std::mutex> guard(mutex_);
++    std::lock_guard<prio_inherit_mutex> guard(mutex_);
+ 
+     if (new_data_available_) {
+       return non_realtime_data_;
+@@ -126,10 +129,15 @@ public:
+ 
+   void writeFromNonRT(const T & data)
+   {
+-#ifdef NON_POLLING
+-    std::lock_guard<std::mutex> guard(mutex_);
++// labs: always take the NON_POLLING branch. The polling fallback sleeps 500 us
++// per failed try_lock; franka_hardware calls writeFromNonRT() from read() every
++// 1 kHz cycle, so under contention (is_async=true) that sleep lands on the
++// control thread and blows the 1 ms deadline. A plain blocking lock bounds the
++// wait to the consumers' pointer-swap critical section (nanoseconds).
++#if 1  // NON_POLLING behaviour, unconditional
++    std::lock_guard<prio_inherit_mutex> guard(mutex_);
+ #else
+-    std::unique_lock<std::mutex> guard(mutex_, std::defer_lock);
++    std::unique_lock<prio_inherit_mutex> guard(mutex_, std::defer_lock);
+     while (!guard.try_lock()) {
+       std::this_thread::sleep_for(std::chrono::microseconds(500));
+     }
+@@ -167,7 +175,12 @@ private:
+   bool new_data_available_;
+ 
+   // Set as mutable so that readFromNonRT() can be performed on a const buffer
+-  mutable std::mutex mutex_;
++  // labs: prio_inherit_mutex (PTHREAD_PRIO_INHERIT) instead of std::mutex.
++  // franka_hardware's read() writes this buffer every 1 kHz cycle; with
++  // is_async=true that is a SCHED_FIFO thread. A plain mutex lets a lower-
++  // priority consumer holding the lock be preempted while the RT thread
++  // waits (unbounded priority inversion). PI bounds it to the swap window.
++  mutable prio_inherit_mutex mutex_;
+ };  // class
+ 
+ }  // namespace realtime_tools

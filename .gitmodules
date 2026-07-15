@@ -12,6 +12,3 @@
 [submodule "services/sensors/zed-camera/src/third_party/zed-ros2-wrapper"]
 	path = services/sensors/zed-camera/src/third_party/zed-ros2-wrapper
 	url = https://github.com/stereolabs/zed-ros2-wrapper.git
-[submodule "services/actuators/franka-robot/src/third_party/franka_follower_controllers"]
-	path = services/actuators/franka-robot/src/third_party/franka_follower_controllers
-	url = https://github.com/frankarobotics/franka_follower_controllers.git

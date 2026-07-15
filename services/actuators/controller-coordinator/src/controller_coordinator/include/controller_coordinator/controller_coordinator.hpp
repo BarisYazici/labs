@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <controller_manager_msgs/srv/list_controllers.hpp>
 #include <controller_manager_msgs/srv/switch_controller.hpp>
 #include <memory>
@@ -56,7 +57,7 @@ std::string to_string(CoordinatorState state);
  * - Syncing -> Following: Automatic when operating controller reports sync complete
  * - Ready -> Idle: Automatic when ready controller dies
  * - Syncing -> Ready: Automatic when operating controller dies
- * - Following -> Ready: Automatic when operating controller dies
+ * - Following -> Ready: Automatic when operating controller dies or reports FAULT_HOLD
  * - Following -> Idle: Via "stop" service call
  * - Syncing -> Idle: Via "stop" service call
  * - Ready -> Idle: Via "stop" service call
@@ -91,11 +92,12 @@ class FrankaControllerCoordinator : public rclcpp::Node {
   bool switch_controllers(const std::vector<std::string>& activate_controllers,
                           const std::vector<std::string>& deactivate_controllers,
                           bool strict = true);
-  std::optional<bool> is_controller_active(const std::string& controller_name);
+  std::optional<bool> is_controller_active(const std::string& controller_name,
+                                           std::chrono::milliseconds timeout);
   bool is_controller_loaded(const std::string& controller_name);
   bool wait_for_controller_loaded(const std::string& controller_name);
   bool is_controller_manager_available(
-      std::chrono::milliseconds probe_timeout = std::chrono::milliseconds(200));
+      std::chrono::milliseconds probe_timeout = std::chrono::milliseconds(1000));
   void monitor_operating_controller();
   void on_controller_state_received(const std_msgs::msg::String& msg);
 
@@ -105,7 +107,10 @@ class FrankaControllerCoordinator : public rclcpp::Node {
   void initialize_controller_state_subscriber();
   void publish_state();
 
-  CoordinatorState current_state_;
+  // Atomic so publish_state() (state-publish timer) can read the current state
+  // without holding state_mutex_; the mutex still serializes the compound
+  // check-then-transition sequences that mutate it.
+  std::atomic<CoordinatorState> current_state_;
   std::string ready_controller_name_;
   std::string operating_controller_name_;
   std::string controller_manager_namespace_;
@@ -123,6 +128,20 @@ class FrankaControllerCoordinator : public rclcpp::Node {
   rclcpp::TimerBase::SharedPtr state_publish_timer_;
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr controller_state_subscriber_;
   std::string last_controller_state_;
+  // Debounce for the periodic controller-manager liveness probe: a single slow
+  // ListControllers round-trip under active 1 kHz control (CycloneDDS latency)
+  // must NOT tear the session down. Require several consecutive misses first.
+  static constexpr int kCmUnavailableStrikeLimit = 3;
+  int cm_unavailable_strikes_{0};
+  // Per-tick controller-manager liveness probe window. A ListControllers
+  // round-trip that does not answer within this window counts as one missed
+  // probe against the strike debounce above.
+  static constexpr std::chrono::milliseconds kCmProbeTimeout{1000};
+  // Set by the ~/state subscription when the operating controller latches a
+  // FAULT_HOLD while FOLLOWING; consumed by the monitor timer, which performs
+  // the (blocking) recovery switch. Keeps the subscription callback non-blocking
+  // so it cannot stall the MultiThreadedExecutor's shared callback group.
+  std::atomic<bool> fault_hold_requested_{false};
   rclcpp::CallbackGroup::SharedPtr client_callback_group_;
   rclcpp::CallbackGroup::SharedPtr service_callback_group_;
   mutable std::mutex state_mutex_;

@@ -1,0 +1,31 @@
+# Opt-in deployment selector for the DROID-faithful Cartesian impedance path.
+#
+# Pass this file to follower.launch.py to bring up cartesian_impedance_controller
+# INSTEAD of joint_follower_controller:
+#
+#   ros2 launch franka_follower_controllers follower.launch.py \
+#     config_file:=<this_file>
+#
+# The controller's gains / topic / interpolation params live in the shared
+# config/follower_controllers.yaml (cartesian_impedance_controller block); this
+# file only selects which controller the spawner activates. The default station
+# deployments keep controller_names: [joint_follower_controller] and are
+# unaffected.
+#
+# Pair with the Python side set to output_mode: cartesian_pose so the policy node
+# publishes geometry_msgs/PoseStamped on /{namespace}/policy/target_pose.
+
+controller_names:
+  - cartesian_impedance_controller
+
+activate_controller: true
+
+# Unused by the Cartesian controller (it subscribes to target_pose_topic_name from
+# follower_controllers.yaml), but follower.launch.py always emits a
+# joint_follower_controller param block that references this key. Keep it set so
+# the launch file does not raise KeyError.
+target_topic_name: "policy/target_pose"
+
+namespace: "enter_your_namespace_here"
+robot_ip: "enter_your_robot_ip_here"
+mock_hardware: true  # Set to false on real hardware, true for testing without a robot.

@@ -1,0 +1,8 @@
+services:
+  ros-py-base:
+    image: ${DOCKER_REGISTRY:-registry.localhost}/labs/ros-py-base:latest
+    build:
+      context: .
+      dockerfile: ros-py-base.dockerfile
+      args:
+        UV_VERSION: 0.8.22

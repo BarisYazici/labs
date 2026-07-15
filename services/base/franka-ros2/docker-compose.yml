@@ -1,0 +1,9 @@
+services:
+  franka-ros2:
+    image: ${DOCKER_REGISTRY:-registry.localhost}/labs/franka-ros2:latest
+    build:
+      context: .
+      dockerfile: franka-ros2.dockerfile
+      args:
+        ROS_DISTRIBUTION: jazzy
+        FRANKA_ROS2_VERSION: v3.4.0

@@ -1,0 +1,350 @@
+#  Copyright (c) 2026 Franka Robotics GmbH	
+#	
+#  Licensed under the Apache License, Version 2.0 (the "License");	
+#  you may not use this file except in compliance with the License.	
+#  You may obtain a copy of the License at	
+#	
+#      http://www.apache.org/licenses/LICENSE-2.0	
+#	
+#  Unless required by applicable law or agreed to in writing, software	
+#  distributed under the License is distributed on an "AS IS" BASIS,	
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.	
+#  See the License for the specific language governing permissions and	
+#  limitations under the License.
+
+/**:
+  controller_manager:
+    ros__parameters:
+      update_rate: 1000
+      thread_priority: 98
+      # Match franka_ros2 v3.4.0: tolerate the occasional loop overrun (keep writing a
+      # command through it) instead of dropping the cycle -- dropped cycles on a non-RT
+      # kernel were tripping libfranka's communication_constraints_violation reflex.
+      overruns:
+        manage: false
+        print_warnings: false
+
+      joint_follower_controller:
+        type: franka_follower_controllers/JointFollowerController
+
+      # Opt-in DROID-faithful Cartesian path (see the DROID-vs-labs
+      # control-alignment analysis). NOT in any default deployment's
+      # controller_names -> registered/spawnable but inactive unless
+      # explicitly selected (e.g. config/cartesian_impedance_follower.yaml).
+      cartesian_impedance_controller:
+        type: franka_follower_controllers/CartesianImpedanceController
+
+      franka_robot_state_broadcaster:
+        type: franka_robot_state_broadcaster/FrankaRobotStateBroadcaster
+        state_interfaces:
+          robot_state
+
+      joint_state_broadcaster:
+        type: joint_state_broadcaster/JointStateBroadcaster
+
+      move_to_position_controller:
+        type: franka_example_controllers/MoveToStartExampleController
+
+      # THE gravity-compensation controller for this deployment (replaces the
+      # stock franka_example_controllers/GravityCompensationExampleController,
+      # which is no longer registered). Free-floats on gravity comp and adds
+      # repelling safety torques (joint limits, joint velocity, cartesian box,
+      # self-collision) near the boundaries -- see the safe gravity-compensation
+      # repelling design notes.
+      safe_gravity_compensation_controller:
+        type: franka_follower_controllers/SafeGravityCompensationController
+
+  joint_follower_controller:
+    ros__parameters:
+      arm_id: "fr3"
+      k_alpha: 0.99            # accepted for compatibility; joint follower now uses raw dq like DROID
+      # DROID/polymetis production evaluates the impedance Jacobian at panda_hand_tcp
+      # = flange + 0.1034 m (robot_model=franka_panda_tcp, ee_link_name=panda_hand_tcp).
+      # No libfranka Frame enum equals that point (kEndEffector sits at this rig's Desk
+      # F_T_EE = flange+0.174, kJoint7 at flange-0.107) -- "tcp" queries kFlange and
+      # applies the explicit tcp_z_offset correction in the controller. See
+      # parseJacobianFrame / calculateTauDGains_ in joint_follower_controller.cpp.
+      jacobian_frame: "tcp"
+      tcp_z_offset: 0.1034      # flange->panda_hand_tcp offset [m] along flange +z
+      torque_lpf_cutoff_hz: 100.0
+      enable_torque_clamp: true
+      torque_limits: [86.0, 86.0, 86.0, 86.0, 11.5, 11.5, 11.5]  # DROID/Polymetis clamp
+      # DROID HybridJointImpedanceControl gains (must match config_franka_robot.yml;
+      # this static file is loaded by the spawner AFTER the per-robot temp param file,
+      # so it wins -> keep it in sync). k_gains/d_gains are the joint null-space Kq/Kqd;
+      # cartesian_stiffness/damping (Kx/Kxd) are the dominant task-space impedance.
+      k_gains:        # DROID default_Kq
+        - 40.0
+        - 30.0
+        - 50.0
+        - 25.0
+        - 35.0
+        - 25.0
+        - 10.0
+      d_gains:        # DROID default_Kqd
+        - 4.0
+        - 6.0
+        - 5.0
+        - 5.0
+        - 3.0
+        - 2.0
+        - 1.0
+      # 400 was copied from droid/config/fr3/franka_hardware.yaml, which is orphaned (never
+      # loaded at runtime); DROID actually ran polymetis conf default_Kx = 750.
+      cartesian_stiffness: [750.0, 750.0, 750.0, 15.0, 15.0, 15.0]   # DROID runtime default_Kx
+      cartesian_damping:   [37.0, 37.0, 37.0, 2.0, 2.0, 2.0]          # DROID default_Kxd
+      # Client-side safety controller (DROID/polymetis parity): repulsive spring
+      # near the cartesian workspace box / joint position limits / joint velocity
+      # limits, ADDED to the impedance torque before the clamp+LPF above. Ported
+      # from polymetis franka_panda_client.cpp checkStateLimits(); defaults are the
+      # DROID production values (polymetis/conf/robot_client/franka_hardware.yaml,
+      # limits: lines 39-83, safety_controller: lines 91-100).
+      safety_controller_active: true
+      cartesian_pos_upper: [1.0, 0.4, 1.0]
+      cartesian_pos_lower: [0.1, -0.4, -0.05]
+      # J6 uses FR3 limits, not DROID's PANDA values (see safe_gravity block note).
+      joint_pos_upper: [2.80, 1.66, 2.80, -0.17, 2.80, 4.52, 2.80]
+      joint_pos_lower: [-2.80, -1.66, -2.80, -2.97, -2.80, 0.54, -2.80]
+      joint_vel_safety_limit: [2.075, 2.075, 2.075, 2.075, 2.51, 2.51, 2.51]
+      safety_margin_cartesian_pos: 0.05
+      safety_margin_joint_pos: 0.2
+      safety_margin_joint_vel: 0.5
+      safety_stiffness_cartesian_pos: 200.0
+      safety_stiffness_joint_pos: 50.0
+      safety_stiffness_joint_vel: 20.0
+
+  # DROID-faithful task-space Cartesian impedance (opt-in). Gains mirror the
+  # joint follower: cartesian_stiffness/damping (Kx/Kxd) are the dominant
+  # task-space impedance; k_gains/d_gains are the joint null-space Kq/Kqd.
+  cartesian_impedance_controller:
+    ros__parameters:
+      arm_id: "fr3"
+      # Relative topic -> resolves to /{namespace}/policy/target_pose.
+      # Interface contract with the franka-policy node (PoseStamped, base frame).
+      target_pose_topic_name: "policy/target_pose"
+      k_alpha: 0.99
+      torque_lpf_cutoff_hz: 100.0
+      watchdog_timeout: 0.5
+      # Internal 1 kHz setpoint-filter time constant [s] (~ the 15 Hz inter-arrival
+      # period) -> the active setpoint reaches each pose before the next arrives.
+      interp_time_constant: 0.067
+      # Damping for the Jᵀ pseudo-inverse used by the null-space projector.
+      nullspace_pinv_damping: 0.2
+      cartesian_stiffness: [750.0, 750.0, 750.0, 15.0, 15.0, 15.0]   # DROID runtime default_Kx (see joint_follower note)
+      cartesian_damping:   [37.0, 37.0, 37.0, 2.0, 2.0, 2.0]          # DROID default_Kxd
+      k_gains:        # joint null-space Kq (DROID default_Kq)
+        - 40.0
+        - 30.0
+        - 50.0
+        - 25.0
+        - 35.0
+        - 25.0
+        - 10.0
+      d_gains:        # joint null-space Kqd (DROID default_Kqd)
+        - 4.0
+        - 6.0
+        - 5.0
+        - 5.0
+        - 3.0
+        - 2.0
+        - 1.0
+      q_ref:          # null-space reference posture (= follower.launch.py RESET_POSITION)
+        - 0.0
+        - -0.785398163
+        - 0.0
+        - -2.35619449
+        - 0.0
+        - 1.57079632
+        - 0.785398163
+
+  move_to_position_controller:
+    ros__parameters:
+      k_gains:
+        - 600.0
+        - 600.0
+        - 600.0
+        - 600.0
+        - 250.0
+        - 150.0
+        - 50.0
+      d_gains:
+        - 30.0
+        - 30.0
+        - 30.0
+        - 30.0
+        - 10.0
+        - 10.0
+        - 5.0
+
+  # Safe gravity-compensation hand-guiding: free-floats on gravity comp except
+  # near safety boundaries, where repelling torques push back. See the safe
+  # gravity-compensation repelling design notes (R3/R4).
+  # Joint-pos/vel/cartesian defaults are copied from the client-side safety
+  # controller values above (follower_controllers.yaml:97-114,
+  # safety_stiffness_*/safety_margin_*/joint_pos_*/joint_vel_safety_limit/
+  # cartesian_pos_*), so a hand-guided limit "feels" the same as the follower's
+  # existing repeller.
+  safe_gravity_compensation_controller:
+    ros__parameters:
+      robot_type: "fr3"
+
+      # Joint-position limit repeller (spring + gated joint damping).
+      # Soft limits are FR3 hard limits from franka_description
+      # (robots/fr3/joint_limits.yaml) with a conservative inset, so the spring
+      # engages (soft_limit -/+ margin_joint_pos) well before the hard stop.
+      # NOTE joint 6: previously [0.08, 3.65], which were PANDA limits -- the
+      # upper bound tripped the repeller at legal FR3 wrist poses and the lower
+      # bound sat *outside* the FR3 hard stop (0.4398), i.e. no protection at
+      # all. Corrected to FR3 [0.4398, 4.6216] inset by 0.1 rad.
+      k_joint_pos: 50.0
+      margin_joint_pos: 0.2
+      joint_pos_upper: [2.80, 1.66, 2.80, -0.17, 2.80, 4.52, 2.80]
+      joint_pos_lower: [-2.80, -1.66, -2.80, -2.97, -2.80, 0.54, -2.80]
+      kd_joint: 5.0
+
+      # Joint-velocity limit repeller (spring only, no damping -- matches the
+      # existing port's rationale in joint_follower_controller.cpp).
+      k_joint_vel: 20.0
+      margin_joint_vel: 0.5
+      joint_vel_limits: [2.075, 2.075, 2.075, 2.075, 2.51, 2.51, 2.51]
+
+      # Cartesian workspace-box repeller at the EE (saturated spring + normal
+      # damping via J^T).
+      k_cartesian: 200.0
+      margin_cartesian: 0.05
+      cartesian_pos_upper: [1.0, 0.4, 1.0]
+      cartesian_pos_lower: [0.1, -0.4, -0.05]
+      kd_cartesian: 20.0
+
+      # Self-collision repeller over capsule pairs (saturated spring + normal
+      # damping at both closest points, via point-Jacobians).
+      k_selfcol: 200.0
+      kd_selfcol: 20.0
+      d_active: 0.05
+
+      # Element-wise safety-torque clamp (~25% of the DROID torque_limits above).
+      tau_safety_max: [20.0, 20.0, 20.0, 20.0, 3.0, 3.0, 3.0]
+
+      # First-order low-pass on the commanded safety torque (same form as the
+      # follower's clampTorque_ + LPF stage).
+      lpf_cutoff_hz: 100.0
+
+      # Repeller authority. 0.0 => bit-identical to stock gravity comp.
+      # Validated on-robot 2026-07-14 (joint + cartesian repellers hand-tested):
+      # repellers are active from a cold start. Runtime-settable, 0.0-1.0 --
+      # set to 0.0 at runtime to disable (ros2 param set).
+      safety_scale: 0.2
+
+      # Hand-rolled self-collision capsules (dependency-free, no environment
+      # model). Endpoints are in the LOCAL frame of `frame` (one of
+      # joint1..joint7, flange, endeffector). Derived from the FR3 DH offsets
+      # (kinematics.yaml / franka_arm.xacro collision capsules) with generous
+      # safety-margin padding; verified pairwise at the FR3 home pose
+      # q=[0,-0.785,0,-2.356,0,1.571,0.785] to clear d_active (see the safe
+      # gravity-compensation repelling design notes, task T3, for the full
+      # gap table).
+      capsule_names:
+        - base_column
+        - shoulder
+        - upper_arm
+        - elbow
+        - forearm
+        - wrist1
+        - wrist2
+        - wrist3
+        - hand
+
+      capsules:
+        base_column:
+          frame: "joint1"
+          p_a: [0.0, 0.0, -0.333]
+          p_b: [0.0, 0.0, 0.0]
+          radius: 0.09
+        shoulder:
+          frame: "joint2"
+          p_a: [0.0, 0.0, -0.07]
+          p_b: [0.0, 0.0, 0.07]
+          radius: 0.085
+        upper_arm:
+          frame: "joint2"
+          p_a: [0.0, 0.0, 0.0]
+          p_b: [0.0, -0.316, 0.0]
+          radius: 0.08
+        elbow:
+          frame: "joint3"
+          p_a: [0.0, 0.0, 0.0]
+          p_b: [0.0825, 0.0, 0.0]
+          radius: 0.08
+        forearm:
+          frame: "joint4"
+          p_a: [0.0, 0.0, 0.0]
+          p_b: [-0.0825, 0.384, 0.0]
+          radius: 0.075
+        wrist1:
+          frame: "joint5"
+          p_a: [0.0, 0.0, -0.05]
+          p_b: [0.0, 0.0, 0.05]
+          radius: 0.06
+        wrist2:
+          frame: "joint6"
+          p_a: [0.0, 0.0, 0.0]
+          p_b: [0.088, 0.0, 0.0]
+          radius: 0.07
+        wrist3:
+          frame: "joint7"
+          p_a: [0.0, 0.0, -0.03]
+          p_b: [0.0, 0.0, 0.09]
+          radius: 0.075
+        hand:
+          frame: "flange"
+          p_a: [0.0, 0.0, 0.0]
+          p_b: [0.0, 0.0, 0.10]
+          radius: 0.09
+
+      # Pairs excluded from self-collision checking: the 8 kinematic-chain-
+      # adjacent pairs (share a physical joint) + 8 pairs that read as
+      # touching at the FR3 home pose purely because joint1/joint2 and
+      # joint5/joint6 are collocated (zero-offset kinematics) or because our
+      # generous safety-margin padding is wider than the real meshes in
+      # already-tight regions the official franka_arm.srdf.xacro disable
+      # matrix (link3-link6/7, link4-link6/7/8, link5-link7, link6-link8)
+      # already treats as non-colliding by design. "hand:wrist1" is the one
+      # exception NOT disabled in the official SRDF (link5-link8 is an
+      # actively-checked pair there) -- flagged for bring-up re-tuning (spec
+      # R6 step ③) if tighter wrist/hand coverage is wanted later.
+      capsule_pairs_excluded:
+        - "base_column:shoulder"
+        - "shoulder:upper_arm"
+        - "upper_arm:elbow"
+        - "elbow:forearm"
+        - "forearm:wrist1"
+        - "wrist1:wrist2"
+        - "wrist2:wrist3"
+        - "wrist3:hand"
+        - "base_column:upper_arm"
+        - "forearm:upper_arm"
+        - "forearm:wrist2"
+        - "forearm:wrist3"
+        - "forearm:hand"
+        - "wrist1:wrist3"
+        - "hand:wrist2"
+        - "hand:wrist1"
+
+  franka_robot_state_broadcaster:
+    ros__parameters:
+      lock_try_count: 5 # Number of attempts to acquire the lock in a single on_update()
+      lock_sleep_interval: 5 # microseconds sleep between attempts
+      lock_log_error: false #  Log error if lock acquisition fails - false == do not log  
+      lock_update_success: false # return update OK, although lock fails (no update occurs)
+
+  joint_state_broadcaster:
+    ros__parameters:
+      arm_id: "fr3"
+      joints:
+        - fr3_joint1
+        - fr3_joint2
+        - fr3_joint3
+        - fr3_joint4
+        - fr3_joint5
+        - fr3_joint6
+        - fr3_joint7

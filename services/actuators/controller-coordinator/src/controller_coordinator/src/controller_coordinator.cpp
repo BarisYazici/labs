@@ -206,7 +206,7 @@ bool FrankaControllerCoordinator::transition_to_ready() {
     return false;
   }
 
-  auto already_active = is_controller_active(ready_controller_name_);
+  auto already_active = is_controller_active(ready_controller_name_, service_timeout_);
   if (already_active.has_value() && already_active.value()) {
     RCLCPP_INFO(this->get_logger(), "Ready controller '%s' is already active, skipping switch",
                 ready_controller_name_.c_str());
@@ -267,12 +267,27 @@ void FrankaControllerCoordinator::transition_to_following() {
 }
 
 void FrankaControllerCoordinator::on_controller_state_received(const std_msgs::msg::String& msg) {
-  last_controller_state_ = msg.data;
-  std::unique_lock<std::mutex> lock(state_mutex_);
-  bool should_follow = (current_state_ == CoordinatorState::SYNCING && msg.data == "FOLLOWING");
-  lock.unlock();
-  if (should_follow) {
+  CoordinatorState state;
+  {
+    // last_controller_state_ is also read under state_mutex_ in
+    // transition_to_syncing(); write it under the same lock to avoid the race.
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    last_controller_state_ = msg.data;
+    state = current_state_;
+  }
+
+  if (state == CoordinatorState::SYNCING && msg.data == "FOLLOWING") {
     transition_to_following();
+  } else if (state == CoordinatorState::FOLLOWING && msg.data == "FAULT_HOLD") {
+    // The operating controller latched a deliberate, transient_local-latched
+    // fault and is impedance-holding while still ACTIVE (so the monitor's
+    // liveness probe will not catch it). Defer the recovery switch to the
+    // monitor timer's next tick rather than calling the service-future-blocking
+    // switch here: this callback shares the node's default (MutuallyExclusive)
+    // callback group with the monitor/publish timers, so blocking it would stall
+    // them for the whole switch. The token is latched, so a one-tick (~100 ms)
+    // deferral is safe and no debounce is needed.
+    fault_hold_requested_.store(true);
   }
 }
 
@@ -355,13 +370,15 @@ bool FrankaControllerCoordinator::switch_controllers(
   return true;
 }
 
-std::optional<bool> FrankaControllerCoordinator::is_controller_active(const std::string& controller_name) {
+std::optional<bool> FrankaControllerCoordinator::is_controller_active(
+    const std::string& controller_name, std::chrono::milliseconds timeout) {
   auto request = std::make_shared<controller_manager_msgs::srv::ListControllers::Request>();
   auto future = list_controllers_client_->async_send_request(request);
 
-  if (future.wait_for(service_timeout_) != std::future_status::ready) {
-    RCLCPP_WARN(this->get_logger(), "List controllers service call timed out, skipping monitor cycle");
-    return std::nullopt;  // Unknown — don't act on this
+  if (future.wait_for(timeout) != std::future_status::ready) {
+    // Unknown — the controller manager did not answer within the probe window.
+    // Callers decide how to treat this (a missed liveness probe / skip).
+    return std::nullopt;
   }
 
   auto result = future.get();
@@ -425,35 +442,73 @@ void FrankaControllerCoordinator::monitor_operating_controller() {
     state = current_state_;
   }
 
+  // Consume any pending FAULT_HOLD request regardless of state so a stale flag
+  // (e.g. set just before a stop() raced us to IDLE) never lingers.
+  const bool fault_hold = fault_hold_requested_.exchange(false);
+
   if (state == CoordinatorState::IDLE) {
     return;
   }
 
-  if (!is_controller_manager_available()) {
-    std::lock_guard<std::mutex> lock(state_mutex_);
-    if (current_state_ != state) {
+  if (fault_hold) {
+    // Deferred FAULT_HOLD recovery: the operating controller is impedance-holding
+    // a latched fault while still ACTIVE, so the liveness probe below cannot see
+    // it. Recover exactly like a controller death: fall back to READY, then IDLE
+    // if that fails. Deactivating the operating controller clears its latch, so a
+    // later start_operating re-activates it fresh (on_activate resets the fault).
+    bool still_following;
+    {
+      std::lock_guard<std::mutex> lock(state_mutex_);
+      still_following = (current_state_ == CoordinatorState::FOLLOWING);
+    }
+    if (still_following) {
+      RCLCPP_WARN(this->get_logger(),
+                  "Operating controller reported FAULT_HOLD, transitioning to READY");
+      if (!transition_following_to_ready()) {
+        RCLCPP_ERROR(this->get_logger(),
+                     "Failed to transition to READY after FAULT_HOLD, falling back to IDLE");
+        transition_to_idle();
+      }
       return;
     }
-    RCLCPP_ERROR(this->get_logger(), "Controller manager is not available, transitioning to IDLE");
-    current_state_ = CoordinatorState::IDLE;
-    publish_state();
-    return;
   }
 
   const std::string& controller_to_check =
       (state == CoordinatorState::READY) ? ready_controller_name_ : operating_controller_name_;
 
-  auto active = is_controller_active(controller_to_check);
+  // Single ListControllers round-trip per tick serves both the controller-manager
+  // liveness probe (strike debounce) and the controller-active check. A nullopt
+  // means the CM did not answer within the probe window -> a missed probe.
+  auto active = is_controller_active(controller_to_check, kCmProbeTimeout);
+
+  if (!active.has_value()) {
+    cm_unavailable_strikes_++;
+    if (cm_unavailable_strikes_ < kCmUnavailableStrikeLimit) {
+      RCLCPP_WARN(this->get_logger(),
+                  "Controller manager probe missed (%d/%d) -- transient, not dropping yet",
+                  cm_unavailable_strikes_, kCmUnavailableStrikeLimit);
+      return;
+    }
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    if (current_state_ != state) {
+      cm_unavailable_strikes_ = 0;
+      return;
+    }
+    RCLCPP_ERROR(this->get_logger(),
+                 "Controller manager unavailable for %d consecutive probes, transitioning to IDLE",
+                 cm_unavailable_strikes_);
+    cm_unavailable_strikes_ = 0;
+    current_state_ = CoordinatorState::IDLE;
+    publish_state();
+    return;
+  }
+  cm_unavailable_strikes_ = 0;
 
   {
     std::lock_guard<std::mutex> lock(state_mutex_);
     if (current_state_ != state) {
       return;
     }
-  }
-
-  if (!active.has_value()) {
-    return;  // Timeout — uncertain, skip this cycle
   }
 
   if (active.value()) {

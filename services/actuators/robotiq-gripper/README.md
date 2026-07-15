@@ -31,10 +31,10 @@ For a single gripper, use a flat YAML. For multiple grippers (e.g. left/right), 
 
 ```yaml
 LEFT:
-  com_port: '/dev/serial/by-id/usb-FTDI_USB_TO_RS-485_DA64HORK-if00-port0'
+  com_port: '/dev/serial/by-id/usb-FTDI_USB_TO_RS-485_<LEFT_GRIPPER_FTDI_SERIAL>-if00-port0'
   namespace: 'gripper/left'
 RIGHT:
-  com_port: '/dev/serial/by-id/usb-FTDI_USB_TO_RS-485_DAWYTVR5-if00-port0'
+  com_port: '/dev/serial/by-id/usb-FTDI_USB_TO_RS-485_<RIGHT_GRIPPER_FTDI_SERIAL>-if00-port0'
   namespace: 'gripper/right'
 ```
 

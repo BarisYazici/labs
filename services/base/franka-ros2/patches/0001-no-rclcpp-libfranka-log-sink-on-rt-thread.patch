@@ -1,0 +1,17 @@
+diff --git a/franka_hardware/src/franka_hardware_interface.cpp b/franka_hardware/src/franka_hardware_interface.cpp
+index 1646881..e2f8b77 100644
+--- a/franka_hardware/src/franka_hardware_interface.cpp
++++ b/franka_hardware/src/franka_hardware_interface.cpp
+@@ -79,8 +79,10 @@ FrankaHardwareInterface::FrankaHardwareInterface()
+           {k_HW_IF_CARTESIAN_POSE_COMMAND, hw_cartesian_pose_commands_.size(),
+            pose_cartesian_interface_claimed_},
+       }) {
+-  // Allow libfranka to use the ROS logger
+-  franka::logging::addLogger(std::make_shared<RosLibfrankaLogger>(getLogger()));
++  // labs: do NOT register the RCLCPP-backed libfranka log sink. In ActiveControl
++  // mode libfranka logs from the thread that runs readOnce()/writeOnce() -- the
++  // 1 kHz control thread -- and each message would format + take rcutils logging
++  // locks inside the control cycle. Fatal errors still surface as exceptions.
+ }
+ 
+ std::vector<StateInterface> FrankaHardwareInterface::export_state_interfaces() {
