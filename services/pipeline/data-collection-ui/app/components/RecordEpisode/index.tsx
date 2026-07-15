@@ -6,6 +6,7 @@ type RecordEpisodeProps = {
   workflowState: string
   recordingState: string
   duration?: string
+  episodeCount?: number
 }
 
 function getLabel(state: string): string {
@@ -15,18 +16,27 @@ function getLabel(state: string): string {
 function getAlert(workflowState: string, recordingState: string): string | null {
   if (recordingState === 'REVIEWING') return 'Recording ended. You can now save or discard the episode.'
   if (recordingState === 'RECORDING') return 'Recording in progress. You can stop recording at any time.'
-  if (workflowState === 'IDLE') return 'Start teleoperation and sync the robots.'
-  if (workflowState === 'SYNCING') return 'Syncing in progress. Please wait...'
-  if (workflowState === 'READY') return 'Sync the robots to start recording.'
+  if (workflowState === 'IDLE') return 'Start teleoperation and engage the arm.'
+  if (workflowState === 'SYNCING') return 'Engaging arm — waiting for leader targets…'
+  if (workflowState === 'READY') return 'Engage the arm to start recording.'
   if (workflowState === 'FOLLOWING') return 'Ready to record.'
   return null
 }
 
-export default function RecordEpisode({ workflowState, recordingState, duration }: RecordEpisodeProps) {
+export default function RecordEpisode({ workflowState, recordingState, duration, episodeCount }: RecordEpisodeProps) {
   const alert = getAlert(workflowState, recordingState)
 
   return (
     <Container spacing='compact' title='Record episode'>
+      {episodeCount !== undefined && (
+        <>
+          <Separator />
+          <div className='fullbleed padding flex flex-row justify-between'>
+            <span className='text text-franka-blue-200'>Episodes</span>
+            <span className='action bg-pastel-grey-300 shrink-0 rounded-sm px-2 py-0.5'>{episodeCount} episodes</span>
+          </div>
+        </>
+      )}
       <Separator />
       <div className='fullbleed padding flex flex-row justify-between'>
         <span className='text text-franka-blue-200'>Workflow</span>

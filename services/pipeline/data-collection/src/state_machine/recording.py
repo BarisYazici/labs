@@ -1,9 +1,14 @@
 from typing import Any
 from uuid import UUID
 
+import threading
 from loguru import logger
+from rclpy.executors import MultiThreadedExecutor
+from rclpy.node import Node
+from std_msgs.msg import String
 from statemachine import Event, State, StateMachine
 
+from helpers.rclpy_guard import safe_init
 from models.db import EpisodeLabelDB, EpisodeStatusDB
 from repos.data_recorder import DataRecorderRepo
 from services.episode import EpisodeService
@@ -24,6 +29,46 @@ class RecordingStateMachine(StateMachine):
         self.data_recorder_repo = data_recorder_repo
         self.current_episode_id: UUID | None = None
         super().__init__(**kwargs)
+        self._review_node: Node | None = None
+        self._review_executor: MultiThreadedExecutor | None = None
+        self._review_thread: threading.Thread | None = None
+        self._start_review_button_listener()
+
+    def _start_review_button_listener(self) -> None:
+        """Subscribe to Quest A/B review events.
+
+        franka-vr publishes rising-edge events on A/B. We only act on them while
+        a stopped recording is in REVIEWING, so accidental presses during teleop
+        or recording cannot save/discard an episode.
+        """
+        try:
+            safe_init()
+            self._review_node = Node("recording_review_buttons")
+            self._review_node.create_subscription(String, "/fr3/leader/vr/review_event", self._on_review_event, 10)
+            self._review_executor = MultiThreadedExecutor()
+            self._review_executor.add_node(self._review_node)
+            self._review_thread = threading.Thread(target=self._review_executor.spin, daemon=True)
+            self._review_thread.start()
+            logger.info("Recording review button listener started on /fr3/leader/vr/review_event")
+        except Exception as e:
+            logger.error(f"Failed to start recording review button listener: {e}")
+
+    def _on_review_event(self, msg: String) -> None:
+        event = msg.data.strip().lower()
+        if self.current_state.name != "REVIEWING":
+            logger.info(f"Ignoring review button event {event!r} while state={self.current_state.name}")
+            return
+        try:
+            if event == "save":
+                self.save(EpisodeLabelDB.REVIEW_SUCCESS, ["tracker_a", "successful"])
+                logger.info("Tracker A saved the reviewed episode")
+            elif event == "discard":
+                self.discard()
+                logger.info("Tracker B discarded the reviewed episode")
+            else:
+                logger.warning(f"Unknown review button event: {event!r}")
+        except Exception as e:
+            logger.error(f"Failed to handle review button event {event!r}: {e}")
 
     def after_transition(self, event: str, source: State, target: State) -> None:
         """Procedure called after every state transition."""
@@ -55,8 +100,8 @@ class RecordingStateMachine(StateMachine):
             self.current_episode_id = None
             try:
                 self.episode_service.update_episode(episode_id, status=EpisodeStatusDB.ERROR, message=str(e))
-            except Exception:
-                logger.error(f"Failed to update episode status to ERROR for {episode_id}")
+            except Exception as update_err:
+                logger.error(f"Failed to update episode status to ERROR for {episode_id}: {update_err}")
             raise
 
     def before_stop_recording(self) -> None:
@@ -78,8 +123,8 @@ class RecordingStateMachine(StateMachine):
         except Exception as e:
             try:
                 self.episode_service.update_episode(episode_id, status=EpisodeStatusDB.ERROR, message=str(e))
-            except Exception:
-                logger.error(f"Failed to update episode status to ERROR for {episode_id}")
+            except Exception as update_err:
+                logger.error(f"Failed to update episode status to ERROR for {episode_id}: {update_err}")
             raise
 
     def before_save(self, label: EpisodeLabelDB, tags: list[str]) -> None:
@@ -97,8 +142,8 @@ class RecordingStateMachine(StateMachine):
         except Exception as e:
             try:
                 self.episode_service.update_episode(episode_id, status=EpisodeStatusDB.ERROR, message=str(e))
-            except Exception:
-                logger.error(f"Failed to update episode status to ERROR for {episode_id}")
+            except Exception as update_err:
+                logger.error(f"Failed to update episode status to ERROR for {episode_id}: {update_err}")
             raise
 
     def before_discard(self) -> None:
@@ -119,6 +164,6 @@ class RecordingStateMachine(StateMachine):
         except Exception as e:
             try:
                 self.episode_service.update_episode(episode_id, status=EpisodeStatusDB.ERROR, message=str(e))
-            except Exception:
-                logger.error(f"Failed to update episode status to ERROR for {episode_id}")
+            except Exception as update_err:
+                logger.error(f"Failed to update episode status to ERROR for {episode_id}: {update_err}")
             raise

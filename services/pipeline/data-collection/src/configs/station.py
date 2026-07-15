@@ -6,6 +6,10 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, ValidationInfo, field_validator, model_validator
 from pydantic_yaml import parse_yaml_file_as
 
+#: ``leader_device`` value identifying the VR (Quest) teleop leader published by the
+#: franka-vr node. Used to key VR-specific behaviour (e.g. the VR headset health chip).
+FRANKA_VR_LEADER_DEVICE: str = "franka_vr"
+
 
 class Metadata(BaseModel):
     """Metadata for the station configuration."""
@@ -19,6 +23,7 @@ class ROSMessageType(Enum):
     TWIST_STAMPED = "geometry_msgs/Twist Message"
     JOINT_STATE = "sensor_msgs/JointState"
     FLOAT32 = "std_msgs/Float32"
+    POSE_STAMPED = "geometry_msgs/PoseStamped"
 
 
 class Identity(BaseModel):

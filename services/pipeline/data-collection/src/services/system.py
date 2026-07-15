@@ -8,10 +8,11 @@ import docker
 from docker.errors import DockerException
 from loguru import logger
 
+from configs.data_collection import DataCollectionConfig, load_data_collection_config
 from configs.station import StationConfig
-from models.db import EpisodeDB
+from models.db import EpisodeDB, EpisodeStatusDB
 from models.system import ActiveEpisode, SystemGetResponse
-from repos.episodes import EpisodeRepo
+from repos.episodes import EpisodeListFilters, EpisodeRepo
 from state_machine.franka_workflow import FrankaWorkflowStateMachine
 from state_machine.recording import RecordingStateMachine
 
@@ -49,12 +50,24 @@ class SystemService:
             except Exception as e:
                 logger.error(f"Error fetching episode for system info: {e}")
 
+        episode_count = 0
+        try:
+            episode_count = self.episode_repo.count(
+                EpisodeListFilters(
+                    status=EpisodeStatusDB.SAVED,
+                    station_id=self.station_config.metadata.station_id,
+                )
+            )
+        except Exception as e:
+            logger.error(f"Error counting episodes for system info: {e}")
+
         return SystemGetResponse(
             workflow_state=self.workflow_sm.current_state.name,
             recording_state=self.recording_sm.current_state.name,
             system_status="HEALTHY",
             station_id=self.station_config.metadata.station_id,
             active_episode=active_episode,
+            episode_count=episode_count,
         )
 
     def restart_containers(self) -> dict[str, str]:  # noqa: C901, PLR0915
@@ -78,28 +91,11 @@ class SystemService:
             # Connect to Docker daemon
             client: docker.DockerClient = docker.from_env()
 
-            # List of container name patterns to restart
-            containers_to_restart: list[str] = [
-                "data-collection",
-                "data-recorder",
-                "data-processor",
-                "franka-robot-left",
-                "franka-robot-right",
-                "robotiq-gripper-left",
-                "robotiq-gripper-right",
-                "realsense-camera-head",
-                "realsense-camera-wrist-left",
-                "realsense-camera-wrist-right",
-                "zed-camera",
-                "franka-gello",
-            ]
-
-            # Containers to exclude from restart
-            excluded_containers: list[str] = [
-                "postgres",
-                "migrate",
-                "data-collection-ui",
-            ]
+            # Container topology (which patterns to restart / exclude) comes from config,
+            # defaulting to this station's standard container set.
+            data_collection_config: DataCollectionConfig = load_data_collection_config()
+            containers_to_restart: list[str] = data_collection_config.restart_containers
+            excluded_containers: list[str] = data_collection_config.restart_excluded_containers
 
             restarted_containers: list[str] = []
             failed_containers: list[str] = []

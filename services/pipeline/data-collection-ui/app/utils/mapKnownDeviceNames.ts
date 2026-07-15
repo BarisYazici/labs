@@ -8,6 +8,7 @@ const KNOWN_DEVICE_NAMES: Record<string, string> = {
   wrist_camera_right: 'Camera Right Wrist',
   franka_robot_left: 'FR3 Left',
   franka_robot_right: 'FR3 Right',
+  vr_headset: 'VR Headset',
 } as const
 
 export default function mapKnownDeviceName(name: string): string | undefined {

@@ -52,7 +52,7 @@ def start_recording(
         return record_service.start_recording(request.episode_id)
     except Exception as e:
         logger.error(f"Failed to start recording: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to start recording: {e}") from e
+        raise HTTPException(status_code=500, detail="Failed to start recording") from e
 
 
 @router.post("/api/v1/record/stop", response_model=StopRecordResponse)
@@ -73,7 +73,7 @@ def stop_recording(
         return record_service.stop_recording()
     except Exception as e:
         logger.error(f"Failed to stop recording: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to stop recording: {e}") from e
+        raise HTTPException(status_code=500, detail="Failed to stop recording") from e
 
 
 @router.get("/api/v1/record/status/{episode_id}", response_model=RecordStatusResponse)
@@ -116,7 +116,7 @@ def delete_recording(
         return record_service.delete_recording(episode_id)
     except Exception as e:
         logger.error(f"Failed to delete recording: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to delete recording: {e}") from e
+        raise HTTPException(status_code=500, detail="Failed to delete recording") from e
 
 
 @router.get("/api/v1/record/state", response_model=RecordStateResponse)

@@ -16,8 +16,15 @@ from models.robot_state import RobotState
 from models.topic_statistics import TopicStatistics
 from models.video_frame import VideoFrame
 
-START_TIME_TOLERANCE_NS = int(1 * 1e9)  # 1 second
-END_TIME_TOLERANCE_NS = int(1 * 1e9)  # 1 second
+# Head/tail trim tolerances. The sync window is always the true overlap of all modalities;
+# these only bound how much ACTION-LESS head/tail we accept trimming before flagging a genuine
+# desync. Real teleop episodes legitimately have several seconds of no-action head (operator
+# reaching for the controller after recording starts) and ~1s of no-action tail (operator
+# releasing before recording stops), so a 1s bound is too tight and rejects normal episodes.
+# Genuine clock desync is caught separately (sub-ms) by the clock-sync guard. 5s stays loose
+# enough for normal operator lag while still catching grossly misaligned bags.
+START_TIME_TOLERANCE_NS = int(5 * 1e9)  # 5 seconds
+END_TIME_TOLERANCE_NS = int(5 * 1e9)  # 5 seconds
 
 
 class SynchronizationError(RuntimeError):
@@ -78,9 +85,12 @@ class TemporalSynchronizer:
 
         logger.info(f"Time bounds: {start_time_ns} to {end_time_ns} ({duration_ns / 1e9:.3f}s)")
 
-        # Generate target-FPS timestamp grid
+        # Generate target-FPS timestamp grid at EXACT 1/fps steps (not linspace-to-end:
+        # np.linspace spaces samples at duration/(N-1), which drifts ~0.1ms off 1/fps and
+        # trips LeRobot's timestamp-tolerance check on load). Exact steps keep every frame
+        # diff == 1/fps; the last sample stays within [start, end] since N-1 <= duration/interval.
         num_samples: int = int(duration_ns / self.frame_interval_ns) + 1
-        target_timestamps_ns = np.linspace(start_time_ns, end_time_ns, num_samples, dtype=np.int64)
+        target_timestamps_ns = start_time_ns + np.arange(num_samples, dtype=np.int64) * self.frame_interval_ns
 
         logger.info(f"Generating {len(target_timestamps_ns)} samples at {self.target_fps} Hz")
 
@@ -173,8 +183,8 @@ class TemporalSynchronizer:
     def _check_start_time(self, start_time_ns: int, first_message_time_ns: int) -> None:
         if abs(start_time_ns - first_message_time_ns) > START_TIME_TOLERANCE_NS:
             logger.error(
-                f"Synchronized start time {start_time_ns} is more than 1s after first message time "
-                f"{first_message_time_ns}"
+                f"Synchronized start time {start_time_ns} is more than "
+                f"{START_TIME_TOLERANCE_NS / 1e9:.0f}s after first message time {first_message_time_ns}"
                 f" (difference: {(start_time_ns - first_message_time_ns) / 1e9:.3f} s)"
             )
 
@@ -225,8 +235,8 @@ class TemporalSynchronizer:
     def _check_end_time(self, end_time_ns: int, last_message_time_ns: int) -> None:
         if abs(end_time_ns - last_message_time_ns) > END_TIME_TOLERANCE_NS:
             logger.error(
-                f"Synchronized end time {end_time_ns} is more than 1s before last message time "
-                f"{last_message_time_ns}"
+                f"Synchronized end time {end_time_ns} is more than "
+                f"{END_TIME_TOLERANCE_NS / 1e9:.0f}s before last message time {last_message_time_ns}"
                 f" (difference: {(end_time_ns - last_message_time_ns) / 1e9:.3f} s)"
             )
 

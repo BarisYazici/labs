@@ -5,6 +5,7 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
+from lerobot.datasets.compute_stats import get_feature_stats  # type: ignore[import-not-found]
 from loguru import logger
 
 from lerobot_conversion.lerobot_utils import get_observation_state_feature_name
@@ -41,7 +42,12 @@ class LeRobotParquetWriter:
         logger.info(f"LeRobotParquetWriter initialized: {output_dir}")
 
     def write_episode_data(
-        self, synchronized_data: list[Observation], episode_index: int, chunk_index: int
+        self,
+        synchronized_data: list[Observation],
+        episode_index: int,
+        chunk_index: int,
+        task_index: int = 0,
+        global_index_start: int = 0,
     ) -> EpisodeMetadata:
         """Write episode data to Parquet format.
 
@@ -49,6 +55,9 @@ class LeRobotParquetWriter:
             synchronized_data: Synchronized observations/actions
             episode_index: Episode number
             chunk_index: Chunk number for organizing data
+            task_index: Task id for this episode (indexes tasks.jsonl); LeRobot reads it per row.
+            global_index_start: Global cumulative frame index of this episode's first frame; the
+                dataset-wide ``index`` column continues across episodes.
 
         Returns:
             Episode metadata for tracking
@@ -60,7 +69,9 @@ class LeRobotParquetWriter:
         total_frames = len(synchronized_data)
 
         for frame_idx, observation in enumerate(synchronized_data):
-            row = self._create_parquet_row(observation, episode_index, frame_idx, total_frames)
+            row = self._create_parquet_row(
+                observation, episode_index, frame_idx, total_frames, task_index, global_index_start + frame_idx
+            )
             rows.append(row)
 
         # Convert to DataFrame
@@ -76,7 +87,7 @@ class LeRobotParquetWriter:
         logger.info(f"Wrote {len(df)} rows to {parquet_file}")
 
         # Generate episode metadata
-        return EpisodeMetadata(
+        episode_meta = EpisodeMetadata(
             episode_index=episode_index,
             chunk_index=chunk_index,
             frame_count=len(synchronized_data),
@@ -85,9 +96,33 @@ class LeRobotParquetWriter:
             end_timestamp_ns=synchronized_data[-1].timestamp_ns,
             parquet_file=str(parquet_file.relative_to(self.output_dir)),
         )
+        return episode_meta, self._numeric_stats(df)
+
+    @staticmethod
+    def _numeric_stats(df: pd.DataFrame) -> dict[str, dict[str, np.ndarray]]:
+        """Per-column min/max/mean/std/count for every (non-image) parquet column.
+
+        Real normalisation stats are required for training — LeRobot's make_dataset uses
+        them and errors if a feature is missing. Vector columns (observation.state, action)
+        are object-typed arrays that we stack to (T, dim); scalar columns stay (T,).
+        Image stats are computed separately (images live in the video, not the parquet).
+        """
+        stats: dict[str, dict[str, np.ndarray]] = {}
+        for col in df.columns:
+            series = df[col]
+            arr = np.stack(series.to_numpy()) if series.dtype == object else series.to_numpy()
+            arr = arr.astype(np.float32)
+            stats[col] = get_feature_stats(arr, axis=0, keepdims=arr.ndim == 1)
+        return stats
 
     def _create_parquet_row(
-        self, observation: Observation, episode_index: int, frame_index: int, total_frames: int = 0
+        self,
+        observation: Observation,
+        episode_index: int,
+        frame_index: int,
+        total_frames: int = 0,
+        task_index: int = 0,
+        global_index: int = 0,
     ) -> dict[str, Any]:
         """Create a single Parquet row from observation data.
 
@@ -101,9 +136,11 @@ class LeRobotParquetWriter:
             Row dictionary for Parquet
         """
         row: dict[str, Any] = {
+            "index": np.int64(global_index),  # global cumulative frame index across the dataset
             "episode_index": episode_index,
             "frame_index": frame_index,
             "timestamp": observation.timestamp_ns / 1e9,  # Convert to seconds
+            "task_index": np.int64(task_index),  # indexes tasks.jsonl; LeRobot reads this per row
         }
 
         for topic, observation_state in observation.state.items():

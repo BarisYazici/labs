@@ -2,6 +2,9 @@ import os
 from dataclasses import dataclass
 
 
+_DEFAULT_CORS_ORIGINS = "http://localhost:3000,http://localhost:5173,http://127.0.0.1:3000,http://127.0.0.1:5173"
+
+
 @dataclass
 class CORSConfig:
     """Configuration for Cross-Origin Resource Sharing (CORS) settings."""
@@ -20,8 +23,10 @@ def load_cors_config() -> CORSConfig:
     Returns:
         CORSConfig: A configuration object with CORS settings
     """
-    # Get CORS_ORIGINS from environment or use default "*"
-    origins_str: str = os.environ.get("CORS_ORIGINS", "*")
+    # Get CORS_ORIGINS from environment, or default to the local UI dev origins.
+    # "*" is unsafe here because allow_credentials=True below; the default
+    # is an explicit allowlist; override CORS_ORIGINS for other deployments.
+    origins_str: str = os.environ.get("CORS_ORIGINS", _DEFAULT_CORS_ORIGINS)
     # Split by comma if multiple origins are specified
     origins: list[str] = [origin.strip() for origin in origins_str.split(",")]
 

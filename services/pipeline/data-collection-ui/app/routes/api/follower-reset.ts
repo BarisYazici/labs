@@ -14,7 +14,7 @@ export async function action({ context: { DATA_COLLECTION_CLIENT: client } }: Ro
     if (err instanceof DOMException && err.name === 'TimeoutError') {
       await unwrapOrThrow(client.POST('/api/v1/teleop/stop'))
       await unwrapOrThrow(client.POST('/api/v1/teleop/start'))
-      return data({ error: 'Sync timed out, teleoperation restarted' }, { status: 500 })
+      return data({ error: 'Engaging the arm timed out, teleoperation restarted' }, { status: 500 })
     }
 
     // Upstream returned an HTTP error (e.g. 500 from DC when coordinators are IDLE).
@@ -26,7 +26,11 @@ export async function action({ context: { DATA_COLLECTION_CLIENT: client } }: Ro
       'type' in err &&
       (err as Record<string, unknown>).type === 'DataWithResponseInit'
     ) {
-      return data({ error: 'Sync failed, robots may not be ready' }, { status: 500 })
+      // Surface the backend's detail (e.g. "Leader device (VR headset) offline — cannot
+      // engage arm") instead of a generic message when it is available.
+      const upstream = (err as { data?: { upstream?: { detail?: unknown } } }).data?.upstream
+      const detail = typeof upstream?.detail === 'string' ? upstream.detail : null
+      return data({ error: detail ?? 'Engaging the arm failed, robots may not be ready' }, { status: 500 })
     }
 
     throw err

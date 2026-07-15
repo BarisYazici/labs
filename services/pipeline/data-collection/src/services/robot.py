@@ -46,6 +46,22 @@ class BaseRobotService:
             logger.warning(f"Failed to initialize ROS2: {e}")
             self.node = None
 
+    def count_topic_publishers(self, topic: str) -> int:
+        """Return the number of publishers currently registered on ``topic``.
+
+        Uses a ROS 2 graph query on the persistent node (no subscription, no wait),
+        so it is cheap enough for request-path liveness checks.
+
+        Args:
+            topic: Absolute ROS 2 topic name to query.
+
+        Raises:
+            RuntimeError: If the ROS 2 node is not available.
+        """
+        if self.node is None:
+            raise RuntimeError("ROS2 node not available")
+        return len(self.node.get_publishers_info_by_topic(topic))
+
     def cleanup(self) -> None:
         """Destroy the ROS 2 node and shut down rclpy if this instance owns it."""
         if self._spin_executor is not None:

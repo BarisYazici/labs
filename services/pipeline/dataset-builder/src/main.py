@@ -9,8 +9,10 @@ from typing import Any
 from loguru import logger
 
 from services.dataset_builder import (
+    BatchDatasetBuildRequest,
     SingleDatasetBuildRequest,
     UnsupportedDatasetFormatError,
+    build_batch_dataset,
     build_single_dataset,
     list_supported_formats,
 )
@@ -99,6 +101,15 @@ def parse_args() -> argparse.Namespace:
     single_parser = subparsers.add_parser("single", help="Build a dataset from a single MCAP file")
     single_parser.add_argument("--input", "-i", type=Path, required=True, help="Input MCAP file")
 
+    batch_parser = subparsers.add_parser(
+        "batch", help="Build ONE multi-episode dataset from many MCAP files"
+    )
+    batch_group = batch_parser.add_mutually_exclusive_group(required=True)
+    batch_group.add_argument(
+        "--input-dir", type=Path, help="Directory scanned recursively for *.mcap (sorted by path)"
+    )
+    batch_group.add_argument("--inputs", type=Path, nargs="+", help="Explicit, ordered list of MCAP files")
+
     args = parser.parse_args()
 
     if not args.command:
@@ -153,6 +164,35 @@ def run_single_build(args: argparse.Namespace) -> None:
         logger.info(f"  {file_type}: {file_path}")
 
 
+def run_batch_build(args: argparse.Namespace) -> None:
+    """Run a multi-episode dataset build from many MCAP files."""
+    if args.inputs:
+        inputs: list[Path] = list(args.inputs)
+    else:
+        inputs = sorted(args.input_dir.rglob("*.mcap"))
+    if not inputs:
+        raise FileNotFoundError(f"No MCAP files found for batch build (input-dir={args.input_dir})")
+
+    logger.info(f"Batch building dataset '{args.dataset_name}' from {len(inputs)} MCAP files")
+    request = BatchDatasetBuildRequest(
+        input_paths=inputs,
+        output_dir=args.output,
+        target_format=args.format,
+        target_fps=args.fps,
+        dataset_name=args.dataset_name,
+        station_config_path=args.station_config,
+        recorder_config_path=args.recorder_config,
+        modality_config_path=args.modality_config,
+    )
+
+    result: dict[str, Any] = build_batch_dataset(request)
+    logger.info(f"Batch build completed: {result['episode_count']} episodes")
+    logger.info(f"Dataset directory: {result['dataset_dir']}")
+    logger.info("Generated metadata files:")
+    for file_type, file_path in result["metadata_files"].items():
+        logger.info(f"  {file_type}: {file_path}")
+
+
 def main() -> None:
     """Main CLI entry point."""
     args = parse_args()
@@ -161,6 +201,8 @@ def main() -> None:
     try:
         if args.command == "single":
             run_single_build(args)
+        elif args.command == "batch":
+            run_batch_build(args)
     except (FileNotFoundError, ValueError, UnsupportedDatasetFormatError) as exc:
         logger.error(str(exc))
         sys.exit(1)

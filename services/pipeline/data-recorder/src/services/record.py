@@ -280,20 +280,6 @@ class RecordService:
                 process.wait()
             return False
 
-    def _get_process_output(self, process: subprocess.Popen[bytes] | None) -> tuple[str, str]:
-        """Get the stdout and stderr output from a process.
-
-        Note: With DEVNULL pipes, no output is available. This method exists
-        for interface compatibility and always returns empty strings.
-
-        Args:
-            process: The subprocess.Popen instance to get output from
-
-        Returns:
-            Tuple of (stdout, stderr) as empty strings
-        """
-        return "", ""
-
     def start_recording(self, episode_id: UUID) -> StartRecordResponse:
         """Start recording data using a subprocess.
 
@@ -353,17 +339,23 @@ class RecordService:
                 # Give the process a moment to start and check if it's still running
                 time.sleep(0.5)
                 if self.recording_process is None or self.recording_process.poll() is not None:
-                    # Process exited immediately, check stderr
-                    _, stderr = self._get_process_output(self.recording_process)
+                    # Process exited immediately. Its stdout/stderr are redirected to DEVNULL
+                    # (see _start_ros2_recording), so we can't surface the failure reason here —
+                    # point the operator at the container logs instead.
+                    exit_code = self.recording_process.poll() if self.recording_process is not None else None
                     self.recording_process = None
                     self.episode_id = None
 
+                    error_msg = (
+                        f"Recording process failed to start (exit code {exit_code}). "
+                        "Check the data-recorder container logs for details."
+                    )
+
                     # Update metadata to reflect error
                     metadata.status = "error"
-                    metadata.error_message = f"Recording process failed to start: {stderr}"
+                    metadata.error_message = error_msg
                     self.record_metadata_repo.update(metadata)
 
-                    error_msg = f"Recording process failed to start: {stderr}"
                     logger.error(error_msg)
                     return StartRecordResponse(status="error", message=error_msg)
 
@@ -397,7 +389,7 @@ class RecordService:
 
                 self.episode_id = None
                 self.is_recording = False
-                return StartRecordResponse(status="error", message=f"Failed to start recording: {e}")
+                return StartRecordResponse(status="error", message="Failed to start recording. Check server logs.")
 
     def stop_recording(self) -> StopRecordResponse:
         """Stop recording data by terminating the subprocess.
@@ -434,7 +426,7 @@ class RecordService:
                 )
             except Exception as e:
                 logger.error(f"Failed to stop recording: {e}")
-                return StopRecordResponse(status="error", message=f"Failed to stop recording: {e}")
+                return StopRecordResponse(status="error", message="Failed to stop recording. Check server logs.")
 
     def _stop_recording_process(self) -> None:
         """Helper method to stop the recording process.
@@ -449,13 +441,6 @@ class RecordService:
 
         # Stop the process
         self._stop_ros2_recording(self.recording_process)
-
-        # Get process output for logging
-        stdout, stderr = self._get_process_output(self.recording_process)
-        if stdout:
-            logger.debug(f"Recording process stdout: {stdout}")
-        if stderr:
-            logger.debug(f"Recording process stderr: {stderr}")
 
         self.recording_process = None
 
@@ -589,7 +574,9 @@ class RecordService:
             except Exception as e:
                 error_msg = f"Failed to delete recording for episode ID {episode_id}: {e}"
                 logger.error(error_msg)
-                return DeleteRecordResponse(status="error", message=f"Failed to delete recording: {e}")
+                return DeleteRecordResponse(
+                    status="error", message="Failed to delete recording. Check server logs."
+                )
 
     def shutdown(self) -> None:
         """Clean up resources when the service is shutting down."""

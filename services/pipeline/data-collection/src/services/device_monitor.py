@@ -40,6 +40,7 @@ from sqlalchemy.orm import Session
 
 from configs.data_collection import DataCollectionConfig
 from configs.station import (
+    FRANKA_VR_LEADER_DEVICE,
     ObserverDevice,
     RealSenseCameraConfig,
     RobotObserverConfig,
@@ -52,6 +53,9 @@ from db import SessionLocal
 from helpers.rclpy_guard import safe_init
 from models.db import DeviceDB, DeviceStatusDB, DeviceTypeDB
 from repos.devices import DeviceRepo
+
+#: Synthetic device id under which the VR headset health chip is registered.
+VR_HEADSET_DEVICE_ID: str = "vr_headset"
 
 
 class DeviceMonitor:
@@ -338,12 +342,40 @@ class DeviceMonitor:
             except Exception as e:
                 logger.error("Error during node cleanup in device monitor: {}", e)
 
+    def _vr_headset_monitor_config(self) -> TeleopRobotConfig | None:
+        """Build the monitoring config for the VR headset health chip, if configured.
+
+        Stations teleoperated through the franka-vr node declare
+        ``leader_device: franka_vr`` on their teleop robots. All such leader topics
+        are published by the single VR headset bridge, so one synthetic device is
+        derived whose health is publisher existence on the first VR leader topic.
+
+        Returns:
+            A leader-only copy of the first VR teleop robot's config (follower and
+            observer topics cleared so only the leader topic is monitored), or
+            ``None`` when no teleop robot uses a VR leader (e.g. GELLO rigs).
+        """
+        for teleop_robot in self.station_config.embodiment.teleop_robots or []:
+            cfg: TeleopRobotConfig = teleop_robot.config
+            if cfg.leader_device != FRANKA_VR_LEADER_DEVICE or not cfg.leader_topic:
+                continue
+            return cfg.model_copy(
+                update={
+                    "leader_topic": cfg.resolve_topic(cfg.leader_topic),
+                    "follower_topic": "",
+                    "observer_topics": None,
+                }
+            )
+        return None
+
     def _sync_config_to_db(self, repo: DeviceRepo) -> None:
         """Synchronize station configuration devices to the database.
 
         This method reads the station configuration and ensures all configured
         devices (teleop robots and observer devices) are present in the database
-        with UNKNOWN status initially.
+        with UNKNOWN status initially. When a teleop robot is driven by the VR
+        headset (``leader_device: franka_vr``), an additional synthetic device is
+        registered so the headset's liveness shows up as its own status chip.
 
         Args:
             repo: Device repository for database operations
@@ -357,6 +389,16 @@ class DeviceMonitor:
                 config=teleop_robot.config.model_dump(),
             )
             logger.debug("Upserted teleop robot {} into DB", teleop_robot.id)
+
+        vr_headset_config: TeleopRobotConfig | None = self._vr_headset_monitor_config()
+        if vr_headset_config is not None:
+            repo.upsert(
+                device_id=VR_HEADSET_DEVICE_ID,
+                device_type=DeviceTypeDB.TELEOP_ROBOT,
+                status=DeviceStatusDB.UNKNOWN,
+                config=vr_headset_config.model_dump(),
+            )
+            logger.debug("Upserted VR headset device {} into DB", VR_HEADSET_DEVICE_ID)
 
         observer_devices: list[ObserverDevice] = self.station_config.embodiment.observer_devices or []
         for observer_device in observer_devices:

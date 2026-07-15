@@ -25,10 +25,8 @@ def get_devices(
     Raises:
         HTTPException: If an error occurs while retrieving devices.
     """
-    # logger.info(f"[GET] /api/v1/devices | Filters: type={device_type}")
     try:
         devices: list[DeviceResponse] = device_service.get_devices(device_type)
-        # logger.info(f"Retrieved {len(devices)} devices (type={device_type})")
         return devices
     except Exception as e:
         logger.error(f"Failed to get devices: {e}")

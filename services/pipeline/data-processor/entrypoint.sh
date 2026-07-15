@@ -2,8 +2,8 @@
 
 set -eo pipefail
 
-source /opt/ros/jazzy/setup.bash
-echo "source /opt/ros/jazzy/setup.bash" >>~/.bashrc
+source /usr/local/lib/labs-entrypoint.sh
+labs_source_ros
 
 # For debugging
 # sleep infinity

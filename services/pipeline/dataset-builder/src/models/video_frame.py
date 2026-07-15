@@ -7,7 +7,8 @@ class VideoFrame(BaseModel):
 
     Attributes:
         frame_index: Index of the frame in the sequence.
-        timestamp_ns: Timestamp in epoch nanoseconds.
+        timestamp_ns: Capture time (sensor ``header.stamp``) in epoch nanoseconds.
+        log_time_ns: Bag arrival time (``log_time``) in epoch nanoseconds.
         video_frame_index: Frame index within the video stream.
         image: Image data as an opencv MatLike object.
         height: Height of the image in pixels.
@@ -17,6 +18,7 @@ class VideoFrame(BaseModel):
 
     frame_index: int
     timestamp_ns: int
+    log_time_ns: int
     video_frame_index: int
     image: MatLike
     height: int

@@ -6,6 +6,7 @@ import { useToast } from '@/components/Toasts'
 import { getButtonActions, KEYBOARD_CONFIG } from './config'
 import TeleoperationButton from './TeleoperationButton'
 import type { ButtonPlacement } from './types'
+import useErrorFeedback from './useErrorFeedback'
 import useReviewFeedback from './useReviewFeedback'
 
 type TeleoperationActionsProps = {
@@ -19,6 +20,7 @@ export default function TeleoperationActions({ workflowState, recordingState }: 
   const fetcher = useFetcher()
   const toast = useToast()
   useReviewFeedback(fetcher)
+  useErrorFeedback(fetcher)
   const isBusy = fetcher.state !== 'idle'
 
   const [stableWorkflow, setStableWorkflow] = useState(workflowState)

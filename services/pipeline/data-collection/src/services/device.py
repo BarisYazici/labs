@@ -14,7 +14,7 @@ class DeviceService:
 
     def get_devices(self, device_type: str | None = None) -> list[DeviceResponse]:
         """Return a list of devices for the configured project."""
-        db_devices: list[DeviceDB] = list(self.repo.get_all())
+        db_devices: list[DeviceDB] = list(self.repo.get_all(device_type=device_type))
 
         devices: list[DeviceResponse] = []
         for device in db_devices:

@@ -59,13 +59,17 @@ class MCAPReader:
 
         logger.info(f"MCAP Reader initialized for: {mcap_path}")
 
-    def read_messages(
-        self, camera_topics: list[str]
+    def read_messages(  # noqa: C901
+        self, camera_topics: list[str], exclude_topics: list[str] | None = None
     ) -> tuple[dict[str, list[dict[str, Any]]], dict[str, list[dict[str, Any]]]]:
         """Read messages from MCAP file and separate image data from non-image data.
 
         Args:
             camera_topics: List of camera topics to extract as image data
+            exclude_topics: Topics to drop entirely (neither image nor preserved).
+                Used for FFMPEGPacket camera topics, which are repackaged separately
+                via :meth:`read_ffmpeg_packets` and must not be copied verbatim into
+                the processed MCAP.
 
         Returns:
             Tuple of (image_data, non_image_data) where:
@@ -74,6 +78,7 @@ class MCAPReader:
         """
         image_data: dict[str, list[dict[str, Any]]] = {}
         non_image_data: dict[str, list[dict[str, Any]]] = {}
+        excluded: set[str] = set(exclude_topics or [])
 
         # Initialize empty lists for camera topics
         for topic in camera_topics:
@@ -97,6 +102,9 @@ class MCAPReader:
 
                     topic_name: str = channel.topic
 
+                    if topic_name in excluded:
+                        # Repackaged elsewhere (FFMPEGPacket) — do not preserve verbatim.
+                        continue
                     if topic_name in camera_topics:
                         # Delegate image parsing to helper
                         self._handle_image_message(schema, channel, message, ros_message, image_data)
@@ -222,6 +230,83 @@ class MCAPReader:
             logger.error(f"Failed to discover image topics from MCAP: {e}")
 
         return sorted(topics)
+
+    def discover_ffmpeg_topics(self) -> list[str]:
+        """Scan the MCAP and return topics carrying ``ffmpeg_image_transport_msgs/FFMPEGPacket``.
+
+        The fr3_station recorder captures the ZED wrapper's pre-encoded
+        ``.../image_rect_color/ffmpeg`` topic instead of raw ``sensor_msgs/Image``.
+        """
+        topics: set[str] = set()
+
+        try:
+            with open(self.mcap_path, "rb") as f:
+                reader: mcap.reader.McapReader = mcap.reader.make_reader(f)
+                for schema, channel, _message in reader.iter_messages():
+                    try:
+                        if getattr(schema, "name", None) == "ffmpeg_image_transport_msgs/msg/FFMPEGPacket":
+                            topics.add(channel.topic)
+                    except Exception as exc:
+                        logger.debug("Malformed MCAP entry during ffmpeg discovery: %s", exc)
+        except Exception as e:
+            logger.error(f"Failed to discover ffmpeg topics from MCAP: {e}")
+
+        return sorted(topics)
+
+    def read_ffmpeg_packets(self, ffmpeg_topics: list[str]) -> dict[str, list[dict[str, Any]]]:
+        """Read ``FFMPEGPacket`` messages for the given topics into per-topic frame lists.
+
+        Each returned record mirrors the FFMPEGPacket fields plus the arrival
+        ``log_time`` (``timestamp``) and the ROS capture ``header.stamp``
+        (``ros_timestamp``) needed for capture-time alignment downstream.
+        """
+        packet_data: dict[str, list[dict[str, Any]]] = {topic: [] for topic in ffmpeg_topics}
+        if not ffmpeg_topics:
+            return packet_data
+
+        wanted = set(ffmpeg_topics)
+        try:
+            with open(self.mcap_path, "rb") as f:
+                decoder_factories: list[DecoderFactory] = [DecoderFactory()]
+                reader = mcap.reader.make_reader(f, decoder_factories=decoder_factories)
+                for schema, channel, message, ros_message in reader.iter_decoded_messages():
+                    if channel.topic not in wanted or ros_message is None:
+                        continue
+                    if getattr(schema, "name", None) != "ffmpeg_image_transport_msgs/msg/FFMPEGPacket":
+                        continue
+                    try:
+                        packet_data[channel.topic].append(
+                            {
+                                "timestamp": message.log_time,
+                                "publish_time": message.publish_time,
+                                "ros_timestamp": {
+                                    "sec": ros_message.header.stamp.sec,
+                                    "nanosec": ros_message.header.stamp.nanosec,
+                                },
+                                "frame_id": ros_message.header.frame_id,
+                                "width": ros_message.width,
+                                "height": ros_message.height,
+                                "encoding": ros_message.encoding,
+                                "pts": ros_message.pts,
+                                "flags": ros_message.flags,
+                                "is_bigendian": ros_message.is_bigendian,
+                                "data": ros_message.data,
+                            }
+                        )
+                    except Exception as exc:
+                        # A skipped packet desyncs the frame/stamp counts downstream, so fail
+                        # loudly here rather than silently dropping a frame (consistent with
+                        # the outer read failure below).
+                        logger.error("Failed to parse FFMPEGPacket on %s: %s", channel.topic, exc)
+                        raise
+        except Exception as e:
+            logger.error(f"Failed to read FFMPEG packets from MCAP: {e}")
+            raise
+
+        for topic, packets in packet_data.items():
+            logger.info(f"{topic}: {len(packets)} FFMPEG packets")
+
+        return packet_data
 
     def read_original_metadata(self) -> dict[str, Any]:
         """Read original MCAP metadata to preserve it in converted file."""

@@ -20,3 +20,4 @@ class SystemGetResponse(BaseModel):
     system_status: str
     station_id: str
     active_episode: ActiveEpisode | None = None
+    episode_count: int = 0

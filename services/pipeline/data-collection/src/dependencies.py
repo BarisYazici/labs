@@ -5,12 +5,12 @@ from __future__ import annotations
 from functools import lru_cache
 
 from fastapi import Depends
-from fastapi.security import HTTPBearer
 from loguru import logger
 from sqlalchemy.orm import Session
 
 from configs.data_collection import DataCollectionConfig, load_data_collection_config
 from configs.data_recorder import DataRecorderConfig, load_data_recorder_config
+from configs.inference import InferenceConfig, load_inference_config
 from configs.station import StationConfig, load_station_config
 from configs.tasks import TasksConfig, load_tasks_config
 from db import get_db
@@ -22,6 +22,7 @@ from repos.tasks import TaskRepo
 from services.device import DeviceService
 from services.episode import EpisodeService
 from services.franka_robot import FrankaRobotService
+from services.inference import InferenceService
 from services.recording import RecordingService
 from services.system import SystemService
 from services.task import TaskService
@@ -34,9 +35,7 @@ _robot_service_instance: FrankaRobotService | None = None
 _workflow_state_machine_instance: FrankaWorkflowStateMachine | None = None
 _recording_state_machine_instance: RecordingStateMachine | None = None
 _teleop_service_instance: TeleopService | None = None
-
-# Security
-security = HTTPBearer()
+_inference_service_instance: InferenceService | None = None
 
 
 def get_data_collection_config() -> DataCollectionConfig:
@@ -111,6 +110,18 @@ def get_teleop_service(
         _teleop_service_instance = TeleopService(station_config, state_machine, robot_service)
         logger.info("Initialized TeleopService")
     return _teleop_service_instance
+
+
+def get_inference_service(
+    robot_service: FrankaRobotService = Depends(get_robot_service),
+) -> InferenceService:
+    """Get the inference service singleton instance."""
+    global _inference_service_instance  # noqa: PLW0603
+    if _inference_service_instance is None:
+        inference_config: InferenceConfig = load_inference_config()
+        _inference_service_instance = InferenceService(inference_config, robot_service)
+        logger.info("Initialized InferenceService")
+    return _inference_service_instance
 
 
 def get_episode_service(

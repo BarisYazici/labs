@@ -189,11 +189,10 @@ class MCAPVideoExtractor:
                                     video_format = field_str
                                 elif len(field_str) < max_string_field_len:  # Likely frame_id
                                     frame_id = field_str
-                            except Exception:
+                            except Exception as exc:
                                 logger.debug(
-                                    "Non-string/undecodable field while parsing CompressedVideo metadata: {exc}"
+                                    f"Non-string/undecodable field while parsing CompressedVideo metadata: {exc}"
                                 )
-                                pass  # Not a string field
                         else:
                             break
                     # Skip other wire types
@@ -275,18 +274,18 @@ class MCAPVideoExtractor:
             logger.error(f"Failed to convert video to MP4: {e}")
             raise
 
-    def save_metadata_to_file(self, metadata: dict[str, Any]) -> Path:
+    def save_metadata_to_file(self, metadata: dict[str, Any]) -> Path | None:
         """Save metadata to a JSON file.
 
         Args:
             metadata: Metadata dictionary extracted from MCAP
 
         Returns:
-            Path to the created metadata JSON file
+            Path to the created metadata JSON file, or None if nothing was saved
         """
         if not metadata:
             logger.warning("No metadata to save")
-            return Path()
+            return None
 
         # Generate metadata filename based on input MCAP file
         mcap_basename: str = self.mcap_path.stem
@@ -302,7 +301,7 @@ class MCAPVideoExtractor:
 
         except Exception as e:
             logger.error(f"Failed to save metadata to file: {e}")
-            return Path()
+            return None
 
     def print_metadata(self, metadata: dict[str, Any]) -> None:
         """Print formatted metadata information.
@@ -458,7 +457,7 @@ Usage Notes:
         logger.info("\nProcessing completed successfully!")
         if not args.metadata_only:
             logger.info(f"Output directory: {extractor.output_dir}")
-        if metadata_file.exists():
+        if metadata_file is not None:
             logger.info(f"Metadata file: {metadata_file}")
         logger.info(f"Metadata sections: {len(metadata)}")
 

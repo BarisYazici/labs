@@ -1,7 +1,9 @@
-import { Brackets, Gamepad2, Rotate3d, Video } from 'lucide-react'
+import { Brackets, Gamepad2, Headset, Rotate3d, Video } from 'lucide-react'
 
 export default function mapKnownDeviceToIcon(id: string) {
   switch (id) {
+    case 'vr_headset':
+      return Headset
     case 'left_arm':
     case 'right_arm':
       return Gamepad2

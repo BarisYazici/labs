@@ -69,29 +69,29 @@ class LeRobotMetadataGenerator:
         logger.info(f"Wrote {len(task_definitions)} tasks to {tasks_file}")
         return tasks_file
 
-    def write_episodes_stats_metadata(self, episode_index: int, features: dict[str, Feature]) -> Path:
-        """Write episodes_stats.jsonl file.
+    def write_episodes_stats_metadata(self, episodes_stats: list[dict[str, Any]]) -> Path:
+        """Write episodes_stats.jsonl, one line per episode, from REAL computed stats.
+
+        Args:
+            episodes_stats: per-episode stats dicts (feature -> {min,max,mean,std,count}),
+                in episode-index order, as produced during conversion. Real stats are
+                required for training normalisation; zero/empty placeholders break
+                LeRobot's make_dataset (missing image keys / degenerate normalisation).
 
         Returns:
             Path to episodes_stats.jsonl file
         """
         episodes_stats_file: Path = self.meta_dir / "episodes_stats.jsonl"
 
-        # Empty buffer: stats are not computed in-memory here. LeRobot handles this gracefully
-        # by producing zero-filled stats, which downstream consumers recompute on load.
-        episode_buffer: dict[str, list[str] | np.ndarray] = {}
-        episode_stats = compute_episode_stats(
-            episode_buffer, {key: feature.to_dict for key, feature in features.items()}
-        )
-
-        # Re-create the episodes_stats_file to ensure it's fresh
+        # Re-create the file fresh, then append one line per episode.
         if episodes_stats_file.exists():
             episodes_stats_file.unlink()
         episodes_stats_file.touch()
 
-        write_episode_stats(episode_index, episode_stats, self.output_dir)
+        for episode_index, episode_stats in enumerate(episodes_stats):
+            write_episode_stats(episode_index, episode_stats, self.output_dir)
 
-        logger.info(f"Wrote episodes stats to {episodes_stats_file}")
+        logger.info(f"Wrote episodes stats for {len(episodes_stats)} episodes to {episodes_stats_file}")
         return episodes_stats_file
 
     def write_dataset_info(
@@ -100,6 +100,7 @@ class LeRobotMetadataGenerator:
         features: dict[str, Feature],
         fps: int = 20,
         additional_info: dict[str, Any] | None = None,
+        task_definitions: list[dict[str, Any]] | None = None,
     ) -> Path:
         """Write info.json file.
 
@@ -108,6 +109,8 @@ class LeRobotMetadataGenerator:
             features: Feature definitions from Parquet data
             fps: Dataset frame rate
             additional_info: Optional additional metadata
+            task_definitions: Registered task definitions (as written to tasks.jsonl); used
+                to derive ``total_tasks``. Defaults to a single task if omitted.
 
         Returns:
             Path to info.json file
@@ -119,13 +122,14 @@ class LeRobotMetadataGenerator:
         total_frames: int = sum(meta.frame_count for meta in episode_metadata_list)
         total_duration = int(sum(meta.duration_seconds for meta in episode_metadata_list))
         total_chunks = max((meta.chunk_index for meta in episode_metadata_list), default=-1) + 1
+        total_tasks: int = len(task_definitions) if task_definitions is not None else 1
 
         info_data: dict[str, Any] = {
             "codebase_version": "v2.1",
             "robot_type": None,
             "total_episodes": total_episodes,
             "total_frames": total_frames,
-            "total_tasks": 1,
+            "total_tasks": total_tasks,
             "total_videos": len([f for f in features if features[f].dtype == "video"]),
             "total_chunks": total_chunks,
             "chunks_size": DEFAULT_CHUNK_SIZE,
@@ -142,7 +146,7 @@ class LeRobotMetadataGenerator:
 
         # Add dataset creation metadata
         info_data["creation_metadata"] = {
-            "source": "labs-mcap-converter",
+            "source": "labs-dataset-builder",
             "conversion_method": "compressed_video_to_lerobot",
             "target_fps": fps,
             "synchronization_method": "linear_interpolation",
@@ -173,7 +177,11 @@ class LeRobotMetadataGenerator:
         return modality_file
 
     def create_dataset_readme(
-        self, dataset_name: str, description: str | None = None, additional_notes: str | None = None
+        self,
+        dataset_name: str,
+        description: str | None = None,
+        additional_notes: str | None = None,
+        fps: int = 20,
     ) -> Path:
         """Create a README.md file for the dataset.
 
@@ -181,6 +189,8 @@ class LeRobotMetadataGenerator:
             dataset_name: Name of the dataset
             description: Dataset description
             additional_notes: Additional notes about the dataset
+            fps: Dataset frame rate (must match the target FPS actually used for
+                synchronization/video encoding, not a hardcoded default)
 
         Returns:
             Path to README.md file
@@ -218,16 +228,16 @@ dataset/
 
 ## Data Format
 
-- **Parquet files**: Contain synchronized observation and action data at 20 Hz
-- **Video files**: MP4 format with AV1 compression
+- **Parquet files**: Contain synchronized observation and action data at {fps} Hz
+- **Video files**: MP4 format with H.264 compression
 - **Metadata files**: Episode, task, and feature definitions
 
 ## Conversion Details
 
 - Source: MCAP files with CompressedVideo and robot state data
-- Target FPS: 20 Hz
+- Target FPS: {fps} Hz
 - Synchronization: Linear interpolation of robot states and actions
-- Video format: AV1 compressed MP4 files
+- Video format: H.264 compressed MP4 files
 
 {additional_notes or ""}
 

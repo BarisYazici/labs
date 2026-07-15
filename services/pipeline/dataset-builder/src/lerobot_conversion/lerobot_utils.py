@@ -65,7 +65,12 @@ def get_action_names(sample_observation: Observation) -> list[str]:
     """
     action_names: list[str] = []
     for topic, action in sample_observation.action.items():
-        for name in action.names:
+        # The parquet `action` column concatenates action.values, so the feature must have one
+        # name per value. Velocity-command messages (e.g. VR joint_velocity) often carry values
+        # with an empty JointState.name field — synthesize positional names so the declared
+        # action shape matches the data width (otherwise the policy builds Linear(1, ...) etc.).
+        names = action.names if len(action.names) == len(action.values) else [str(i) for i in range(len(action.values))]
+        for name in names:
             action_names.append(f"{get_safe_topic_name(topic)}_{name}")
 
     return action_names

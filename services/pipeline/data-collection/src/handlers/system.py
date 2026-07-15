@@ -25,10 +25,8 @@ def get_system_info(
     Raises:
         HTTPException: If an error occurs while retrieving system information.
     """
-    # logger.info("[GET] /api/v1/system/info | System info requested")
     try:
         system: SystemGetResponse = system_service.get_system_info()
-        # logger.info("Retrieved system information")
         return SystemGetResponse.model_validate(system)
     except Exception as e:
         logger.error(f"Failed to get system information: {e}")

@@ -30,6 +30,7 @@ export default function Header() {
       <FrankaLogo className='h-8 w-8 fill-white' />
       <FrankaLink to='/collect'>COLLECT DATA</FrankaLink>
       <FrankaLink to='/episodes'>EPISODES</FrankaLink>
+      <FrankaLink to='/inference'>INFERENCE</FrankaLink>
     </header>
   )
 }

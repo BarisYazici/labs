@@ -16,11 +16,12 @@ from configs.logger import LoggerConfig, load_logger_config
 from configs.station import StationConfig, load_station_config
 from db import wait_for_db
 from dependencies import (
+    get_inference_service,
     get_robot_service,
     get_teleop_service,
     get_workflow_state_machine,
 )
-from handlers import camera, devices, episode, health, recording, system, tasks, teleop
+from handlers import camera, devices, episode, health, inference, recording, robot, system, tasks, teleop
 from helpers.logging import setup_logging
 from helpers.rclpy_guard import is_initialized, safe_init, safe_shutdown
 from repos.devices import DeviceRepo
@@ -36,15 +37,16 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     robot_service: FrankaRobotService = get_robot_service()
     workflow_state_machine: FrankaWorkflowStateMachine = get_workflow_state_machine(robot_service=robot_service)
     get_teleop_service(state_machine=workflow_state_machine, robot_service=robot_service)
+    get_inference_service(robot_service=robot_service)
 
     logger.info("Waiting for database to be available before startup")
 
     # Initialize ROS at lifespan startup
     try:
         safe_init()
-        logger.info("rclpy initialized at application startup: %s", is_initialized())
+        logger.info("rclpy initialized at application startup: {}", is_initialized())
     except Exception as e:
-        logger.error("Failed to initialize rclpy during app startup: %s", e)
+        logger.error("Failed to initialize rclpy during app startup: {}", e)
         raise
 
     # Block until DB is available
@@ -64,14 +66,14 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         try:
             monitor.stop()
         except Exception as e:
-            logger.error("Error while stopping device monitor: %s", e)
+            logger.error("Error while stopping device monitor: {}", e)
 
         # Shutdown rclpy if running.
         try:
             safe_shutdown()
             logger.info("rclpy shutdown at application shutdown")
         except Exception as e:
-            logger.error("Error shutting down rclpy during app shutdown: %s", e)
+            logger.error("Error shutting down rclpy during app shutdown: {}", e)
 
         logger.info("Exiting application lifespan: shutdown complete")
 
@@ -101,6 +103,8 @@ app.add_middleware(
 # Include routers for different handlers
 app.include_router(health.router, tags=["Health"])
 app.include_router(teleop.router, tags=["Teleoperation"])
+app.include_router(inference.router, tags=["Inference"])
+app.include_router(robot.router, tags=["Robot"])
 app.include_router(episode.router, tags=["Episode"])
 app.include_router(recording.router, tags=["Recording"])
 app.include_router(devices.router, tags=["Devices"])

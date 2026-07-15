@@ -85,7 +85,8 @@ class RecordMetadataRepo:
                 with open(file_path) as f:
                     data: dict[str, Any] = json.load(f)
                 return RecordMetadata(**data)
-            except json.JSONDecodeError:
+            except json.JSONDecodeError as e:
+                logger.warning(f"Failed to parse metadata JSON at {file_path}: {e}")
                 return None
 
     def update(self, metadata: RecordMetadata) -> bool:

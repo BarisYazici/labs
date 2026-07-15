@@ -5,9 +5,10 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from typing import Any
 from uuid import UUID
 
-from sqlalchemy import Select, select
+from sqlalchemy import Select, func, select
 from sqlalchemy.orm import Session
 
 from models.db import EpisodeDB, EpisodeLabelDB, EpisodeProcessedDB, EpisodeShippedDB, EpisodeStatusDB
@@ -69,12 +70,8 @@ class EpisodeRepo:
         stmt: Select[tuple[EpisodeDB]] = select(EpisodeDB).where(EpisodeDB.id == episode_id)
         return self.db.scalar(stmt)
 
-    def get_all(self, filters: EpisodeListFilters | None = None) -> Sequence[EpisodeDB]:
-        """Get all episodes with optional filters provided via EpisodeListFilters."""
-        if filters is None:
-            filters = EpisodeListFilters()
-
-        stmt: Select[tuple[EpisodeDB]] = select(EpisodeDB)
+    def _apply_filters(self, stmt: Select[Any], filters: EpisodeListFilters) -> Select[Any]:
+        """Apply EpisodeListFilters where-clauses (shared by get_all/count)."""
         if filters.status:
             stmt = stmt.where(EpisodeDB.status == EpisodeStatusDB(filters.status))
         if filters.processed:
@@ -85,9 +82,24 @@ class EpisodeRepo:
             stmt = stmt.where(EpisodeDB.task_id == filters.task_id)
         if filters.station_id:
             stmt = stmt.where(EpisodeDB.station_id == filters.station_id)
+        return stmt
+
+    def get_all(self, filters: EpisodeListFilters | None = None) -> Sequence[EpisodeDB]:
+        """Get all episodes with optional filters provided via EpisodeListFilters."""
+        if filters is None:
+            filters = EpisodeListFilters()
+
+        stmt: Select[tuple[EpisodeDB]] = self._apply_filters(select(EpisodeDB), filters)
         # Ensure deterministic ordering (newest first for episodes)
         stmt = stmt.order_by(EpisodeDB.created_at.desc()).offset(filters.offset).limit(filters.limit)
         return self.db.scalars(stmt).all()
+
+    def count(self, filters: EpisodeListFilters | None = None) -> int:
+        """Count episodes matching the filters (no limit/offset applied)."""
+        if filters is None:
+            filters = EpisodeListFilters()
+        stmt: Select[Any] = self._apply_filters(select(func.count()).select_from(EpisodeDB), filters)
+        return int(self.db.scalar(stmt) or 0)
 
     def update(  # noqa: PLR0913, C901
         self,

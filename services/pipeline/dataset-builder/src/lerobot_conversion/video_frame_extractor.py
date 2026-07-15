@@ -7,9 +7,31 @@ import cv2
 import ffmpeg  # type: ignore[import-untyped]
 from loguru import logger
 
+from lerobot_conversion.reversibility import FrameStamp
 from models.video_frame import VideoFrame
 
 COLOR_FRAME_SHAPE_LEN = 3
+
+
+def pair_frames_with_stamps(
+    frame_paths: list[Path], frame_stamps: list[FrameStamp]
+) -> list[tuple[Path, FrameStamp]]:
+    """Zip decoded-frame paths with their capture stamps by position.
+
+    Pure, ROS-free helper. Frame ``i`` (in decode order) pairs with
+    ``frame_stamps[i]``. On a length mismatch it logs a warning and pairs up to
+    ``min(len)`` — it never silently pads either side.
+    """
+    n_decoded = len(frame_paths)
+    n_stamps = len(frame_stamps)
+    if n_decoded != n_stamps:
+        logger.warning(
+            "decoded frame count ({}) != frame-stamp count ({}); pairing first {}",
+            n_decoded,
+            n_stamps,
+            min(n_decoded, n_stamps),
+        )
+    return list(zip(frame_paths, frame_stamps, strict=False))
 
 
 class VideoFrameExtractor:
@@ -60,6 +82,92 @@ class VideoFrameExtractor:
                 temp_video_path.unlink()
                 if temp_video_path in self.temp_files:
                     self.temp_files.remove(temp_video_path)
+
+    def extract_frames_with_stamps(
+        self, compressed_video_data: bytes, frame_stamps: list[FrameStamp]
+    ) -> list[VideoFrame]:
+        """Decode every original frame in order and pair it with its capture stamp.
+
+        Unlike :meth:`extract_frames`, this decodes all frames the encoder produced
+        (no fixed-``target_fps`` seek loop) so decode order matches the recorded
+        ``FrameStamp`` order. Frame ``i`` takes ``frame_stamps[i].capture_ns`` as its
+        ``timestamp_ns`` and ``frame_stamps[i].log_ns`` as its ``log_time_ns``. On a
+        decoded-vs-stamp count mismatch it pairs up to ``min(len)`` and warns — never pads.
+
+        Args:
+            compressed_video_data: Raw MP4/AV1 video bytes
+            frame_stamps: Per-frame capture/arrival stamps, in frame-index order
+
+        Returns:
+            List of VideoFrame with real capture and log timestamps
+        """
+        logger.info(
+            f"Extracting all frames from {len(compressed_video_data)} bytes of video data "
+            f"against {len(frame_stamps)} frame stamps"
+        )
+
+        temp_video_path: Path | None = None
+        try:
+            temp_video_path = self._write_temp_video(compressed_video_data)
+            frames = self._extract_all_frames_with_stamps(temp_video_path, frame_stamps)
+            logger.info(f"Extracted {len(frames)} frames paired with capture stamps")
+            return frames
+        except Exception as e:
+            logger.error(f"Failed to extract frames with stamps: {e}")
+            raise
+        finally:
+            if temp_video_path and temp_video_path.exists():
+                temp_video_path.unlink()
+                if temp_video_path in self.temp_files:
+                    self.temp_files.remove(temp_video_path)
+
+    def _extract_all_frames_with_stamps(
+        self, video_path: Path, frame_stamps: list[FrameStamp]
+    ) -> list[VideoFrame]:
+        """Decode all frames to PNGs via ffmpeg and pair them with ``frame_stamps``."""
+        if not frame_stamps:
+            logger.warning("No frame stamps provided; extracting zero frames")
+            return []
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp_dir_path = Path(temp_dir)
+            output_pattern = temp_dir_path / "frame_%06d.png"
+
+            try:
+                (
+                    ffmpeg.input(str(video_path))
+                    .output(str(output_pattern))
+                    .overwrite_output()
+                    .run(quiet=True, capture_stderr=True)
+                )
+            except ffmpeg.Error as e:
+                logger.error(f"FFmpeg failed to decode all frames: {e.stderr.decode() if e.stderr else str(e)}")
+                raise
+
+            frame_paths = sorted(temp_dir_path.glob("frame_*.png"))
+            logger.info(f"Decoded {len(frame_paths)} frames from video")
+
+            frames: list[VideoFrame] = []
+            for i, (frame_path, stamp) in enumerate(pair_frames_with_stamps(frame_paths, frame_stamps)):
+                frame_image = cv2.imread(str(frame_path))
+                if frame_image is None:
+                    logger.warning(f"Failed to read decoded frame {i} at {frame_path}")
+                    continue
+
+                frames.append(
+                    VideoFrame(
+                        frame_index=i,
+                        timestamp_ns=stamp.capture_ns,
+                        log_time_ns=stamp.log_ns,
+                        video_frame_index=stamp.frame_index,
+                        image=frame_image.copy(),
+                        height=frame_image.shape[0],
+                        width=frame_image.shape[1],
+                        channels=frame_image.shape[2] if len(frame_image.shape) == COLOR_FRAME_SHAPE_LEN else 1,
+                    )
+                )
+
+            return frames
 
     def _write_temp_video(self, video_data: bytes) -> Path:
         """Write video data to temporary file.
@@ -122,6 +230,9 @@ class VideoFrameExtractor:
                                 frame_data = VideoFrame(
                                     frame_index=i,
                                     timestamp_ns=frame_timestamp_ns,
+                                    # No real per-frame log_time in the fixed-fps seek path;
+                                    # mirror the synthesized capture time.
+                                    log_time_ns=frame_timestamp_ns,
                                     video_frame_index=i,  # Approximate
                                     image=frame_image.copy(),
                                     height=frame_image.shape[0],

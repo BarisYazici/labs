@@ -23,12 +23,25 @@ def loguru_format(record: dict[str, Any]) -> str:
     if path.startswith("/workspace/"):
         path = path.replace("/workspace/", "services/pipeline/data-recorder/")
     thread_id = record["thread"].id
+
+    # Protect against sinks that perform format-style interpolation on the entire format string: if the log message
+    # itself contains braces (for example when logging dicts like "{'limit': 10}"), Python's str.format used by some
+    # formatters may attempt to interpret those braces as placeholders and raise a KeyError. Escape braces in the
+    # message so they're treated literally in any downstream formatting.
+    msg_text: str = str(record.get("message", ""))
+    if "{" in msg_text or "}" in msg_text:
+        msg_text = msg_text.replace("{", "{{").replace("}", "}}")
+    # Escape angle brackets so that literal text like '<function ...>' or '<locals>' is not interpreted as a Loguru
+    # color directive. Prefixing with a backslash makes Colorizer treat them as literal characters.
+    if "<" in msg_text or ">" in msg_text:
+        msg_text = msg_text.replace("<", "\\<").replace(">", "\\>")
+
     return (
         f"<green>{record['time']:YYYY-MM-DD HH:mm:ss.SSS}</green> | "
         f"<magenta>{thread_id}</magenta> | "
         f"<level>{record['level']:<8}</level> | "
         f"<cyan>{path}:{record['line']}</cyan> | "
-        f"{record['message']}\n"
+        f"{msg_text}\n"
     )
 
 

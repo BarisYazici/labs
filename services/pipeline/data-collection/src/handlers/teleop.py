@@ -19,7 +19,7 @@ def start_teleop(
 ) -> TeleopResponse:
     """Start teleoperation mode.
 
-    Transitions the system from IDLE to TELEOP state, allowing the operator to control the robot.
+    Transitions the system from IDLE to READY state, allowing the operator to control the robot.
 
     Args:
         teleop_service: Injected TeleopService dependency.
@@ -45,7 +45,6 @@ def stop_teleop(
     """Stop teleoperation mode.
 
     Stops teleoperation and transitions the system back to IDLE state.
-    Note: This is a custom transition not explicitly defined in the state machine.
 
     Args:
         teleop_service: Injected TeleopService dependency.
@@ -85,8 +84,8 @@ def start_syncing(
     try:
         return teleop_service.start_syncing()
     except Exception as e:
-        logger.error(f"Failed to start syncing: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to start syncing: {e}") from e
+        logger.error(f"Failed to engage arm: {e}")
+        raise HTTPException(status_code=500, detail=f"Failed to engage arm: {e}") from e
 
 
 @router.get("/api/v1/teleop/status", response_model=TeleopStatusResponse)

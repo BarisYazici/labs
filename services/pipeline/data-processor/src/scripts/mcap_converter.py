@@ -1,14 +1,16 @@
-"""MCAP Video Converter - Convert Raw Image messages to H.264 CompressedVideo format.
+"""MCAP Video Converter - Convert Raw Image / FFMPEGPacket messages to CompressedVideo format.
 
-This script converts MCAP files containing individual Raw Image messages to H.264 compressed
-video format using Foxglove's CompressedVideo schema for better storage efficiency and
-playback performance.
+This is the standalone CLI form of the raw->processed conversion step, used when the
+data-processor service image is not available. It shares its conversion logic with
+:class:`services.data_processor.DataProcessor` via :mod:`services.mcap_conversion_core` so
+the two entry points cannot drift (see that module's docstring for the split of ownership).
 
 Architecture:
     - MCAPReader: Handle MCAP file reading and message parsing
-    - VideoEncoder: Handle video encoding with FFmpeg integration
+    - VideoEncoder: Handle video encoding with FFmpeg integration (raw Image topics)
     - MetadataManager: Handle reversibility metadata creation and storage
     - MCAPWriter: Handle output MCAP writing with metadata
+    - mcap_conversion_core: Shared per-topic conversion logic (raw + FFMPEGPacket topics)
 """
 
 import argparse
@@ -18,6 +20,7 @@ from typing import Any
 import yaml
 from loguru import logger
 
+from services.mcap_conversion_core import MCAPConversionResult, convert_mcap, generate_output_topic_name
 from services.mcap_reader import MCAPReader
 from services.mcap_writer import MCAPWriter
 from services.metadata_manager import MetadataManager
@@ -61,51 +64,18 @@ class MCAPConverter:
         logger.info("Starting MCAP conversion process...")
 
         try:
-            # Step 1: Read input MCAP and extract Raw Image messages
-            logger.info("Reading input MCAP file...")
-
-            # Read original metadata first (before file gets closed)
-            original_metadata: dict[str, Any] = self.mcap_reader.read_original_metadata()
-
-            # Then read messages
-            image_data, non_image_data = self.mcap_reader.read_messages(self.camera_topics)
-
-            # Step 2: Process each camera topic
-            converted_video_data: dict[str, dict[str, Any]] = {}
-            for topic in self.camera_topics:
-                if topic in image_data:
-                    logger.info(f"Processing camera topic: {topic}")
-                    frames: list[dict[str, Any]] = image_data[topic]
-
-                    # Encode frames to H.264 video
-                    video_data, encoding_metadata = self.video_encoder.encode_frames(frames, topic)
-
-                    # Generate output topic name
-                    output_topic: str = self._generate_output_topic_name(topic)
-                    converted_video_data[output_topic] = {
-                        "video_data": video_data,
-                        "metadata": encoding_metadata,
-                        "original_topic": topic,
-                    }
-
-                    logger.info(f"Converted {topic} -> {output_topic} ({len(frames)} frames)")
-                else:
-                    logger.warning(f"Camera topic not found in MCAP: {topic}")
-
-            # Step 3: Generate comprehensive metadata for reversibility
-            logger.info("Generating reversibility metadata...")
-            conversion_metadata: dict[str, Any] = self.metadata_manager.generate_metadata(
-                image_data, converted_video_data, self.config
+            result: MCAPConversionResult = convert_mcap(
+                self.mcap_reader,
+                self.video_encoder,
+                self.metadata_manager,
+                self.mcap_writer,
+                self.input_path,
+                self.config,
+                camera_topics=self.camera_topics,
             )
 
-            # Step 4: Write output MCAP with video data and preserved non-image topics
-            logger.info("Writing output MCAP file...")
-            self.mcap_writer.write_converted_mcap(
-                converted_video_data, non_image_data, conversion_metadata, original_metadata
-            )
-
-            # Step 5: Validation
-            self._validate_conversion(image_data, converted_video_data)
+            # Validation
+            self._validate_conversion(result.image_data, result.converted_video_data)
 
             logger.info(f"Conversion completed successfully: {self.output_path}")
 
@@ -118,23 +88,6 @@ class MCAPConverter:
             self.video_encoder.close()
             self.mcap_writer.close()
 
-    def _generate_output_topic_name(self, input_topic: str) -> str:
-        """Generate output topic name by replacing image suffix with 'compressed_video'.
-
-        Examples:
-            /frame_camera/D455/color/image_raw -> /frame_camera/D455/color/compressed_video
-            /zed/zed_node/left/image_rect_color -> /zed/zed_node/left/compressed_video
-        """
-        # Replace common image suffixes with compressed_video
-        suffixes_to_replace: list[str] = ["image_raw", "image_rect_raw", "image_rect_color"]
-
-        for suffix in suffixes_to_replace:
-            if input_topic.endswith(suffix):
-                return input_topic[: -len(suffix)] + "compressed_video"
-
-        # Fallback: append compressed_video
-        return input_topic + "/compressed_video"
-
     def _validate_conversion(self, image_data: dict[str, Any], video_data: dict[str, Any]) -> None:
         """Validate the conversion process."""
         logger.info("Validating conversion...")
@@ -143,7 +96,7 @@ class MCAPConverter:
         for topic in self.camera_topics:
             if topic in image_data:
                 original_frames: int = len(image_data[topic])
-                output_topic: str = self._generate_output_topic_name(topic)
+                output_topic: str = generate_output_topic_name(topic)
 
                 if output_topic in video_data:
                     converted_metadata = video_data[output_topic]["metadata"]

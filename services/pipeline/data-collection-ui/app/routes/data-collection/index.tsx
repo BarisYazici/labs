@@ -3,6 +3,7 @@ import { data } from 'react-router'
 import usePollLoader from '@/api/polling/usePollLoader'
 import Container from '@/components/Container'
 import RecordEpisode from '@/components/RecordEpisode'
+import RobotRecovery from '@/components/RobotRecovery'
 import SystemStatus from '@/components/SystemStatus'
 import Task from '@/components/Task'
 import TeleoperationActions from '@/components/TeleoperationActions'
@@ -31,6 +32,10 @@ export async function loader({
   await verifyTask(cookieScope, client)
   const systemInfo = await unwrapOrThrow(client.GET('/api/v1/system/info'))
   const activeEpisodeId = systemInfo.active_episode?.id
+  // TODO(openapi): regenerate app/api/data-collection/types.d.ts once /api/v1/system/info
+  // exposes episode_count so this read is typed without the cast.
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const episodeCount = ((systemInfo as any).episode_count ?? 0) as number
 
   const task_id = await getTask(cookieScope)
 
@@ -96,6 +101,7 @@ export async function loader({
       workflowState,
       recordingState,
       duration,
+      episodeCount,
       cameras,
       robots,
       teleop,
@@ -109,7 +115,7 @@ export async function loader({
 }
 
 export default function Home({
-  loaderData: { workflowState, recordingState, duration, cameras, robots, teleop, tasks, activeTask },
+  loaderData: { workflowState, recordingState, duration, episodeCount, cameras, robots, teleop, tasks, activeTask },
 }: Route.ComponentProps) {
   usePollLoader()
 
@@ -117,7 +123,12 @@ export default function Home({
     <main className='screen:gap-5 screen:p-5 flex h-full min-h-0 w-full flex-col gap-3 p-3'>
       <div className='grid grid-cols-6 gap-3'>
         <div className='col-span-2'>
-          <RecordEpisode workflowState={workflowState} recordingState={recordingState} duration={duration} />
+          <RecordEpisode
+            workflowState={workflowState}
+            recordingState={recordingState}
+            duration={duration}
+            episodeCount={episodeCount}
+          />
         </div>
         <div className='col-span-4'>
           <SystemStatus teleop={teleop} cameras={cameras} robots={robots} />
@@ -132,6 +143,7 @@ export default function Home({
       <Container className='shrink-0' spacing='compact' title='Controls'>
         <div className='flex w-full shrink-0 flex-row gap-9'>
           <TeleoperationActions workflowState={workflowState} recordingState={recordingState} />
+          <RobotRecovery />
         </div>
       </Container>
     </main>

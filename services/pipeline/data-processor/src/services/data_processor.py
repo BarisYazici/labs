@@ -20,6 +20,7 @@ from models.episode import (
     EpisodeStatus,
 )
 from repos.data_collection import DataCollectionRepo
+from services.mcap_conversion_core import MCAPConversionResult, convert_mcap
 from services.mcap_reader import MCAPReader
 from services.mcap_writer import MCAPWriter
 from services.metadata_manager import MetadataManager
@@ -173,7 +174,7 @@ class DataProcessor:
         )
 
         # Check if conversion had errors
-        if hasattr(conversion_metadata, "error_message") and conversion_metadata.error_message:
+        if conversion_metadata.error_message:
             raise ValueError(f"MCAP conversion failed: {conversion_metadata.error_message}")
 
         # Step 4: Copy metadata files
@@ -214,7 +215,7 @@ class DataProcessor:
 
         logger.info("Episode {} processing completed", episode_id)
 
-    def _convert_mcap(  # noqa: C901, PLR0912, PLR0915
+    def _convert_mcap(
         self,
         input_mcap: Path,
         output_dir: Path,
@@ -231,7 +232,6 @@ class DataProcessor:
             ConversionMetadata with conversion details
         """
         start_time: datetime = datetime.now()
-        discovered_topics: list[str] = []
         output_mcap: Path = output_dir / "mcap" / "mcap_0.mcap"
 
         logger.info("Starting MCAP conversion: {} -> {}", input_mcap, output_mcap)
@@ -251,6 +251,7 @@ class DataProcessor:
         video_encoder = None
         metadata_manager = None
         mcap_writer = None
+        result: MCAPConversionResult | None = None
 
         try:
             # Initialize services
@@ -259,60 +260,17 @@ class DataProcessor:
             metadata_manager = MetadataManager()
             mcap_writer = MCAPWriter(output_mcap)
 
-            # Read original metadata and discover camera topics from the MCAP
-            original_metadata: dict[str, Any] = mcap_reader.read_original_metadata()
-            discovered_topics = mcap_reader.discover_image_topics()
-            if discovered_topics:
-                logger.info("Discovered camera topics from MCAP: {}", discovered_topics)
-                image_data, non_image_data = mcap_reader.read_messages(discovered_topics)
-            else:
-                # No topics discovered in the MCAP — proceed with empty image set
-                logger.warning("No camera topics discovered in MCAP; skipping image conversion")
-                image_data, non_image_data = mcap_reader.read_messages([])
-
-            # Process each camera topic
-            converted_video_data: dict[str, dict[str, Any]] = {}
-            total_frame_count = 0
-
-            # Iterate over the topics discovered in this MCAP
-            used_topics: list[str] = discovered_topics or []
-            for topic in used_topics:
-                if topic in image_data:
-                    frames: list[dict[str, Any]] = image_data[topic]
-                    if not frames:
-                        # No frames captured for this topic — skip encoding but keep processing others.
-                        logger.warning("No frames provided for topic {}, skipping encoding", topic)
-                        continue
-
-                    logger.info("Converting camera topic: {}", topic)
-                    total_frame_count += len(frames)
-
-                    # Encode frames to AV1
-                    video_data, encoding_metadata = video_encoder.encode_frames(frames, topic)
-
-                    # Generate output topic name
-                    output_topic: str = self._generate_output_topic_name(topic)
-                    converted_video_data[output_topic] = {
-                        "video_data": video_data,
-                        "metadata": encoding_metadata,
-                        "original_topic": topic,
-                    }
-
-                    logger.info("Converted {} frames: {} -> {}", len(frames), topic, output_topic)
-
-            # Generate comprehensive metadata for reversibility
-            logger.info("Generating reversibility metadata...")
-            conversion_config = {"codec_settings": av1_settings}
-            comprehensive_metadata: dict[str, Any] = metadata_manager.generate_metadata(
-                image_data,
-                converted_video_data,
-                conversion_config,
+            # fr3_station records the ZED wrapper's pre-encoded FFMPEGPacket topics; legacy
+            # deployments record raw sensor_msgs/Image. The shared core auto-discovers and
+            # converts every camera topic of either kind found in the MCAP (no whitelist).
+            result = convert_mcap(
+                mcap_reader,
+                video_encoder,
+                metadata_manager,
+                mcap_writer,
+                input_mcap,
+                {"codec_settings": av1_settings},
                 episode_context=episode_context,
-            )
-
-            # Write output MCAP with comprehensive metadata
-            mcap_writer.write_converted_mcap(
-                converted_video_data, non_image_data, comprehensive_metadata, original_metadata
             )
 
         except Exception as e:
@@ -338,6 +296,9 @@ class DataProcessor:
                 except Exception as cleanup_error:
                     logger.warning("Error closing MCAP writer: {}", cleanup_error)
 
+        if result is None:  # convert_mcap always raises above before returning None
+            raise RuntimeError("MCAP conversion produced no result")
+
         end_time: datetime = datetime.now()
         conversion_duration: float = (end_time - start_time).total_seconds()
 
@@ -357,7 +318,7 @@ class DataProcessor:
         return ConversionMetadata(
             input_file=str(input_mcap),
             output_file=str(output_mcap),
-            camera_topics=used_topics,
+            camera_topics=result.used_topics,
             av1_settings=av1_settings,
             conversion_start_time=start_time,
             conversion_end_time=end_time,
@@ -365,27 +326,9 @@ class DataProcessor:
             original_size_bytes=original_size,
             compressed_size_bytes=compressed_size,
             compression_ratio=compression_ratio,
-            frame_count=total_frame_count,
+            frame_count=result.total_frame_count,
             codec_used="libsvtav1",
         )
-
-    def _generate_output_topic_name(self, input_topic: str) -> str:
-        """Generate output topic name by replacing image suffix with 'compressed_video'.
-
-        Args:
-            input_topic: Original image topic name
-
-        Returns:
-            Output topic name for compressed video
-        """
-        suffixes_to_replace: list[str] = ["image_raw", "image_rect_raw", "image_rect_color"]
-
-        for suffix in suffixes_to_replace:
-            if input_topic.endswith(suffix):
-                return input_topic[: -len(suffix)] + "compressed_video"
-
-        # Fallback: append compressed_video
-        return input_topic + "/compressed_video"
 
     def _build_episode_context(self, episode: EpisodeResponse) -> dict[str, Any]:
         """Build stable episode/task provenance metadata for embedding in the MCAP."""
@@ -429,8 +372,6 @@ class DataProcessor:
             except Exception as e:
                 logger.warning("Failed to copy JSON file {}: {}", json_file, e)
 
-    # Checksum generation and saving removed per configuration: don't calculate or persist checksums
-
     def _save_conversion_metadata(self, processed_dir: Path, metadata: ConversionMetadata) -> None:
         """Save conversion metadata to JSON file.
 
@@ -473,7 +414,7 @@ class DataProcessor:
                 return False
 
             # If there was an error in metadata, fail validation
-            if hasattr(metadata, "error_message") and metadata.error_message:
+            if metadata.error_message:
                 logger.error("Conversion metadata contains error: {}", metadata.error_message)
                 return False
 

@@ -9,6 +9,8 @@ from typing import Any, Literal, TypeVar
 import yaml
 from loguru import logger
 
+from lerobot_conversion.lerobot_utils import get_safe_topic_name
+
 TopicRole = Literal["image", "state", "action", "ignored"]
 TopicMappedData = TypeVar("TopicMappedData")
 
@@ -59,11 +61,11 @@ class DatasetTopicManifest:
 
     def get_image_alias(self, topic_name: str) -> str:
         """Return the configured alias for an image topic."""
-        return self.observation_image_aliases.get(topic_name, _to_safe_name(topic_name))
+        return self.observation_image_aliases.get(topic_name, get_safe_topic_name(topic_name))
 
     def get_state_alias(self, topic_name: str) -> str:
         """Return the configured alias for an observation state topic."""
-        return self.observation_state_aliases.get(topic_name, _to_safe_name(topic_name))
+        return self.observation_state_aliases.get(topic_name, get_safe_topic_name(topic_name))
 
 
 def load_topic_manifest(  # noqa: C901
@@ -118,7 +120,7 @@ def load_topic_manifest(  # noqa: C901
 
         observation_state_topics.extend(config.get("observer_topics") or [])
         for topic in config.get("observer_topics") or []:
-            observation_state_aliases.setdefault(str(topic), _to_safe_name(str(topic)))
+            observation_state_aliases.setdefault(str(topic), get_safe_topic_name(str(topic)))
 
     observation_image_topics = _deduplicate_preserve_order(observation_image_topics)
     observation_state_topics = _deduplicate_preserve_order(observation_state_topics)
@@ -126,9 +128,7 @@ def load_topic_manifest(  # noqa: C901
     ignored_topics = _deduplicate_preserve_order(ignored_topics)
 
     if recorder_topics:
-        observation_image_topics = _filter_recorded_topics(
-            observation_image_topics, recorder_topics, "observation image"
-        )
+        observation_image_topics = _filter_recorded_image_topics(observation_image_topics, recorder_topics)
         observation_state_topics = _filter_recorded_topics(
             observation_state_topics, recorder_topics, "observation state"
         )
@@ -156,6 +156,28 @@ def load_topic_manifest(  # noqa: C901
         ignored_topics=frozenset(ignored_topics),
         recorder_topics=frozenset(recorder_topics),
     )
+
+
+def validate_required_topics(
+    manifest: DatasetTopicManifest,
+    extracted_state_topics: set[str],
+    extracted_action_topics: set[str],
+    extracted_image_topics: set[str] | None = None,
+) -> None:
+    """Fail loud (no silent zero/short vectors) when a manifest topic is absent from the bag."""
+    missing = [f"state:{t}" for t in manifest.observation_state_topics if t not in extracted_state_topics]
+    missing += [f"action:{t}" for t in manifest.action_topics if t not in extracted_action_topics]
+    # Image validation is opt-in: callers that have decoded the processed video topics pass
+    # them so a bag missing the ffmpeg-derived .../compressed_video streams fails loud instead
+    # of silently exporting an episode with fewer cameras than the station manifest declares.
+    if extracted_image_topics is not None:
+        missing += [f"image:{t}" for t in manifest.observation_image_topics if t not in extracted_image_topics]
+    if missing:
+        raise ValueError(
+            f"MCAP is missing required modality topics: {', '.join(missing)}. "
+            "Episodes recorded before the cartesian-pose topics were added cannot produce "
+            "pose actions — re-record, or export with the pre-Phase-2 deployment configs."
+        )
 
 
 def _load_yaml_file(path: Path) -> dict[str, Any]:
@@ -212,29 +234,48 @@ def _filter_recorded_topics(topics: list[str], recorder_topics: set[str], label:
     return filtered_topics
 
 
+def _filter_recorded_image_topics(topics: list[str], recorder_topics: set[str]) -> list[str]:
+    # Station config intentionally lists the raw image_rect_color topic (the UI's live preview
+    # subscribes it directly), while the recorder captures the H.264 .../ffmpeg variant. Treat
+    # the two forms as equivalent here so the manifest still resolves to the processed
+    # .../compressed_video topic the data-processor writes; see config_station.yml comment.
+    filtered_topics: list[str] = []
+    for topic in topics:
+        if topic in recorder_topics or f"{topic}/ffmpeg" in recorder_topics:
+            filtered_topics.append(topic)
+        else:
+            logger.warning(f"Skipping configured observation image topic not present in recorder config: {topic}")
+    return filtered_topics
+
+
 def _build_camera_alias(observer_id: str, config_name: str, config: dict[str, Any]) -> str:
     image_config_names = [
         name for name, value in config.items() if isinstance(value, dict) and isinstance(value.get("topic"), str)
     ]
     if len(image_config_names) == 1:
-        return _to_safe_name(observer_id)
-    return _to_safe_name(f"{observer_id}_{config_name}")
+        return get_safe_topic_name(observer_id)
+    return get_safe_topic_name(f"{observer_id}_{config_name}")
 
 
 def _build_state_alias(observer_id: str, topic_name: str) -> str:
     topic_suffix = topic_name.rstrip("/").rsplit("/", maxsplit=1)[-1]
-    return _to_safe_name(f"{observer_id}_{topic_suffix}")
+    return get_safe_topic_name(f"{observer_id}_{topic_suffix}")
 
 
 def _to_processed_video_topic(topic_name: str) -> str:
+    # fr3_station records the ZED wrapper's H.264 image_transport topic
+    # (.../image_rect_color/ffmpeg); the data-processor repackages it to the same
+    # .../compressed_video topic as the legacy raw-Image path. Strip the transport
+    # suffix so both recorder topic forms map to the identical processed topic.
+    base_topic = topic_name[: -len("/ffmpeg")] if topic_name.endswith("/ffmpeg") else topic_name
+
+    # Mirrors IMAGE_TOPIC_SUFFIXES in
+    # data-processor/src/services/mcap_conversion_core.py -- separate package/deployable, no
+    # shared import path, so keep the two lists in sync by hand if either changes.
     suffixes_to_replace = ("image_raw", "image_rect_raw", "image_rect_color")
 
     for suffix in suffixes_to_replace:
-        if topic_name.endswith(suffix):
-            return topic_name[: -len(suffix)] + "compressed_video"
+        if base_topic.endswith(suffix):
+            return base_topic[: -len(suffix)] + "compressed_video"
 
-    return topic_name.rstrip("/") + "/compressed_video"
-
-
-def _to_safe_name(value: str) -> str:
-    return value.lstrip("/").replace("/", "_").replace(".", "_")
+    return base_topic.rstrip("/") + "/compressed_video"

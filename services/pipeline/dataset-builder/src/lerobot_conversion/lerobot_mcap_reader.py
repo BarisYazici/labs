@@ -15,6 +15,13 @@ from mcap_ros2.decoder import DecoderFactory
 from sensor_msgs.msg import JointState  # type: ignore[import-not-found]
 from std_msgs.msg import Bool, Float32  # type: ignore[import-not-found]
 
+from lerobot_conversion.droid_conventions import (
+    CARTESIAN_POSITION_NAMES,
+    pose_quat_to_cartesian_position,
+    robotiq_knuckle_to_droid_gripper,
+    width_pct_to_droid_gripper,
+)
+from lerobot_conversion.reversibility import parse_reversibility, ros_stamp_to_ns
 from lerobot_conversion.topic_manifest import DatasetTopicManifest
 from models.compressed_video_info import CompressedVideoInfo
 from models.extracted_mcap_data import ExtractedMcapData
@@ -31,9 +38,18 @@ class LeRobotMCAPReader:
     def __init__(self, topic_manifest: DatasetTopicManifest | None = None) -> None:
         """Initialize LeRobot MCAP reader."""
         logger.info("LeRobot MCAP Reader initialized")
-        # Include both ROS 2 CDR and Foxglove protobuf decoder factories
-        self.decoder_factories = [DecoderFactory(), ProtobufDecoderFactory()]
         self.topic_manifest = topic_manifest
+
+    @staticmethod
+    def _build_decoder_factories() -> list[Any]:
+        """Fresh ROS 2 CDR + Foxglove protobuf decoder factories.
+
+        Built PER FILE, never shared across episodes: mcap_ros2 memoizes generated decoders by
+        schema id, and schema ids are file-local, so reusing one factory across bags can decode
+        episode N's messages with episode N-1's cached decoder (silent corruption / spurious
+        "buffer too small" errors on otherwise-valid messages).
+        """
+        return [DecoderFactory(), ProtobufDecoderFactory()]
 
     def extract_lerobot_data(self, mcap_path: Path) -> ExtractedMcapData:
         """Extract all data needed for LeRobot conversion."""
@@ -45,28 +61,68 @@ class LeRobotMCAPReader:
         metadata: dict[str, Any] = {}
 
         try:
+            decoder_factories = self._build_decoder_factories()
             with open(mcap_path, "rb") as f:
-                reader = mcap.reader.make_reader(f, decoder_factories=self.decoder_factories)
+                reader = mcap.reader.make_reader(f, decoder_factories=decoder_factories)
                 mcap_summary = self._get_mcap_summary(reader)
 
                 logger.info(f"Found topics: {list(mcap_summary.topics.keys())}")
 
                 message_count = 0
 
-                for schema, channel, message, ros_message in reader.iter_decoded_messages():
-                    message_count += 1
+                # Only decode topics we actually consume (image/state/action). Decoding ignored
+                # topics like /rosout or /tf is wasted work and, worse, a single message with a
+                # non-UTF-8 string field raises inside the decoder generator and aborts the whole
+                # episode. Restricting the topic set keeps one bad log line from killing extraction.
+                decode_topics: list[str] | None = None
+                if self.topic_manifest is not None:
+                    decode_topics = [
+                        topic
+                        for topic in mcap_summary.topics
+                        if self.topic_manifest.classify_topic(topic) in ("image", "state", "action")
+                    ]
 
+                # Resilient per-message decode: iterate UNDECODED messages and decode each one
+                # individually so a single truncated/corrupt record (e.g. the partial final
+                # message of a force-stopped recording) is skipped instead of aborting the episode.
+                # iter_decoded_messages() dies on the first bad message with no way to resume.
+                decoder_cache: dict[int, Any] = {}
+
+                def _decoder_for(channel: Any, schema: Any) -> Any:  # noqa: ANN401
+                    if channel.id not in decoder_cache:
+                        decoder = None
+                        for factory in decoder_factories:
+                            decoder = factory.decoder_for(channel.message_encoding, schema)
+                            if decoder is not None:
+                                break
+                        decoder_cache[channel.id] = decoder
+                    return decoder_cache[channel.id]
+
+                skipped_count = 0
+                for schema, channel, message in reader.iter_messages(topics=decode_topics):
+                    decoder = _decoder_for(channel, schema)
+                    if decoder is None:
+                        continue
+                    try:
+                        ros_message = decoder(message.data)
+                    except Exception as e:  # noqa: BLE001 — skip a single corrupt record, keep the episode
+                        skipped_count += 1
+                        logger.warning(f"Skipping undecodable message on {channel.topic} @ {message.log_time}: {e}")
+                        continue
+
+                    message_count += 1
                     if message_count % 5000 == 0:
                         logger.info(f"Processed {message_count} messages...")
 
-                    topic_name: str = channel.topic
-
                     try:
                         self._handle_message(
-                            topic_name, schema, message, ros_message, compressed_videos, robot_states, actions
+                            channel.topic, schema, message, ros_message, compressed_videos, robot_states, actions
                         )
                     except Exception as e:
-                        logger.error(f"Error processing message {message.log_time} on topic {topic_name}: {e}")
+                        logger.error(f"Error processing message {message.log_time} on topic {channel.topic}: {e}")
+
+                if skipped_count:
+                    logger.warning(f"Skipped {skipped_count} undecodable messages during extraction")
 
                 logger.info(f"Extracted {message_count} total messages")
 
@@ -178,7 +234,10 @@ class LeRobotMCAPReader:
         robot_states: dict[str, list[RobotState]],
     ) -> None:
         if self._is_joint_state(schema):
-            self._handle_joint_state(topic_name, message, ros_message, robot_states)
+            if self._is_gripper_joint_state(topic_name):
+                self._handle_gripper_joint_state(topic_name, message, ros_message, robot_states)
+            else:
+                self._handle_joint_state(topic_name, message, ros_message, robot_states)
         elif self._is_pose_stamped(schema):
             self._handle_pose_stamped(topic_name, message, ros_message, robot_states)
         elif self._is_wrench_stamped(schema):
@@ -204,6 +263,8 @@ class LeRobotMCAPReader:
     ) -> None:
         if self._is_joint_state(schema):
             self._handle_joint_state_action(topic_name, message, ros_message, actions)
+        elif self._is_pose_stamped(schema):
+            self._handle_pose_stamped_action(topic_name, message, ros_message, actions)
         elif self._is_twist_stamped(schema):
             self._handle_twist_stamped(topic_name, message, ros_message, actions)
         elif self._is_float_32(schema):
@@ -253,6 +314,15 @@ class LeRobotMCAPReader:
         """Determine if the topic is a gripper state topic."""
         # /robotiq_gripper/right/f_30hz/robotiq_2f_gripper/finger_distance_mm
         return "gripper" in topic_name.lower() and ("finger_distance_mm" in topic_name.lower())
+
+    def _is_gripper_joint_state(self, topic_name: str) -> bool:
+        """Determine if a JointState topic is the Robotiq gripper's own joint_states.
+
+        Applies to every station: all rigs use the Robotiq 2F-85. e.g.
+        /fr3/follower/gripper/joint_states.
+        """
+        t = topic_name.rstrip("/")
+        return "gripper" in t.lower() and t.endswith("joint_states")
 
     def _get_mcap_summary(self, reader: mcap.reader.McapReader) -> McapSummary:
         summary = reader.get_summary()
@@ -324,8 +394,9 @@ class LeRobotMCAPReader:
         """Handle JointState message extraction."""
         try:
             robot_state = RobotState(
-                timestamp_ns=message.log_time,
+                timestamp_ns=ros_stamp_to_ns(ros_message.header.stamp.sec, ros_message.header.stamp.nanosec),
                 publish_time_ns=message.publish_time,
+                log_time_ns=message.log_time,
                 names=list(ros_message.name),  # Joint names
                 values=list(ros_message.position),  # Joint positions
             )
@@ -338,6 +409,35 @@ class LeRobotMCAPReader:
         except Exception as e:
             logger.error(f"Failed to extract JointState from {topic_name}: {e}")
 
+    def _handle_gripper_joint_state(
+        self,
+        topic_name: str,
+        message: Message,
+        ros_message: JointState,
+        robot_states: dict[str, list[RobotState]],
+    ) -> None:
+        """Handle the Robotiq gripper's own JointState (knuckle position) as gripper_position.
+
+        Applies to every station (all rigs are Robotiq 2F-85). Maps the knuckle joint
+        position (0.0 rad=open .. 0.8 rad=closed) to DROID gripper_position (0=open..1=closed).
+        """
+        try:
+            robot_state = RobotState(
+                timestamp_ns=ros_stamp_to_ns(ros_message.header.stamp.sec, ros_message.header.stamp.nanosec),
+                publish_time_ns=message.publish_time,
+                log_time_ns=message.log_time,
+                names=["gripper_position"],
+                values=[robotiq_knuckle_to_droid_gripper(float(ros_message.position[0]))],
+            )
+
+            if topic_name not in robot_states:
+                robot_states[topic_name] = []
+
+            robot_states[topic_name].append(robot_state)
+
+        except Exception as e:
+            logger.error(f"Failed to extract gripper JointState from {topic_name}: {e}")
+
     def _handle_pose_stamped(
         self,
         topic_name: str,
@@ -345,35 +445,20 @@ class LeRobotMCAPReader:
         ros_message: PoseStamped,
         robot_states: dict[str, list[RobotState]],
     ) -> None:
-        """Handle PoseStamped message extraction."""
+        """Handle PoseStamped message extraction (DROID cartesian_position[6] observation.state)."""
         try:
             position = ros_message.pose.position
             orientation = ros_message.pose.orientation
 
-            # Flatten position and orientation into a single list
-            pose_values = [
-                position.x,
-                position.y,
-                position.z,
-                orientation.x,
-                orientation.y,
-                orientation.z,
-                orientation.w,
-            ]
-
             robot_state = RobotState(
-                timestamp_ns=message.log_time,
+                timestamp_ns=ros_stamp_to_ns(ros_message.header.stamp.sec, ros_message.header.stamp.nanosec),
                 publish_time_ns=message.publish_time,
-                values=pose_values,
-                names=[
-                    "position_x",
-                    "position_y",
-                    "position_z",
-                    "orientation_x",
-                    "orientation_y",
-                    "orientation_z",
-                    "orientation_w",
-                ],
+                log_time_ns=message.log_time,
+                values=pose_quat_to_cartesian_position(
+                    [position.x, position.y, position.z],
+                    [orientation.x, orientation.y, orientation.z, orientation.w],
+                ),
+                names=list(CARTESIAN_POSITION_NAMES),
             )
 
             if topic_name not in robot_states:
@@ -394,8 +479,9 @@ class LeRobotMCAPReader:
         """Handle JointState message extraction for action topics."""
         try:
             action = RobotAction(
-                timestamp_ns=message.log_time,
+                timestamp_ns=ros_stamp_to_ns(ros_message.header.stamp.sec, ros_message.header.stamp.nanosec),
                 publish_time_ns=message.publish_time,
+                log_time_ns=message.log_time,
                 names=list(ros_message.name),
                 values=list(ros_message.position),
             )
@@ -407,6 +493,40 @@ class LeRobotMCAPReader:
 
         except Exception as e:
             logger.error(f"Failed to extract JointState action from {topic_name}: {e}")
+
+    def _handle_pose_stamped_action(
+        self,
+        topic_name: str,
+        message: Message,
+        ros_message: PoseStamped,
+        actions: dict[str, list[RobotAction]],
+    ) -> None:
+        """Handle PoseStamped message extraction for action topics.
+
+        DROID-faithful commanded ABSOLUTE cartesian pose, pre-IK (cartesian_position[6]).
+        """
+        try:
+            position = ros_message.pose.position
+            orientation = ros_message.pose.orientation
+
+            action = RobotAction(
+                timestamp_ns=ros_stamp_to_ns(ros_message.header.stamp.sec, ros_message.header.stamp.nanosec),
+                publish_time_ns=message.publish_time,
+                log_time_ns=message.log_time,
+                values=pose_quat_to_cartesian_position(
+                    [position.x, position.y, position.z],
+                    [orientation.x, orientation.y, orientation.z, orientation.w],
+                ),
+                names=list(CARTESIAN_POSITION_NAMES),
+            )
+
+            if topic_name not in actions:
+                actions[topic_name] = []
+
+            actions[topic_name].append(action)
+
+        except Exception as e:
+            logger.error(f"Failed to extract PoseStamped action from {topic_name}: {e}")
 
     def _handle_twist_stamped(
         self,
@@ -431,8 +551,9 @@ class LeRobotMCAPReader:
             ]
 
             action = RobotAction(
-                timestamp_ns=message.log_time,
+                timestamp_ns=ros_stamp_to_ns(ros_message.header.stamp.sec, ros_message.header.stamp.nanosec),
                 publish_time_ns=message.publish_time,
+                log_time_ns=message.log_time,
                 values=twist_values,
                 names=[
                     "linear_x",
@@ -474,8 +595,9 @@ class LeRobotMCAPReader:
             ]
 
             robot_state = RobotState(
-                timestamp_ns=message.log_time,
+                timestamp_ns=ros_stamp_to_ns(ros_message.header.stamp.sec, ros_message.header.stamp.nanosec),
                 publish_time_ns=message.publish_time,
+                log_time_ns=message.log_time,
                 values=wrench_values,
                 names=[
                     "force_x",
@@ -526,6 +648,7 @@ class LeRobotMCAPReader:
             robot_state = RobotState(
                 timestamp_ns=message.log_time,
                 publish_time_ns=message.publish_time,
+                log_time_ns=message.log_time,
                 names=["value"],
                 values=[float(ros_message.data)],
             )
@@ -550,6 +673,7 @@ class LeRobotMCAPReader:
             robot_state = RobotState(
                 timestamp_ns=message.log_time,
                 publish_time_ns=message.publish_time,
+                log_time_ns=message.log_time,
                 values=[1.0 if bool(ros_message.data) else -1.0],  # -1.0 for False, 1.0 for True
                 names=["value"],  # Use hard coded topic name
             )
@@ -562,7 +686,11 @@ class LeRobotMCAPReader:
     def _handle_gripper_action(
         self, topic_name: str, message: Message, ros_message: Float32, actions: dict[str, list[RobotAction]]
     ) -> None:
-        """Handle gripper action message extraction."""
+        """Handle gripper action message extraction.
+
+        `target_gripper_width_percent`: 1.0 = open width -> mapped to DROID gripper_position
+        (0.0 = open, 1.0 = closed) via width_pct_to_droid_gripper.
+        """
         try:
             if topic_name not in actions:
                 actions[topic_name] = []
@@ -570,7 +698,8 @@ class LeRobotMCAPReader:
             action = RobotAction(
                 timestamp_ns=message.log_time,
                 publish_time_ns=message.publish_time,
-                values=[float(ros_message.data)],
+                log_time_ns=message.log_time,
+                values=[width_pct_to_droid_gripper(float(ros_message.data))],
                 names=["value"],
             )
 
@@ -594,6 +723,7 @@ class LeRobotMCAPReader:
             robot_state = RobotState(
                 timestamp_ns=message.log_time,
                 publish_time_ns=message.publish_time,
+                log_time_ns=message.log_time,
                 names=["value"],
                 values=[float(ros_message.data)],
             )
@@ -652,10 +782,20 @@ class LeRobotMCAPReader:
         duration_ns = int(duration_ms * 1e6)
         fps = topic_metadata["frame_rate"]
 
+        # Prefer capture-time bounds from the per-frame reversibility stamps so the video is
+        # aligned on sensor capture time rather than the single video message's arrival time.
+        frame_stamps = parse_reversibility(metadata).get(topic)
+        if frame_stamps:
+            first_message_time_ns = frame_stamps[0].capture_ns
+            last_message_time_ns = frame_stamps[-1].capture_ns
+        else:
+            first_message_time_ns = video.timestamp_ns
+            last_message_time_ns = video.timestamp_ns + duration_ns
+
         return TopicStatistics(
             message_count=1,
-            first_message_time_ns=video.timestamp_ns,
-            last_message_time_ns=video.timestamp_ns + duration_ns,
+            first_message_time_ns=first_message_time_ns,
+            last_message_time_ns=last_message_time_ns,
             # We can't calculate gaps here, since we only have a video, not the individual frames
             gaps=[],
             fps=fps,

@@ -1,5 +1,5 @@
 x-ros-environment: &common-ros-env
-  ROS_DOMAIN_ID: 100
+  ROS_DOMAIN_ID: ${ROS_DOMAIN_ID:-58}
   DISABLE_CYCLONEDDS: false
   CYCLONEDDS_NETWORK_INTERFACE_ADDRESS: '127.0.0.1'
 

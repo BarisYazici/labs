@@ -2,13 +2,12 @@
 
 # set -euo pipefail
 
-# Tuning DDS for large messages
-sudo sysctl -w net.core.rmem_max=2147483647
-sudo sysctl -w net.ipv4.ipfrag_high_thresh=134217728
-sudo sysctl -w net.ipv4.ipfrag_time=3
+source /usr/local/lib/labs-entrypoint.sh
 
-source /opt/ros/jazzy/setup.bash
-echo "source /opt/ros/jazzy/setup.bash" >>~/.bashrc
+# Tuning DDS for large messages
+labs_tune_dds
+
+labs_source_ros
 
 # For debugging
 # sleep infinity

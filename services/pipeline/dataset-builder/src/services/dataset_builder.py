@@ -64,3 +64,42 @@ def build_single_dataset(request: SingleDatasetBuildRequest) -> dict[str, Any]:
         recorder_config_path=request.recorder_config_path,
         modality_config_path=request.modality_config_path,
     )
+
+
+@dataclass(frozen=True)
+class BatchDatasetBuildRequest:
+    """Input required to build ONE multi-episode dataset from many MCAP files."""
+
+    input_paths: list[Path]
+    output_dir: Path
+    target_format: str
+    target_fps: float
+    dataset_name: str
+    station_config_path: Path | None = None
+    recorder_config_path: Path | None = None
+    modality_config_path: Path | None = None
+
+
+def build_batch_dataset(request: BatchDatasetBuildRequest) -> dict[str, Any]:
+    """Build one multi-episode dataset from many MCAP files (each MCAP = one episode)."""
+    if request.target_format not in BUILDERS:
+        supported_formats = ", ".join(list_supported_formats())
+        raise UnsupportedDatasetFormatError(
+            f"Unsupported dataset format: {request.target_format}. Supported formats: {supported_formats}"
+        )
+
+    # Only lerobot is supported today; instantiate its converter directly so we can drive the
+    # multi-episode API (convert_episodes) rather than the single-file convenience wrapper.
+    module = import_module("lerobot_conversion.lerobot_converter")
+    converter = module.LeRobotConverter(
+        request.output_dir,
+        request.target_fps,
+        request.dataset_name,
+        request.station_config_path,
+        request.recorder_config_path,
+        request.modality_config_path,
+    )
+    try:
+        return converter.convert_episodes(list(request.input_paths))
+    finally:
+        converter.close()

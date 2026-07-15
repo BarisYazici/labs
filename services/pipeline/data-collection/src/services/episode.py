@@ -106,6 +106,7 @@ class EpisodeService:
             try:
                 status_enum = EpisodeStatusDB(status)
             except Exception:
+                logger.warning(f"Ignoring invalid episode status filter: {status!r}")
                 status_enum = None
         filters = EpisodeListFilters(
             status=status_enum,

@@ -1,4 +1,4 @@
-"""Video Encoder component for H.264 encoding with FFmpeg integration."""
+"""Video Encoder component for AV1 (default) / H.264 encoding with FFmpeg integration."""
 
 import os
 import subprocess
@@ -18,7 +18,7 @@ EXPECTED_CHANNELS = BGR_CHANNELS  # output is always BGR
 
 
 class VideoEncoder:
-    """Handle H.264 encoding with FFmpeg integration."""
+    """Handle AV1 (default) / H.264 encoding with FFmpeg integration."""
 
     def __init__(self, codec_settings: dict[str, Any] | None = None) -> None:
         """Initialize the video encoder.

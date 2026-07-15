@@ -1,4 +1,4 @@
-from geometry_msgs.msg import TwistStamped  # type: ignore
+from geometry_msgs.msg import PoseStamped, TwistStamped  # type: ignore
 from loguru import logger
 from rclpy.node import Node
 from rclpy.publisher import Publisher
@@ -24,8 +24,8 @@ class TeleopRobotNode(Node):
         super().__init__(name)
         self.transformations: list[Noop | Identity] | None = transformations
         self.ros_message_type: ROSMessageType = ros_message_type
-        ros_msg_type: type[TwistStamped] | type[JointState] | type[Float32] = self._get_ros_message_type(
-            ros_message_type
+        ros_msg_type: type[TwistStamped] | type[JointState] | type[Float32] | type[PoseStamped] = (
+            self._get_ros_message_type(ros_message_type)
         )
         self.publisher: Publisher = self.create_publisher(ros_msg_type, follower_topic, 10)
         self.subscription: Subscription = self.create_subscription(
@@ -38,7 +38,7 @@ class TeleopRobotNode(Node):
 
     def _get_ros_message_type(
         self, ros_message_type: ROSMessageType
-    ) -> type[TwistStamped] | type[JointState] | type[Float32]:
+    ) -> type[TwistStamped] | type[JointState] | type[Float32] | type[PoseStamped]:
         """Get the ROS2 message class for the message type."""
         logger.info(f"node={self.get_name()}, resolving ros_message_type={ros_message_type}")
         match ROSMessageType(ros_message_type):
@@ -48,33 +48,27 @@ class TeleopRobotNode(Node):
                 return JointState  # type: ignore[no-any-return]
             case ROSMessageType.FLOAT32:
                 return Float32  # type: ignore[no-any-return]
+            case ROSMessageType.POSE_STAMPED:
+                return PoseStamped  # type: ignore[no-any-return]
             case _:
                 logger.error(f"Unsupported ros_message_type: {ros_message_type}")
                 raise ValueError(f"Unsupported ros_message_type: {ros_message_type}")
 
     def listener_callback(
         self,
-        msg: TwistStamped | JointState | Float32,
+        msg: TwistStamped | JointState | Float32 | PoseStamped,
     ) -> None:
         """Callback for receiving teleop messages."""
-        # logger.debug(
-        #     f"node={self.get_name()}, topic={self.subscription.topic_name}, "
-        #     f"received_type={type(msg).__name__}, msg={msg}"
-        # )
-        data: TwistStamped | JointState | Float32 = (
+        data: TwistStamped | JointState | Float32 | PoseStamped = (
             self._apply_transformations(msg, self.transformations) if self.transformations else msg
         )
-        # logger.debug(
-        #     f"node={self.get_name()}, publishing_to={self.publisher.topic_name}, "
-        #     f"data_type={type(data).__name__}, data={data}"
-        # )
         self.publisher.publish(data)
 
     def _apply_transformations(
         self,
-        data: TwistStamped | JointState | Float32,
+        data: TwistStamped | JointState | Float32 | PoseStamped,
         transformations: list[Noop | Identity],
-    ) -> TwistStamped | JointState | Float32:
+    ) -> TwistStamped | JointState | Float32 | PoseStamped:
         """Apply transformations to the incoming teleop data."""
         # TwistStamped logic
         if isinstance(data, TwistStamped):
@@ -89,6 +83,10 @@ class TeleopRobotNode(Node):
         # Float32 logic
         if isinstance(data, Float32):
             # Placeholder for transformation logic
+            return data
+
+        # PoseStamped logic (DROID commanded cartesian pose action; passthrough mirror)
+        if isinstance(data, PoseStamped):
             return data
 
         raise NotImplementedError(f"node={self.get_name()}, unsupported_message_type={type(data)}, data={data}")

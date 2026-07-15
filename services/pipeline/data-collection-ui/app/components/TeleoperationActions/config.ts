@@ -33,7 +33,7 @@ const IDLE_BUTTONS = {
     },
   },
   middle: {
-    label: 'Sync robots',
+    label: 'Engage arm',
     Icon: RefreshCwOff,
     type: 'default',
     disabled: true,
@@ -61,7 +61,7 @@ const READY_BUTTONS = {
     },
   },
   middle: {
-    label: 'Sync robots',
+    label: 'Engage arm',
     Icon: RefreshCw,
     type: 'primary',
     disabled: false,
@@ -94,7 +94,7 @@ const SYNCING_BUTTONS = {
     },
   },
   middle: {
-    label: 'Syncing...',
+    label: 'Engaging...',
     Icon: RefreshCw,
     type: 'primary',
     disabled: true,
@@ -122,7 +122,7 @@ const FOLLOWING_BUTTONS = {
     },
   },
   middle: {
-    label: 'Sync robots',
+    label: 'Engage arm',
     Icon: RefreshCw,
     type: 'default',
     disabled: true,
@@ -148,7 +148,7 @@ const RECORDING_BUTTONS = {
     disabled: true,
   },
   middle: {
-    label: 'Sync robots',
+    label: 'Engage arm',
     Icon: RefreshCwOff,
     type: 'default',
     disabled: true,

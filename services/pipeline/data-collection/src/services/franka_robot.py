@@ -7,7 +7,11 @@ from concurrent.futures import ThreadPoolExecutor
 import rclpy  # type: ignore
 import rclpy.client  # type: ignore
 import rclpy.subscription  # type: ignore
+from controller_manager_msgs.srv import SetHardwareComponentState, SwitchController  # type: ignore
+from lifecycle_msgs.msg import State  # type: ignore
 from loguru import logger
+from rcl_interfaces.msg import Parameter, ParameterType, ParameterValue  # type: ignore
+from rcl_interfaces.srv import SetParameters  # type: ignore
 from std_msgs.msg import String  # type: ignore
 from std_srvs.srv import Trigger  # type: ignore
 
@@ -26,6 +30,12 @@ class FrankaRobotService(BaseRobotService):
     def __init__(self, station_config: StationConfig) -> None:
         """Initialize the Franka robot service and set up ROS 2 controller coordinator resources."""
         self._controller_coordinator_clients: dict[str, dict[str, rclpy.client.Client]] = {}
+        # Lazily-created clients for the franka_policy node, keyed by full service name.
+        self._policy_trigger_clients: dict[str, rclpy.client.Client] = {}
+        self._policy_param_clients: dict[str, rclpy.client.Client] = {}
+        # Lazily-created controller_manager clients (hardware lifecycle + controller
+        # switch) for the recover/gravity-comp flows, keyed by full service name.
+        self._cm_clients: dict[str, rclpy.client.Client] = {}
         self._controller_coordinator_state_subscribers: dict[str, rclpy.subscription.Subscription] = {}
         self._controller_coordinator_state_callbacks: list[Callable[[str, str], None]] = []
         self.controller_coordinator_states: dict[str, str] = {}
@@ -221,3 +231,262 @@ class FrankaRobotService(BaseRobotService):
 
         done_event.wait(timeout=timeout_s)
         self._check_trigger_results(futures)
+
+    def ensure_operating(self, timeout: float = 8.0) -> None:
+        """Drive the controller coordinator(s) to FOLLOWING (joint follower active).
+
+        The franka_policy node's joint targets are only realized in the FOLLOWING
+        state; in READY (gravity compensation) or IDLE they are ignored, which made
+        "Start Inference" appear to hang in gravity comp (the policy engaged but the
+        arm never moved). This brings the coordinator up to FOLLOWING so a
+        subsequent policy engage actually drives the arm.
+
+        Idempotent by current state: FOLLOWING -> no-op; READY -> start_operating;
+        IDLE/UNKNOWN -> get_ready then start_operating. Never calls get_ready when
+        already READY/FOLLOWING (that would drop the arm back to gravity comp).
+        """
+        states = self.controller_coordinator_states
+        if states and all(s == "FOLLOWING" for s in states.values()):
+            return
+        # Enter READY (gravity comp) first only if some coordinator is below it.
+        if any(s not in ("READY", "FOLLOWING", "SYNCING") for s in states.values()):
+            self.trigger_controller_coordinator("get_ready")
+            self.wait_for_matching_controller_coordinator_states({"READY"}, timeout=timeout)
+        self.trigger_controller_coordinator("start_operating")
+        self.wait_for_matching_controller_coordinator_states({"FOLLOWING"}, timeout=timeout)
+
+    def _get_policy_trigger_client(self, service_name: str) -> rclpy.client.Client:
+        """Return a cached Trigger client for ``service_name``, creating it on first use."""
+        if self.node is None:
+            raise RuntimeError("ROS2 node not available")
+        client = self._policy_trigger_clients.get(service_name)
+        if client is None:
+            client = self.node.create_client(Trigger, service_name)
+            self._policy_trigger_clients[service_name] = client
+        return client
+
+    def _get_policy_param_client(self, service_name: str) -> rclpy.client.Client:
+        """Return a cached SetParameters client for ``service_name``, creating it on first use."""
+        if self.node is None:
+            raise RuntimeError("ROS2 node not available")
+        client = self._policy_param_clients.get(service_name)
+        if client is None:
+            client = self.node.create_client(SetParameters, service_name)
+            self._policy_param_clients[service_name] = client
+        return client
+
+    def trigger_policy_inference(self, action: str, namespace: str = "fr3") -> None:
+        """Trigger the franka_policy node start/stop via a ROS2 Trigger service call.
+
+        Mirrors :meth:`trigger_controller_coordinator`: it waits for the service,
+        issues an async call and validates the result with the same timeout logic.
+
+        Args:
+            action: Either ``"start"`` or ``"stop"``.
+            namespace: The ROS2 namespace of the franka_policy node (default ``"fr3"``).
+
+        Raises:
+            ValueError: If ``action`` is not ``"start"`` or ``"stop"``.
+            RuntimeError: If the node is unavailable, the service is not available,
+                the call times out, or the node returns a failure response.
+        """
+        if action not in ("start", "stop"):
+            raise ValueError(f"Invalid policy inference action {action!r}; expected 'start' or 'stop'")
+        if self.node is None:
+            raise RuntimeError("ROS2 node not available")
+
+        prefix = f"/{namespace}" if namespace else ""
+        service_name = f"{prefix}/franka_policy/{action}_policy"
+        logger.info(f"Triggering policy inference action {action!r} via {service_name}")
+
+        client = self._get_policy_trigger_client(service_name)
+        if not client.wait_for_service(timeout_sec=5.0):
+            raise RuntimeError(f"Policy inference service not available: {service_name}")
+
+        timeout_s = 7.0
+        done_event = threading.Event()
+        future = client.call_async(Trigger.Request())
+        future.add_done_callback(lambda _f: done_event.set())
+        done_event.wait(timeout=timeout_s)
+        self._check_trigger_results([(service_name, future)])
+
+    def is_policy_service_ready(self, namespace: str = "fr3") -> bool:
+        """Non-blocking check that the franka_policy start_policy service exists.
+
+        Uses the cached client's graph query (no service call, no wait), so it is
+        safe on the 200 ms status poll path.
+        """
+        if self.node is None:
+            return False
+        prefix = f"/{namespace}" if namespace else ""
+        client = self._get_policy_trigger_client(f"{prefix}/franka_policy/start_policy")
+        return bool(client.service_is_ready())
+
+    def set_policy_params(self, endpoint: str, task: str, namespace: str = "fr3") -> dict[str, bool]:
+        """Set the franka_policy node's ``endpoint`` and ``task`` ROS2 parameters.
+
+        Mirrors :meth:`trigger_controller_coordinator` but uses the node's
+        ``set_parameters`` service. Both parameters are set in a single call.
+        Per-parameter failures (e.g. the node not yet declaring ``endpoint``)
+        are reported via the returned mapping rather than raised, so callers can
+        treat ``endpoint`` as best-effort while still acting on ``task``.
+
+        Args:
+            endpoint: Value for the ``endpoint`` parameter (target endpoint).
+            task: Value for the ``task`` parameter (language instruction).
+            namespace: The ROS2 namespace of the franka_policy node (default ``"fr3"``).
+
+        Returns:
+            A mapping of parameter name to whether it was set successfully.
+
+        Raises:
+            RuntimeError: If the node is unavailable, the service is not available,
+                or the call times out.
+        """
+        if self.node is None:
+            raise RuntimeError("ROS2 node not available")
+
+        prefix = f"/{namespace}" if namespace else ""
+        service_name = f"{prefix}/franka_policy/set_parameters"
+        logger.info(f"Setting policy params via {service_name}: endpoint={endpoint!r} task={task!r}")
+
+        client = self._get_policy_param_client(service_name)
+        if not client.wait_for_service(timeout_sec=5.0):
+            raise RuntimeError(f"Policy parameter service not available: {service_name}")
+
+        request = SetParameters.Request()
+        request.parameters = [
+            Parameter(
+                name="endpoint",
+                value=ParameterValue(type=ParameterType.PARAMETER_STRING, string_value=endpoint),
+            ),
+            Parameter(
+                name="task",
+                value=ParameterValue(type=ParameterType.PARAMETER_STRING, string_value=task),
+            ),
+        ]
+
+        timeout_s = 7.0
+        done_event = threading.Event()
+        future = client.call_async(request)
+        future.add_done_callback(lambda _f: done_event.set())
+        done_event.wait(timeout=timeout_s)
+
+        if not future.done():
+            raise RuntimeError(f"Service call to {service_name} timed out")
+
+        response = future.result()
+        results: dict[str, bool] = {}
+        for param, result in zip(request.parameters, response.results, strict=False):
+            results[param.name] = bool(result.successful)
+            if not result.successful:
+                logger.warning(f"Failed to set policy param {param.name!r}: {result.reason}")
+        return results
+
+    # -- robot recovery / gravity-compensation -------------------------------
+
+    def _get_cm_client(self, service_name: str, srv_type: type) -> rclpy.client.Client:
+        """Return a cached controller_manager client for ``service_name``."""
+        if self.node is None:
+            raise RuntimeError("ROS2 node not available")
+        client = self._cm_clients.get(service_name)
+        if client is None:
+            client = self.node.create_client(srv_type, service_name)
+            self._cm_clients[service_name] = client
+        return client
+
+    def _call_sync(self, client: rclpy.client.Client, request, timeout_s: float = 8.0):
+        """Issue an async service call and block for the result (or None on timeout)."""
+        if not client.wait_for_service(timeout_sec=5.0):
+            logger.warning(f"Service not available: {client.srv_name}")
+            return None
+        done_event = threading.Event()
+        future = client.call_async(request)
+        future.add_done_callback(lambda _f: done_event.set())
+        done_event.wait(timeout=timeout_s)
+        if not future.done():
+            logger.warning(f"Service call to {client.srv_name} timed out")
+            return None
+        return future.result()
+
+    def _trigger_coordinator_one(self, namespace: str, action: str) -> bool:
+        """Best-effort single-coordinator Trigger call (get_ready/start_operating/stop)."""
+        clients = self._controller_coordinator_clients.get(namespace)
+        if not clients or action not in clients:
+            logger.warning(f"No controller coordinator client for {namespace!r}/{action!r}")
+            return False
+        resp = self._call_sync(clients[action], Trigger.Request())
+        return bool(resp and resp.success)
+
+    def recover_robot(self, namespace: str = "fr3") -> dict[str, bool]:
+        """Recover the FR3 after a reflex / hardware deactivation.
+
+        franka_ros2 deactivates the hardware component to ``unconfigured`` on a
+        reflex (e.g. ``joint_velocity_violation``). This re-activates it — the
+        component's ``on_activate`` reconnects libfranka and runs
+        ``automaticErrorRecovery``, clearing the latched reflex — then re-activates
+        the state broadcasters so ``robot_state`` flows again. Best-effort per
+        step. NOTE: it cannot clear a Desk-side **user-stop** or a dropped **FCI**
+        connection (``Poco::Net::NetException``); those need a Desk re-enable or a
+        franka-robot restart and will show up as a failed step here.
+
+        Returns a per-step status mapping.
+        """
+        if self.node is None:
+            raise RuntimeError("ROS2 node not available")
+        prefix = f"/{namespace}" if namespace else ""
+        cm = f"{prefix}/controller_manager"
+        hw_name = f"{namespace}_FrankaHardwareInterface"
+        results: dict[str, bool] = {}
+
+        # 1) hardware component -> active (reconnect + automaticErrorRecovery)
+        hw_client = self._get_cm_client(f"{cm}/set_hardware_component_state", SetHardwareComponentState)
+        hw_req = SetHardwareComponentState.Request()
+        hw_req.name = hw_name
+        hw_req.target_state = State(id=State.PRIMARY_STATE_ACTIVE, label="active")
+        hw_resp = self._call_sync(hw_client, hw_req)
+        results["hardware_active"] = bool(hw_resp and hw_resp.ok)
+
+        # 2) re-activate the state broadcasters (franka_robot_state_broadcaster
+        #    occasionally needs a second nudge — call it again, best-effort).
+        sw_client = self._get_cm_client(f"{cm}/switch_controller", SwitchController)
+        sw_resp = self._switch_activate(
+            sw_client, ["joint_state_broadcaster", "franka_robot_state_broadcaster"]
+        )
+        results["broadcasters_active"] = bool(sw_resp)
+        self._switch_activate(sw_client, ["franka_robot_state_broadcaster"])
+
+        logger.info(f"recover_robot({namespace!r}) -> {results}")
+        return results
+
+    def _switch_activate(self, client: rclpy.client.Client, controllers: list[str]) -> bool:
+        """Activate the given controllers (BEST_EFFORT, activate_asap)."""
+        req = SwitchController.Request()
+        req.activate_controllers = controllers
+        req.deactivate_controllers = []
+        req.strictness = SwitchController.Request.BEST_EFFORT
+        req.activate_asap = True
+        resp = self._call_sync(client, req)
+        return bool(resp and resp.ok)
+
+    def engage_gravity_comp(self, namespace: str = "fr3") -> dict[str, object]:
+        """Recover the arm, then put it in gravity-compensation (compliant) mode.
+
+        Fast path: ask the controller coordinator to stop the operating controller
+        and transition IDLE -> READY, which activates the
+        ``gravity_compensation_controller``. If that fails (e.g. after a reflex
+        deactivated hardware/state interfaces), fall back to hardware recovery and
+        retry READY. The normal UI button path must not block on controller_manager
+        recovery while the coordinator can switch cleanly.
+
+        Returns ``{"stop": bool, "recover": {...}, "gravity_comp": bool}``.
+        """
+        stop_ok = self._trigger_coordinator_one(namespace, "stop")
+        gravity_ok = self._trigger_coordinator_one(namespace, "get_ready")
+        recover: dict[str, bool] = {}
+        if not gravity_ok:
+            recover = self.recover_robot(namespace)
+            self._trigger_coordinator_one(namespace, "stop")
+            gravity_ok = self._trigger_coordinator_one(namespace, "get_ready")
+        logger.info(f"engage_gravity_comp({namespace!r}) -> gravity_comp={gravity_ok}")
+        return {"stop": stop_ok, "recover": recover, "gravity_comp": gravity_ok}

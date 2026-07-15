@@ -4,8 +4,15 @@ from typing import Any
 
 from loguru import logger
 
+from configs.station import FRANKA_VR_LEADER_DEVICE
 from services.franka_robot import FrankaRobotService
 from state_machine.workflow import BaseWorkflowStateMachine
+
+#: Operator-facing labels for known ``leader_device`` values, used in error messages.
+LEADER_DEVICE_LABELS: dict[str, str] = {
+    FRANKA_VR_LEADER_DEVICE: "VR headset",
+    "franka_gello": "GELLO",
+}
 
 
 class FrankaWorkflowStateMachine(BaseWorkflowStateMachine):
@@ -38,13 +45,36 @@ class FrankaWorkflowStateMachine(BaseWorkflowStateMachine):
             logger.error(f"Failed to get READY state: {e}.")
             raise
 
+    def _assert_leader_devices_online(self) -> None:
+        """Fail fast when a teleop leader device has no live publisher.
+
+        After ``start_operating`` the follower controller waits for the first valid
+        target from its leader topic; if the leader node is dead (e.g. the VR
+        headset is off and franka-vr crash-loops), the coordinator would sit in
+        SYNCING forever. Check publisher existence on every configured leader topic
+        up front instead.
+
+        Raises:
+            RuntimeError: If any teleop robot's leader topic has no publisher.
+        """
+        for teleop_robot in self.robot_service.station_config.embodiment.teleop_robots or []:
+            cfg = teleop_robot.config
+            if not cfg.leader_topic:
+                continue
+            leader_topic = cfg.resolve_topic(cfg.leader_topic)
+            if self.robot_service.count_topic_publishers(leader_topic) > 0:
+                continue
+            label = LEADER_DEVICE_LABELS.get(cfg.leader_device, cfg.leader_device)
+            raise RuntimeError(f"Leader device ({label}) offline — no publisher on {leader_topic}; cannot engage arm.")
+
     def before_start_syncing(self) -> None:
         """Trigger the controller coordinator to start operating and wait for all coordinators to confirm.
 
         Raises:
-            RuntimeError: If the ROS call fails or coordinators do not reach SYNCING
-                within the specified timeout.
+            RuntimeError: If a teleop leader device is offline, the ROS call fails,
+                or coordinators do not reach SYNCING within the specified timeout.
         """
+        self._assert_leader_devices_online()
         try:
             self.robot_service.trigger_controller_coordinator("start_operating")
             self.robot_service.wait_for_matching_controller_coordinator_states({"SYNCING", "FOLLOWING"})

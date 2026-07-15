@@ -189,6 +189,6 @@ class TeleopService:
         """
         logger.info("Getting teleoperation status")
 
-        is_active: bool = self.state_machine.current_state.name in ("READY", "SYNCING", "TELEOP")
+        is_active: bool = self.state_machine.current_state.name in ("READY", "SYNCING")
 
         return TeleopStatusResponse(status="success", is_active=is_active)

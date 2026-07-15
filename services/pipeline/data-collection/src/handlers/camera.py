@@ -26,7 +26,7 @@ def get_camera_service() -> CameraService:
 async def camera_stream(  # noqa: C901, PLR0912
     id: str,  # noqa: A002
     websocket: WebSocket,
-    stream_type: str = Query("rgb", pattern="^(rgb|depth)$"),
+    stream_type: str = Query("rgb", pattern="^(rgb|depth|rgb_left|rgb_right)$"),
     camera_service: CameraService = Depends(get_camera_service),
 ) -> None:
     """WebSocket endpoint for streaming camera images.
@@ -34,7 +34,8 @@ async def camera_stream(  # noqa: C901, PLR0912
     Args:
         id: The ID of the camera to stream.
         websocket: The WebSocket connection.
-        stream_type: 'rgb' or 'depth' to select the stream.
+        stream_type: 'rgb' or 'depth' to select the stream (RealSense), or 'rgb_left'/'rgb_right'
+            to select a ZED stereo stream.
         camera_service: The camera service.
 
     Returns:
