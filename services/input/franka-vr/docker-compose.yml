@@ -1,0 +1,24 @@
+services:
+  franka-vr:
+    build:
+      # Context is services/ so the shared franka_ik package (services/libs/franka_ik)
+      # is reachable; installed as a proper package below (no source COPY glue).
+      context: ../..
+      dockerfile: input/franka-vr/franka-vr.dockerfile
+      target: ${BUILD_TARGET:-dev}
+    image: ${DOCKER_REGISTRY:-registry.localhost}/labs/franka-vr:${DOCKER_TAG:-latest}
+    network_mode: host          # ROS 2 / Zenoh + Quest adb on the host
+    ipc: host
+    pid: host
+    privileged: true            # USB/adb access to the Quest
+    stop_signal: SIGINT
+    environment:
+      - ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-58}
+      # CycloneDDS by default; flip to rmw_zenoh_cpp for the Zenoh follow-on.
+      - RMW_IMPLEMENTATION=${RMW_IMPLEMENTATION:-rmw_cyclonedds_cpp}
+      # - ZENOH_ROUTER_CONFIG_URI=/workspace/zenoh_router_config.json5  # used only under zenoh
+      # Quest over Wi-Fi adb instead of USB: set to the headset IP (see VRPolicy).
+      # - OCULUS_READER_IP=192.168.x.x
+    volumes:
+      - /dev:/dev                # Quest USB (adb) passthrough
+      - ./config_vr.yml:/workspace/config_vr.yml
