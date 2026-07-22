@@ -32,8 +32,8 @@ def generate_launch_description():
             output="screen",
             # Loads namespace / control_hz / endpoint / task / cadence /
             # refill_threshold / jpeg_quality / image_size / gripper_invert /
-            # gripper_max_delta / output_mode / action_space / max_joint_delta /
-            # camera_topics from YAML (design §8). The `/**` wildcard key in the
+            # gripper_max_delta / output_mode / max_joint_delta / feedback-age
+            # limits / camera_topics from YAML. The `/**` wildcard key in the
             # param file matches the namespaced node.
             parameters=[LaunchConfiguration("config_file")],
         ),

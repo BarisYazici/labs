@@ -2,8 +2,8 @@
 
 The ROS node subscribes to the 3 ZED rgb topics + robot/gripper state and feeds
 plain numpy into these helpers, which build the wire observation the ACT server
-expects (§5.1 of the design): a float32 state (7-dim euler or 10-dim rot6d,
-per the configured action_space) and a {role: jpeg bytes} dict.
+expects: a contract-native 10D rot6d float32 state and a
+{role: jpeg bytes} dict.
 
 Everything here is hardware-free (numpy + cv2 only) so it unit-tests without ROS,
 mirroring the franka_ik.teleop_core split.
@@ -26,11 +26,25 @@ with ``cv2.imdecode``; both sides comment "do NOT add a cvtColor").  So we encod
 the RGB array as-is — NO cvtColor — to stay bit-identical with the
 training/collection pipeline.
 """
+import threading
+
 import numpy as np
 
-# rot6d encode for the 10-dim state10 path (train/serve mirror of droid's
-# euler_to_rot6d). Relative-then-absolute import so this module works both as a
-# colcon-installed package and as a bare file on sys.path in the tests.
+try:
+    from robotiq_conventions import knuckle_rad_to_closed01
+except ImportError:  # pragma: no cover - bare-file import in tests / dev runs
+    import os
+    import sys
+
+    _ROBOTIQ_SRC = os.path.normpath(os.path.join(
+        os.path.dirname(os.path.realpath(__file__)),
+        "..", "..", "..", "..", "libs", "robotiq_conventions", "src"))
+    if _ROBOTIQ_SRC not in sys.path:
+        sys.path.insert(0, _ROBOTIQ_SRC)
+    from robotiq_conventions import knuckle_rad_to_closed01
+
+# Relative-then-absolute import so this module works both as a colcon-installed
+# package and as a bare file on sys.path in the tests.
 try:
     from .rot6d import euler_xyz_to_rot6d
 except ImportError:  # pragma: no cover - bare-file import in tests / dev runs
@@ -39,6 +53,58 @@ except ImportError:  # pragma: no cover - bare-file import in tests / dev runs
 # The three logical camera roles the policy was trained on (ALOHA spec, left
 # eye). Keys MUST be exactly this set on the wire (§5.1).
 CAMERA_ROLES = ("wrist", "exterior_1", "exterior_2")
+
+
+class ObservationActionGate:
+    """Thread-safe validity barrier between observations and buffered actions.
+
+    Invalidating input clears the chunk and advances an epoch. Predictions and
+    timer actions tagged with an older epoch can therefore never be accepted.
+    """
+
+    def __init__(self, buffer):
+        self._buffer = buffer
+        self._lock = threading.Lock()
+        self._valid = False
+        self._epoch = 0
+
+    def snapshot_epoch(self):
+        with self._lock:
+            return self._epoch
+
+    def invalidate(self):
+        with self._lock:
+            self._valid = False
+            self._epoch += 1
+            self._buffer.clear()
+
+    def mark_valid(self, epoch):
+        with self._lock:
+            if epoch != self._epoch:
+                return False
+            self._valid = True
+            return True
+
+    def pop_if_valid(self, enabled):
+        with self._lock:
+            if not enabled or not self._valid:
+                return None, None, self._valid
+            return self._buffer.pop(), self._epoch, True
+
+    def push_if_current(self, epoch, actions):
+        with self._lock:
+            if not self._valid or epoch != self._epoch:
+                return False
+            self._buffer.push(actions)
+            return True
+
+    def run_if_current(self, epoch, callback):
+        """Run a final publish/update atomically against invalidation."""
+        with self._lock:
+            if not self._valid or epoch != self._epoch:
+                return False
+            callback()
+            return True
 
 
 def resize_and_encode(rgb, size=(480, 640), quality=90):
@@ -65,43 +131,37 @@ def resize_and_encode(rgb, size=(480, 640), quality=90):
     return buf.tobytes()
 
 
-def build_state7(cartesian_position, gripper):
-    """Assemble the policy state vector: float32 (7,) = [x,y,z, r,p,y, gripper].
-
-    cartesian_position: (6,) [xyz, rpy] from robot_state["cartesian_position"]
-        (already xyz + XYZ-euler via pose_to_xyz_euler, euler normalized).
-    gripper:            scalar gripper position in [0,1] (0=open .. 1=closed).
-    """
-    cart = np.asarray(cartesian_position, dtype=np.float32).reshape(6)
-    return np.concatenate([cart, [np.float32(gripper)]]).astype(np.float32)
-
-
-def build_state10(cartesian_position, gripper):
-    """Assemble the rot6d policy state: float32 (10,) = [x,y,z, rot6d(6), gripper].
-
-    cartesian_position: (6,) [xyz, rpy] from robot_state["cartesian_position"]
-        (already xyz + XYZ-euler via pose_to_xyz_euler, euler normalized).
-    gripper:            scalar gripper position in [0,1] (0=open .. 1=closed).
-
-    The rotation is re-encoded from the state euler into the wrap-free 6D form
-    (Zhou et al.) the act_wrench_dagger_ft4 checkpoint trained on — EXACTLY the
-    droid build_state_vec(rot6d=True) layout: [xyz, euler_xyz_to_rot6d(rpy), grip].
-    """
-    cart = np.asarray(cartesian_position, dtype=np.float64).reshape(6)
-    rot6 = euler_xyz_to_rot6d(cart[3:6])
-    return np.concatenate([cart[:3], rot6, [gripper]]).astype(np.float32)
-
-
-def build_state(action_space, cartesian_position, gripper):
-    """Dispatch to build_state7 / build_state10 by configured action_space.
-
-    action_space: "euler" -> (7,) [xyz, rpy, grip]; "rot6d" -> (10,) [xyz,
-    rot6d(6), grip]. The single entry point the node calls so the rest of the
-    node is layout-agnostic.
-    """
-    if action_space == "rot6d":
-        return build_state10(cartesian_position, gripper)
-    return build_state7(cartesian_position, gripper)
+def adapt_observation(
+    contract,
+    fk_policy_pose6,
+    measured_o_t_ee_pose6,
+    gripper_knuckle_rad,
+):
+    """Assemble the exact float32 state vector required by ``contract``."""
+    fk_policy_pose6 = np.asarray(fk_policy_pose6, dtype=np.float64).reshape(6)
+    measured_o_t_ee_pose6 = np.asarray(measured_o_t_ee_pose6, dtype=np.float64).reshape(6)
+    if not (
+        np.all(np.isfinite(fk_policy_pose6))
+        and np.all(np.isfinite(measured_o_t_ee_pose6))
+        and np.isfinite(gripper_knuckle_rad)
+    ):
+        raise ValueError(f"invalid {contract.name} observation feedback")
+    pose6 = (
+        fk_policy_pose6
+        if contract.observation_pose_frame == "fk_policy_site"
+        else measured_o_t_ee_pose6
+    )
+    gripper = (
+        knuckle_rad_to_closed01(gripper_knuckle_rad)
+        if contract.state_gripper_axis == "closed01"
+        else float(gripper_knuckle_rad)
+    )
+    state = np.concatenate(
+        [pose6[:3], euler_xyz_to_rot6d(pose6[3:]), [gripper]]
+    ).astype(np.float32)
+    if state.shape != (contract.state_dim,) or not np.all(np.isfinite(state)):
+        raise ValueError(f"invalid {contract.name} state: shape={state.shape}")
+    return state
 
 
 def stale_roles(ages, max_age):

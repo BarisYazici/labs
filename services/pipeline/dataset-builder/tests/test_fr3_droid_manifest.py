@@ -2,7 +2,7 @@ from pathlib import Path
 
 from lerobot_conversion.topic_manifest import load_topic_manifest
 
-DEPLOY = Path(__file__).resolve().parents[4] / "deployments" / "fr3_station"
+DEPLOY = Path(__file__).resolve().parents[4] / "deployments" / "fr3_droid"
 
 
 def _manifest():
@@ -26,18 +26,19 @@ def test_state_order_is_pose_gripper_joints_wrench():
 
 
 def test_joint_velocity_recorded_raw_but_not_an_action():
-    m = _manifest()
-    assert "/fr3/leader/vr/joint_velocity" in m.recorder_topics  # backward-compat raw extra
-    assert not any("joint_velocity" in t for t in m.action_topics)
+    manifest = _manifest()
+    assert "/fr3/leader/vr/joint_velocity" in manifest.recorder_topics
+    assert not any("joint_velocity" in topic for topic in manifest.action_topics)
 
 
 def test_image_topics_map_ffmpeg_recording_to_processed_compressed_video():
-    m = _manifest()
-    # Recorder captures the H.264 .../image_rect_color/ffmpeg topics; the manifest resolves
-    # them to the processed .../compressed_video topics the data-processor writes.
-    assert m.observation_image_topics == (
+    manifest = _manifest()
+    assert manifest.observation_image_topics == (
         "/exterior_1/zed_node/rgb/compressed_video",
         "/exterior_2/zed_node/rgb/compressed_video",
         "/wrist/zed_node/rgb/compressed_video",
     )
-    assert m.observation_image_aliases["/wrist/zed_node/rgb/compressed_video"] == "wrist"
+    assert (
+        manifest.observation_image_aliases["/wrist/zed_node/rgb/compressed_video"]
+        == "wrist"
+    )

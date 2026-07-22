@@ -12,7 +12,7 @@
 # shared services/libs/franka_ik package is reachable. See docker-compose.yml.
 ####################################################################################################
 ARG UV_VERSION=0.8.22
-FROM ghcr.io/astral-sh/uv:${UV_VERSION} as uv
+FROM ghcr.io/astral-sh/uv:${UV_VERSION} AS uv
 FROM ros:jazzy-ros-base AS deps
 COPY --from=uv /uv /usr/local/bin/uv
 ENV PYTHONUNBUFFERED=1
@@ -50,7 +50,10 @@ WORKDIR /workspace
 
 # Shared IK as a proper package (no more franka-vr source COPY / PYTHONPATH glue).
 COPY libs/franka_ik /workspace/libs/franka_ik
-RUN uv pip install --system --break-system-packages /workspace/libs/franka_ik
+COPY libs/robotiq_conventions /workspace/libs/robotiq_conventions
+RUN uv pip install --system --break-system-packages \
+    /workspace/libs/franka_ik \
+    /workspace/libs/robotiq_conventions
 
 COPY input/franka-policy/package.xml input/franka-policy/setup.py input/franka-policy/setup.cfg ./
 COPY input/franka-policy/resource resource

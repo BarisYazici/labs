@@ -2,8 +2,8 @@ services:
   dataset-builder:
     image: ${DOCKER_REGISTRY:-registry.localhost}/labs/dataset-builder:${DOCKER_TAG:-latest}
     build:
-      context: .
-      dockerfile: dataset-builder.dockerfile
+      context: ../..
+      dockerfile: pipeline/dataset-builder/dataset-builder.dockerfile
       target: ${BUILD_TARGET:-dev}
       args:
         BUILD_TARGET: ${BUILD_TARGET:-dev}

@@ -19,6 +19,11 @@ import sys
 import numpy as np
 from scipy.spatial.transform import Rotation
 
+from robotiq_conventions import (
+    closed01_to_width_percent,
+    knuckle_rad_to_closed01,
+)
+
 try:
     from franka_ik import normalize_euler
 except ImportError:  # pragma: no cover - path glue for tests / dev runs
@@ -33,33 +38,61 @@ except ImportError:  # pragma: no cover - path glue for tests / dev runs
 # Relative-then-absolute import so this works as a colcon package and as a bare
 # file on sys.path in the tests.
 try:
-    from .rot6d import rot6d_to_euler_xyz, rot6d_to_matrix
+    from .rot6d import rot6d_to_matrix
 except ImportError:  # pragma: no cover - bare-file import in tests / dev runs
-    from rot6d import rot6d_to_euler_xyz, rot6d_to_matrix
+    from rot6d import rot6d_to_matrix
 
-def action_to_pose7(action, action_space="euler", ee_z_offset=0.0):
-    """Policy action (7 or 10) -> canonical pose7 [x,y,z, r,p,y, grip].
 
-    action_space="euler": action is already [xyz, rpy, grip] (7,) -> returned as-is.
-    action_space="rot6d": action is [xyz(3), rot6d(6), grip(1)] (10,) -> the 6D
-    rotation is decoded to XYZ-euler (droid action_to_pose7(rot6d=True) mirror) and
-    the gripper (action[-1]) is appended. Either way the rest of the pipeline sees
-    the SAME [xyz, euler, grip] target, so the IK path is identical for both.
+MEASURED_O_T_EE_TO_WRIST_TCP_SITE = np.array([
+    [0.7071067757867114, 0.7071067865863839, -0.0000000277477995, -0.0000000044029498],
+    [-0.7071067865863837, 0.7071067757867119, 0.0000000189153024, -0.0000000007944583],
+    [0.0000000329957958, 0.0000000062455188, 1.0000000000000000, -0.0705999854597445],
+    [0.0000000000000000, 0.0000000000000000, 0.0000000000000000, 1.0000000000000000]
+], dtype=np.float64)
+MEASURED_O_T_EE_TO_WRIST_TCP_SITE.setflags(write=False)
 
-    ee_z_offset: world-Z SCENE CALIBRATION added to the commanded target position
-    (meters); positive raises the commanded pose (PolicyConfig.ee_z_offset).
-    Distinct from the frame-level TCP fix (POLICY_EE_SITE) -- this compensates
-    for the physical table height differing from the training scene. Default 0.0
-    is a no-op (back-compat with callers that don't pass it).
+
+def adapt_action_to_wrist_target(contract, action):
+    """Decode one model action into an absolute wrist_tcp_site target.
+
+    Both production contracts emit ``[xyz, rot6d, closed01]``. The station
+    contract's pose is expressed at measured ``O_T_EE`` and is rigidly adapted
+    to the wrist TCP; the DROID contract is already in the wrist-TCP frame.
     """
-    a = np.asarray(action, dtype=float).reshape(-1)
-    if action_space == "rot6d":
-        euler = rot6d_to_euler_xyz(a[3:9])
-        pose7 = np.concatenate([a[:3], euler, a[9:10]])
+    action = np.asarray(action, dtype=float)
+    if action.shape != (10,):
+        raise ValueError(f"action must have shape (10,), got {action.shape}")
+    if not np.all(np.isfinite(action)):
+        raise ValueError("action must contain only finite values")
+    if contract.action_rotation != "rot6d":
+        raise ValueError("action rotation must be rot6d")
+    if contract.action_gripper_axis != "closed01":
+        raise ValueError("action gripper axis must be closed01")
+
+    rot6d = action[3:9]
+    first_axis = rot6d[:3]
+    second_axis = rot6d[3:]
+    first_norm = np.linalg.norm(first_axis)
+    if first_norm <= 1e-12:
+        raise ValueError("action contains a degenerate rot6d rotation")
+    first_unit = first_axis / first_norm
+    second_orthogonal = second_axis - np.dot(first_unit, second_axis) * first_unit
+    if np.linalg.norm(second_orthogonal) <= 1e-12:
+        raise ValueError("action contains a degenerate rot6d rotation")
+
+    model_target = np.eye(4, dtype=np.float64)
+    model_target[:3, :3] = rot6d_to_matrix(rot6d)
+    model_target[:3, 3] = action[:3]
+    model_target[2, 3] += float(contract.ee_z_offset_m)
+    if not np.all(np.isfinite(model_target)):
+        raise ValueError("action decoded to a non-finite transform")
+    if contract.action_pose_frame == "measured_o_t_ee":
+        wrist_target = model_target @ MEASURED_O_T_EE_TO_WRIST_TCP_SITE
+    elif contract.action_pose_frame == "fk_policy_site":
+        wrist_target = model_target
     else:
-        pose7 = a[:7].copy()
-    pose7[2] += ee_z_offset
-    return pose7
+        raise ValueError(f"unsupported action pose frame: {contract.action_pose_frame!r}")
+    return wrist_target, float(np.clip(action[9], 0.0, 1.0))
 
 
 def rate_limit_gripper(target, measured, max_delta):
@@ -138,39 +171,6 @@ def matrix_to_quat_xyzw(R):
     return Rotation.from_matrix(np.asarray(R, dtype=float).reshape(3, 3)).as_quat()
 
 
-def action_to_pos_quat(action, action_space="euler", ee_z_offset=0.0):
-    """Policy action (7 or 10) -> (xyz(3), quat_xyzw(4), gripper) for the
-    Cartesian-pose path — rotation decoded DIRECTLY to a quaternion, never via euler.
-
-    This is the singularity-safe sibling of ``action_to_pose7``. For a rot6d
-    checkpoint the rotation is recovered as an orthonormal matrix (Gram-Schmidt,
-    ``rot6d_to_matrix``) and converted straight to a quaternion. The euler decoder
-    (rot6d -> XYZ-euler) used by the joint/IK path reintroduces the very gimbal-lock
-    / ±pi-wrap pathologies rot6d exists to avoid: near pitch ~= ±90 deg the euler
-    triple is ill-conditioned and a quaternion rebuilt from it tilts/flips for no
-    physical reason. The cartesian_impedance_controller consumes a quaternion, so we
-    keep the whole rotation in SO(3) (matrix/quat) end-to-end and skip euler.
-
-    action_space="euler": legacy 7-dim [xyz, rpy, grip]; the euler is converted to a
-    quaternion (scipy 'xyz') — still no wrap math, the euler IS the representation.
-    action_space="rot6d": 10-dim [xyz(3), rot6d(6), grip(1)]; rot6d -> matrix -> quat.
-
-    ee_z_offset: world-Z scene calibration (meters, see ``action_to_pose7``)
-    added to the commanded xyz[2] -- this path doesn't route through
-    ``action_to_pose7`` (rotation stays quaternion-only), so the offset is
-    applied here directly to keep the two output modes in parity. Default 0.0
-    is a no-op.
-    """
-    a = np.asarray(action, dtype=float).reshape(-1)
-    xyz = a[:3].copy()
-    xyz[2] += ee_z_offset
-    if action_space == "rot6d":
-        quat = matrix_to_quat_xyzw(rot6d_to_matrix(a[3:9]))
-        return xyz, np.asarray(quat, dtype=float), float(a[9])
-    quat = euler_to_quat_xyzw(a[3:6])
-    return xyz, np.asarray(quat, dtype=float), float(a[6])
-
-
 def compute_pose_err(cartesian_position, action7):
     """Pose error (6,) with DROID ``pose_diff(target, source)`` semantics.
 
@@ -191,41 +191,50 @@ def compute_pose_err(cartesian_position, action7):
     return pose_err
 
 
-def action_to_q_target(action, robot_state, ik, mapper, action_space="euler",
-                       gripper_max_delta=None, ee_z_offset=0.0):
-    """Absolute Cartesian action -> {q_target, dq_action, gripper_width_pct}.
+def action_to_q_target(
+    wrist_target,
+    gripper_closed01,
+    measured_knuckle_rad,
+    robot_state,
+    ik,
+    mapper,
+    gripper_max_delta=None,
+    gripper_invert=True,
+):
+    """Convert a pre-adapted wrist-TCP target into a bounded joint target.
 
-    action: the policy action — (7,) [x,y,z, r,p,y, grip] when action_space="euler"
-        (the legacy default), or (10,) [xyz(3), rot6d(6), grip(1)] when
-        action_space="rot6d" (act_wrench_dagger_ft4). Both are ABSOLUTE Cartesian
-        targets; the 6D rotation is decoded to euler first (action_to_pose7) so the
-        downstream IK path is byte-identical for both layouts. grip is action[-1].
-    robot_state: the dict franka-vr builds:
-        {"cartesian_position": (6,), "joint_positions": (7,),
-         "joint_velocities": (7,), "gripper_position": float}.
-    ik:     a franka_ik.MujocoIKSolver.
-    mapper: a franka_ik.TeleopMapper wrapping that ik.
-
-    Identical path to the VR teleop (§5.5): pose_err -> normalized cartesian
-    velocity -> TeleopMapper.compute (which re-clamps per step). The gripper
-    target rides through ``info["target_gripper_position"]`` exactly as VR, so
-    ``gripper_invert`` is honored by the mapper.
-
-    gripper_max_delta: when not None, the gripper target is RATE-LIMITED to
-        ±gripper_max_delta of the measured gripper position (DROID parity, A2)
-        BEFORE it is handed to the mapper — so the mapper's clip([0,1]) + invert
-        still apply unchanged on top of the rated target. None (default) keeps the
-        legacy absolute/unrated pass-through (used by the existing IK unit tests).
-    ee_z_offset: world-Z scene calibration (meters, see ``action_to_pose7``);
-        threaded straight through to the pose7 decode. Default 0.0 is a no-op.
+    ``measured_knuckle_rad`` remains raw until immediately before gripper rate
+    limiting. Hardware width-percent conversion is performed only on the egress
+    value; arm realization still uses the unchanged TeleopMapper clamp path.
     """
-    pose7 = action_to_pose7(action, action_space, ee_z_offset)     # [xyz, euler, grip]
-    pose_err = compute_pose_err(robot_state["cartesian_position"], pose7)
-    cart_vel6 = ik.cartesian_delta_to_velocity(pose_err)           # normalized vel
-    grip_cmd = pose7[6]
+    target = np.asarray(wrist_target, dtype=float)
+    if target.shape != (4, 4):
+        raise ValueError(f"wrist target must have shape (4, 4), got {target.shape}")
+    if not np.all(np.isfinite(target)):
+        raise ValueError("wrist target must contain only finite values")
+    pose6 = np.concatenate([
+        target[:3, 3],
+        Rotation.from_matrix(target[:3, :3]).as_euler("xyz"),
+    ])
+    pose_err = compute_pose_err(robot_state["cartesian_position"], pose6)
+    cart_vel6 = ik.cartesian_delta_to_velocity(pose_err)
+
+    grip_cmd = float(np.clip(gripper_closed01, 0.0, 1.0))
     if gripper_max_delta is not None:
-        grip_cmd = rate_limit_gripper(grip_cmd, robot_state["gripper_position"],
-                                      gripper_max_delta)
+        measured_closed01 = knuckle_rad_to_closed01(measured_knuckle_rad)
+        grip_cmd = rate_limit_gripper(
+            grip_cmd, measured_closed01, gripper_max_delta
+        )
     teleop_action7 = np.concatenate([cart_vel6, [grip_cmd]])
-    info = {"target_gripper_position": float(grip_cmd)}
-    return mapper.compute(teleop_action7, info, robot_state)        # SAME path as VR
+    info = {
+        "target_gripper_position": grip_cmd,
+        "target_cartesian_position": pose6,
+    }
+    result = mapper.compute(teleop_action7, info, robot_state)
+    result["gripper_closed01"] = grip_cmd
+    result["gripper_width_pct"] = (
+        closed01_to_width_percent(grip_cmd)
+        if gripper_invert
+        else float(np.clip(grip_cmd, 0.0, 1.0))
+    )
+    return result

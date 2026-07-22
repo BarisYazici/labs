@@ -1,6 +1,6 @@
 """Action-chunk buffer + cadence policy for franka-policy.
 
-The remote ACT server returns an action *chunk* (N, 7) per `predict()` call; the
+The remote ACT server returns an action chunk per `predict()` call; the
 15 Hz control tick consumes those rows one-per-step. This buffer decouples the
 two: the inference worker `push()`es a fresh chunk, the tick `pop()`s the next
 action. Pure Python (no ROS/numpy-runtime beyond ndarrays) so it is fully
@@ -19,12 +19,12 @@ import numpy as np
 
 
 class ChunkBuffer:
-    def __init__(self, action_dim=7):
+    def __init__(self, action_dim=10):
         # A single lock makes push (inference worker thread) / pop (control tick
         # thread) safe under the MultiThreadedExecutor without the caller caring.
         self._lock = threading.Lock()
-        # Expected action width: 7 (euler) or 10 (rot6d). Default 7 keeps the
-        # legacy callers/tests unchanged; the node passes cfg.state_dim.
+        # Both supported contracts currently use 10D rot6d actions. The node
+        # still passes its contract width explicitly.
         self._action_dim = int(action_dim)
         self._actions = None   # (N, action_dim) float32, or None when empty
         self._cursor = 0       # index of the next action to pop

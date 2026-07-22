@@ -5,6 +5,7 @@ skips.  The full action_to_q_target / IK direction + clamp checks need mujoco an
 are guarded with importorskip; when mujoco is present they verify direction via
 finite-difference FK and the per-step linear clamp at max_lin_delta=0.075.
 """
+import json
 import os
 import sys
 
@@ -23,11 +24,19 @@ _FRANKA_IK_SRC = os.path.normpath(os.path.join(
     "..", "..", "..", "libs", "franka_ik", "src"))
 if _FRANKA_IK_SRC not in sys.path:
     sys.path.insert(0, _FRANKA_IK_SRC)
+_ROBOTIQ_SRC = os.path.normpath(os.path.join(
+    os.path.dirname(os.path.realpath(__file__)),
+    "..", "..", "..", "libs", "robotiq_conventions", "src"))
+if _ROBOTIQ_SRC not in sys.path:
+    sys.path.insert(0, _ROBOTIQ_SRC)
 
 from action_convert import (  # noqa: E402
-    compute_pose_err, action_to_q_target, action_to_pose7, action_to_pos_quat,
+    compute_pose_err, action_to_q_target as _action_to_q_target,
     rate_limit_gripper, euler_to_quat_xyzw, select_hold_target,
+    adapt_action_to_wrist_target, MEASURED_O_T_EE_TO_WRIST_TCP_SITE,
 )
+from config import MODEL_CONTRACTS  # noqa: E402
+from robotiq_conventions import knuckle_rad_to_closed01  # noqa: E402
 from rot6d import euler_xyz_to_rot6d  # noqa: E402
 
 
@@ -176,179 +185,162 @@ def _robot_state(ik, q, rpy=(0.0, 0.0, 0.0), grip=0.0):
     }, cur_xyz
 
 
-def test_zero_pose_err_gives_near_zero_q_delta(ik_mapper):
-    ik, mapper = ik_mapper
-    rs, cur_xyz = _robot_state(ik, HOME_Q)
-    action7 = np.concatenate([rs["cartesian_position"], [0.0]])     # target == current
-    out = action_to_q_target(action7, rs, ik, mapper)
-    dq = out["q_target"] - HOME_Q
-    # Only the stock nullspace creep remains; nowhere near the per-step clamp.
-    assert np.max(np.abs(dq)) < ik.max_joint_delta  # < 0.2
-    assert np.max(np.abs(dq)) < 0.1
-
-
-def test_small_plus_x_target_moves_ee_plus_x(ik_mapper):
-    ik, mapper = ik_mapper
-    rs, cur_xyz = _robot_state(ik, HOME_Q)
-    tgt_xyz = cur_xyz + np.array([0.02, 0.0, 0.0])                  # 2 cm +x, < clamp
-    action7 = np.concatenate([tgt_xyz, [0.0, 0.0, 0.0], [0.0]])
-    out = action_to_q_target(action7, rs, ik, mapper)
-    moved = _fk_xyz(ik, out["q_target"]) - cur_xyz
-    assert moved[0] > 0.0                                           # moved +x
-    assert abs(moved[1]) < 0.01 and abs(moved[2]) < 0.01           # mostly pure +x
-
-
-def test_huge_target_is_clamped_to_max_lin_delta(ik_mapper):
-    ik, mapper = ik_mapper
-    rs, cur_xyz = _robot_state(ik, HOME_Q)
-    action7 = np.concatenate([cur_xyz + np.array([10.0, 0.0, 0.0]),
-                              [0.0, 0.0, 0.0], [0.0]])              # absurd 10 m target
-    # Direct clamp check on the reused IK path: the per-step cartesian delta the
-    # mapper feeds the Jacobian is capped at max_lin_delta regardless of target.
-    pose_err = compute_pose_err(rs["cartesian_position"], action7)
-    cart_vel6 = ik.cartesian_delta_to_velocity(pose_err)
-    delta = ik.cartesian_velocity_to_delta(cart_vel6)
-    assert np.isclose(np.linalg.norm(delta[:3]), ik.max_lin_delta, atol=1e-9)
-    # And the realized EE step stays within that bound (IK is approximate; slack).
-    out = action_to_q_target(action7, rs, ik, mapper)
-    moved = _fk_xyz(ik, out["q_target"]) - cur_xyz
-    assert np.linalg.norm(moved) <= ik.max_lin_delta * 1.5
-
-
-def test_gripper_invert(ik_mapper):
-    ik, _ = ik_mapper
-    from franka_ik import TeleopMapper
-    rs, _ = _robot_state(ik, HOME_Q)
-    action7 = np.concatenate([rs["cartesian_position"], [0.8]])     # grip target 0.8
-
-    out_norm = action_to_q_target(action7, rs, ik, TeleopMapper(ik, gripper_invert=False))
-    out_inv = action_to_q_target(action7, rs, ik, TeleopMapper(ik, gripper_invert=True))
-    assert np.isclose(out_norm["gripper_width_pct"], 0.8, atol=1e-9)
-    assert np.isclose(out_inv["gripper_width_pct"], 0.2, atol=1e-9)
-
-
-def test_gripper_rate_limit_applies_through_action_to_q_target(ik_mapper):
-    # A2 end-to-end: with gripper_max_delta the commanded gripper is clamped to
-    # ±delta of the MEASURED gripper before the mapper's clip+invert. Measured 0.0,
-    # target 0.8, delta 0.25 -> clamped to 0.25; invert=False keeps 0.25.
-    ik, _ = ik_mapper
-    from franka_ik import TeleopMapper
-    rs, _ = _robot_state(ik, HOME_Q, grip=0.0)
-    action7 = np.concatenate([rs["cartesian_position"], [0.8]])
-    out = action_to_q_target(action7, rs, ik, TeleopMapper(ik, gripper_invert=False),
-                             gripper_max_delta=0.25)
-    assert np.isclose(out["gripper_width_pct"], 0.25, atol=1e-9)
-    # Without the rate limit (None, legacy) the absolute target passes through.
-    out_abs = action_to_q_target(action7, rs, ik, TeleopMapper(ik, gripper_invert=False))
-    assert np.isclose(out_abs["gripper_width_pct"], 0.8, atol=1e-9)
-
-
 # --------------------------------------------------------- rot6d action path
 def _action10(xyz, rpy, grip):
     """Assemble a 10-dim policy action [xyz(3), rot6d(6), grip(1)]."""
     return np.concatenate([xyz, euler_xyz_to_rot6d(rpy), [grip]])
 
 
-def test_action_to_pose7_decodes_rot6d_to_euler():
-    # PURE (no mujoco): a 10-vec decodes to the [xyz, euler, grip] pose7 with the
-    # original euler recovered and the gripper preserved as the last element.
-    xyz = [0.4, 0.0, 0.3]
-    rpy = [0.1, -0.2, 0.3]
-    pose7 = action_to_pose7(_action10(xyz, rpy, 0.6), action_space="rot6d")
-    assert pose7.shape == (7,)
-    np.testing.assert_allclose(pose7[:3], xyz, atol=1e-9)
-    np.testing.assert_allclose(pose7[3:6], rpy, atol=1e-6)
-    assert np.isclose(pose7[6], 0.6, atol=1e-9)
-    # euler path is the identity (first 7 elements).
-    np.testing.assert_allclose(
-        action_to_pose7(np.arange(7.0), action_space="euler"), np.arange(7.0))
+# -------------------------------------------- Task 3 contract/frame adapter
+@pytest.mark.parametrize("contract_name", ["droid_ft5", "fr3_station_rot6d10"])
+def test_contract_action_decode_preserves_closed01_and_maps_target(contract_name):
+    contract = MODEL_CONTRACTS[contract_name]
+    xyz = np.array([0.42, -0.13, 0.27])
+    rpy = np.array([0.2, -0.4, 0.7])
+    action = _action10(xyz, rpy, 1.4)
+
+    wrist_target, closed01 = adapt_action_to_wrist_target(contract, action)
+
+    measured_target = np.eye(4)
+    measured_target[:3, :3] = pytest.importorskip(
+        "scipy.spatial.transform"
+    ).Rotation.from_euler("xyz", rpy).as_matrix()
+    measured_target[:3, 3] = xyz + [0.0, 0.0, contract.ee_z_offset_m]
+    expected = measured_target
+    if contract.action_pose_frame == "measured_o_t_ee":
+        expected = measured_target @ MEASURED_O_T_EE_TO_WRIST_TCP_SITE
+    np.testing.assert_allclose(wrist_target, expected, atol=1e-12)
+    assert closed01 == pytest.approx(1.0)
 
 
-def test_rot6d_zero_pose_err_gives_near_zero_q_delta(ik_mapper):
-    ik, mapper = ik_mapper
-    rs, cur_xyz = _robot_state(ik, HOME_Q, rpy=(0.1, -0.2, 0.3))
-    # target == current pose, expressed in rot6d.
-    action10 = _action10(cur_xyz, rs["cartesian_position"][3:6], 0.0)
-    out = action_to_q_target(action10, rs, ik, mapper, action_space="rot6d")
-    dq = out["q_target"] - HOME_Q
-    assert np.max(np.abs(dq)) < 0.1            # only nullspace creep
+@pytest.mark.parametrize("contract_name", ["droid_ft5", "fr3_station_rot6d10"])
+def test_contract_action_rejects_wrong_shape_and_nonfinite(contract_name):
+    contract = MODEL_CONTRACTS[contract_name]
+    with pytest.raises(ValueError, match="shape"):
+        adapt_action_to_wrist_target(contract, np.zeros(9))
+    bad = _action10([0.4, 0.0, 0.3], [0.0, 0.0, 0.0], 0.5)
+    bad[2] = np.nan
+    with pytest.raises(ValueError, match="finite"):
+        adapt_action_to_wrist_target(contract, bad)
+    degenerate_rot6d = np.zeros(10)
+    with pytest.raises(ValueError, match="degenerate rot6d"):
+        adapt_action_to_wrist_target(contract, degenerate_rot6d)
 
 
-def test_rot6d_small_plus_x_target_moves_ee_plus_x(ik_mapper):
-    ik, mapper = ik_mapper
-    rs, cur_xyz = _robot_state(ik, HOME_Q, rpy=(0.0, 0.0, 0.0))
-    tgt_xyz = cur_xyz + np.array([0.02, 0.0, 0.0])             # 2 cm +x, < clamp
-    action10 = _action10(tgt_xyz, [0.0, 0.0, 0.0], 0.0)
-    out = action_to_q_target(action10, rs, ik, mapper, action_space="rot6d")
-    moved = _fk_xyz(ik, out["q_target"]) - cur_xyz
-    assert moved[0] > 0.0
-    assert abs(moved[1]) < 0.01 and abs(moved[2]) < 0.01
+def test_derived_transform_matches_every_golden_frame():
+    from franka_ik import QPIKSolver
+    from scipy.spatial.transform import Rotation
+
+    fixture_path = os.path.join(
+        os.path.dirname(os.path.realpath(__file__)),
+        "fixtures",
+        "fr3_station_rot6d10_golden.json",
+    )
+    with open(fixture_path, encoding="utf-8") as fixture_file:
+        frames = json.load(fixture_file)["frames"]
+    solver = QPIKSolver(site_name="wrist_tcp_site")
+    for frame in frames:
+        measured_pose = np.asarray(frame["inputs"]["cartesian_position"], dtype=float)
+        measured = np.eye(4)
+        measured[:3, :3] = Rotation.from_euler(
+            "xyz", measured_pose[3:]
+        ).as_matrix()
+        measured[:3, 3] = measured_pose[:3]
+        fk_position, fk_euler = solver.forward_kinematics(
+            frame["inputs"]["joint_positions"]
+        )
+        fk = np.eye(4)
+        fk[:3, :3] = Rotation.from_euler("xyz", fk_euler).as_matrix()
+        fk[:3, 3] = fk_position
+        candidate = np.linalg.inv(measured) @ fk
+        translation_residual = np.linalg.norm(
+            candidate[:3, 3]
+            - MEASURED_O_T_EE_TO_WRIST_TCP_SITE[:3, 3]
+        )
+        rotation_residual = (
+            Rotation.from_matrix(candidate[:3, :3])
+            * Rotation.from_matrix(
+                MEASURED_O_T_EE_TO_WRIST_TCP_SITE[:3, :3].copy()
+            ).inv()
+        ).magnitude()
+        assert translation_residual <= 0.002
+        assert rotation_residual <= 0.01
 
 
-# --------------------------------------------------- ee_z_offset (calibration)
-def test_action_to_pose7_ee_z_offset_default_is_noop():
-    # Default 0.0 leaves pose7 unchanged (back-compat with the un-offset call).
-    action7 = np.array([0.4, 0.0, 0.3, 0.1, -0.2, 0.3, 0.6])
-    pose7 = action_to_pose7(action7, action_space="euler")
-    np.testing.assert_allclose(pose7, action7, atol=1e-9)
-
-
-def test_action_to_pose7_ee_z_offset_shifts_z_only():
-    # A positive offset raises the commanded z, leaving xy/euler/grip untouched.
-    action7 = np.array([0.4, 0.0, 0.3, 0.1, -0.2, 0.3, 0.6])
-    pose7 = action_to_pose7(action7, action_space="euler", ee_z_offset=0.01)
-    expected = action7.copy()
-    expected[2] += 0.01
-    np.testing.assert_allclose(pose7, expected, atol=1e-9)
-    # Also honored on the rot6d decode path.
-    xyz = [0.4, 0.0, 0.3]
-    rpy = [0.1, -0.2, 0.3]
-    pose7_rot6d = action_to_pose7(_action10(xyz, rpy, 0.6), action_space="rot6d",
-                                  ee_z_offset=0.01)
-    assert np.isclose(pose7_rot6d[2], 0.31, atol=1e-9)
-
-
-def test_action_to_q_target_ee_z_offset_default_is_noop(ik_mapper):
-    ik, mapper = ik_mapper
-    rs, cur_xyz = _robot_state(ik, HOME_Q)
-    action7 = np.concatenate([rs["cartesian_position"], [0.0]])     # target == current
-    out_default = action_to_q_target(action7, rs, ik, mapper)
-    out_zero = action_to_q_target(action7, rs, ik, mapper, ee_z_offset=0.0)
-    np.testing.assert_allclose(out_default["q_target"], out_zero["q_target"], atol=1e-12)
-
-
-def test_action_to_q_target_ee_z_offset_raises_commanded_z(ik_mapper):
-    # A positive ee_z_offset raises the commanded target -> the realized EE step
-    # moves +z relative to the un-offset call (both otherwise identical).
-    ik, mapper = ik_mapper
-    rs, cur_xyz = _robot_state(ik, HOME_Q)
-    action7 = np.concatenate([rs["cartesian_position"], [0.0]])     # target == current
-    out_flat = action_to_q_target(action7, rs, ik, mapper)
-    out_raised = action_to_q_target(action7, rs, ik, mapper, ee_z_offset=0.01)
-    moved_flat = _fk_xyz(ik, out_flat["q_target"]) - cur_xyz
-    moved_raised = _fk_xyz(ik, out_raised["q_target"]) - cur_xyz
-    assert moved_raised[2] > moved_flat[2]
-
-
-def test_action_to_pos_quat_ee_z_offset():
-    # cartesian_pose path (does not route through action_to_pose7): offset must
-    # be honored directly, default 0.0 a no-op.
-    xyz = [0.4, 0.0, 0.3]
-    action7 = np.array(xyz + [0.1, -0.2, 0.3, 0.6])
-    xyz_default, _, _ = action_to_pos_quat(action7, action_space="euler")
-    np.testing.assert_allclose(xyz_default, xyz, atol=1e-9)
-    xyz_raised, _, _ = action_to_pos_quat(action7, action_space="euler", ee_z_offset=0.01)
-    np.testing.assert_allclose(xyz_raised, [0.4, 0.0, 0.31], atol=1e-9)
-
-
-def test_rot6d_gripper_passthrough_and_invert(ik_mapper):
+@pytest.mark.parametrize("contract_name", ["droid_ft5", "fr3_station_rot6d10"])
+def test_raw_knuckle_is_normalized_immediately_before_rate_limit(contract_name, ik_mapper):
+    # Both contracts always emit a closed01 action axis. Raw feedback 0.4 rad is
+    # closed01=0.5, so target 1.0 with max delta 0.25 rates to 0.75 and hardware
+    # egress (gripper_invert=True) publishes width_percent=0.25.
     ik, _ = ik_mapper
     from franka_ik import TeleopMapper
-    rs, cur_xyz = _robot_state(ik, HOME_Q, rpy=(0.0, 0.0, 0.0))
-    action10 = _action10(cur_xyz, [0.0, 0.0, 0.0], 0.8)
-    out_norm = action_to_q_target(action10, rs, ik, TeleopMapper(ik, gripper_invert=False),
-                                  action_space="rot6d")
-    out_inv = action_to_q_target(action10, rs, ik, TeleopMapper(ik, gripper_invert=True),
-                                 action_space="rot6d")
-    assert np.isclose(out_norm["gripper_width_pct"], 0.8, atol=1e-9)
-    assert np.isclose(out_inv["gripper_width_pct"], 0.2, atol=1e-9)
+
+    contract = MODEL_CONTRACTS[contract_name]
+    rs, cur_xyz = _robot_state(ik, HOME_Q)
+    wrist_target, closed01 = adapt_action_to_wrist_target(
+        contract, _action10(cur_xyz, [0.0, 0.0, 0.0], 1.0)
+    )
+    out = _action_to_q_target(
+        wrist_target,
+        closed01,
+        measured_knuckle_rad=0.4,
+        robot_state=rs,
+        ik=ik,
+        mapper=TeleopMapper(ik, gripper_invert=True),
+        gripper_max_delta=0.25,
+        gripper_invert=True,
+    )
+    assert knuckle_rad_to_closed01(0.4) == pytest.approx(0.5)
+    assert out["gripper_closed01"] == pytest.approx(0.75)
+    assert out["gripper_width_pct"] == pytest.approx(0.25)
+
+
+def test_recorded_measured_target_adapts_to_independent_wrist_fk():
+    from franka_ik import QPIKSolver
+    from scipy.spatial.transform import Rotation
+
+    fixture_path = os.path.join(
+        os.path.dirname(os.path.realpath(__file__)),
+        "fixtures",
+        "fr3_station_rot6d10_golden.json",
+    )
+    with open(fixture_path, encoding="utf-8") as fixture_file:
+        frame = json.load(fixture_file)["frames"][0]
+    measured_pose = np.asarray(frame["inputs"]["cartesian_position"], dtype=float)
+    measured_action = _action10(
+        measured_pose[:3],
+        measured_pose[3:],
+        0.5,
+    )
+    adapted, _ = adapt_action_to_wrist_target(
+        MODEL_CONTRACTS["fr3_station_rot6d10"], measured_action
+    )
+
+    solver = QPIKSolver(site_name="wrist_tcp_site")
+    fk_position, fk_euler = solver.forward_kinematics(
+        frame["inputs"]["joint_positions"]
+    )
+    independent_fk = np.eye(4)
+    independent_fk[:3, :3] = Rotation.from_euler(
+        "xyz", fk_euler
+    ).as_matrix()
+    independent_fk[:3, 3] = fk_position
+    np.testing.assert_allclose(
+        adapted[:3, 3], independent_fk[:3, 3], atol=0.002
+    )
+    rotation_residual = (
+        Rotation.from_matrix(adapted[:3, :3])
+        * Rotation.from_matrix(independent_fk[:3, :3]).inv()
+    ).magnitude()
+    assert rotation_residual <= 0.01
+
+    adapted_pose6 = np.concatenate([
+        adapted[:3, 3],
+        Rotation.from_matrix(adapted[:3, :3]).as_euler("xyz"),
+    ])
+    independent_fk_pose6 = np.concatenate([fk_position, fk_euler])
+    np.testing.assert_allclose(
+        compute_pose_err(independent_fk_pose6, adapted_pose6),
+        np.zeros(6),
+        atol=2e-7,
+    )

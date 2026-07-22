@@ -24,4 +24,4 @@ def test_gripper_action_endpoints_map_to_droid_open0_closed1():
 def test_gripper_state_endpoints_knuckle_rad_to_droid():
     assert robotiq_knuckle_to_droid_gripper(0.0) == 0.0   # knuckle 0.0 rad = OPEN
     assert robotiq_knuckle_to_droid_gripper(0.8) == 1.0   # 0.8 rad = CLOSED
-    assert robotiq_knuckle_to_droid_gripper(0.9) == 1.0   # clipped
+    assert robotiq_knuckle_to_droid_gripper(0.8208) == 1.0  # observed overtravel clips

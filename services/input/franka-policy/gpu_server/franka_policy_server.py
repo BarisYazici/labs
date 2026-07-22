@@ -8,12 +8,16 @@ is a **standalone, non-ROS** process: it has ZERO dependency on the labs
 It speaks the websocket+msgpack wire protocol frozen in the remote ACT
 inference design contract §5.4:
 
-    request  {"kind":"predict","state":<(7,)f32>,
+    request  {"kind":"metadata"}
+        -> {"protocol_version":1, "contract_name":<str>,
+            "state_dim":<int>, "action_dim":<int>,
+            "checkpoint_identity":<nonempty str>}
+    request  {"kind":"predict","state":<backend-native f32>,
               "images":{"wrist":<jpeg bytes>,
                         "exterior_1":<jpeg bytes>,
                         "exterior_2":<jpeg bytes>},
               "task":<str>}
-        -> {"actions":<(N,7)f32>, "predict_ms":<float>}
+        -> {"actions":<backend-native f32>, "predict_ms":<float>}
     request  {"kind":"reset"}  -> {"ok": true}
     request  {"kind":"ping"}   -> {"ok": true}
 
@@ -41,7 +45,7 @@ TRAIN / SERVE IMAGE-DECODE PARITY (critical — do not "fix" this):
 Import/runnable without a GPU:
     * The websocket + msgpack-codec layer imports with only
       numpy + msgpack + websockets present (torch/lerobot/cv2 are lazy).
-    * `--dry-run` serves deterministic fake (N,7) actions with NO model load,
+    * `--dry-run` serves deterministic contract-width actions with NO model load,
       so the wire protocol can be smoke-tested anywhere.
 
 Self-check (no torch needed):
@@ -116,10 +120,12 @@ log = logging.getLogger("franka_policy_server")
 # ─────────────────────────────────────────────────────────────────────────────
 class DryRunPolicy:
     """No-torch stub: deterministic fake actions so the wire layer is testable
-    anywhere. Returns a stable, slightly state-dependent (N,7) so a client can
+    anywhere. Returns a stable, slightly state-dependent chunk so a client can
     sanity-check shapes/round-trips without a GPU or checkpoint."""
 
-    def __init__(self, chunk: int = 1):
+    def __init__(self, state_dim: int = 10, action_dim: int = 10, chunk: int = 1):
+        self.state_dim = int(state_dim)
+        self.action_dim = int(action_dim)
         self.chunk = max(1, int(chunk))
         self.roles = ["wrist", "exterior_1", "exterior_2"]
         self._resets = 0
@@ -130,8 +136,8 @@ class DryRunPolicy:
 
     def predict(self, state, jpegs, task):
         s = np.asarray(state, dtype=np.float32).reshape(-1)
-        base = np.zeros(7, dtype=np.float32)
-        n = min(7, s.shape[0])
+        base = np.zeros(self.action_dim, dtype=np.float32)
+        n = min(self.action_dim, s.shape[0])
         base[:n] = s[:n]  # echo state so the client sees something deterministic
         actions = np.stack([base for _ in range(self.chunk)], axis=0).astype(np.float32)
         return actions
@@ -155,20 +161,21 @@ class ActPolicy:
             log.warning("--temporal-ensemble forces single-action output; ignoring --chunk=%d",
                         self._chunk)
             self._chunk = 1
-        # The labs wire contract supports two state/action layouts: 7-dim
-        # [xyz, rpy(euler), gripper] and 10-dim [xyz, rot6d, gripper] (the rot6d
-        # DAgger checkpoints). The server is otherwise dim-agnostic (it relays the
-        # policy's native vectors); it just reports the dim so the labs side picks
-        # the matching obs/action codec. Reject only genuinely unexpected dims.
+        # Dimensions are properties of the loaded checkpoint, not a server-side
+        # accepted-width list. Semantic identity is supplied separately by the
+        # required --contract-name argument and is never inferred from shape.
         state_feat = self.policy.config.input_features.get("observation.state")
-        self.state_dim = int(state_feat.shape[0]) if state_feat is not None else None
-        if self.state_dim not in (7, 10, None):
+        action_feat = self.policy.config.output_features.get("action")
+        if state_feat is None or action_feat is None:
             raise SystemExit(
-                f"checkpoint observation.state is {self.state_dim}-dim; the labs wire "
-                f"contract supports 7 (euler) or 10 (rot6d) only."
+                "checkpoint must define input observation.state and output action features"
             )
-        log.info("state_dim=%s (%s)", self.state_dim,
-                 {7: "euler", 10: "rot6d"}.get(self.state_dim, "unknown"))
+        self.state_dim = int(state_feat.shape[0])
+        self.action_dim = int(action_feat.shape[0])
+        if self.state_dim <= 0 or self.action_dim <= 0:
+            raise SystemExit("checkpoint state/action feature dimensions must be positive")
+        log.info("checkpoint dimensions: state=%d action=%d",
+                 self.state_dim, self.action_dim)
 
         self._image_keys = sorted(
             k for k in self.policy.config.input_features
@@ -237,7 +244,7 @@ class ActPolicy:
         return np.asarray(action.detach().to("cpu").numpy(), dtype=np.float32).reshape(-1)
 
     def predict(self, state, jpegs, task):
-        """state: (7,) floats; jpegs: {role: jpeg bytes}; -> (N,7) float32.
+        """Run one contract-native state through the loaded checkpoint.
 
         Default chunk=1 returns a single action (bit-for-bit like the old
         server). chunk>1 pops N consecutive actions from the policy's action
@@ -246,15 +253,22 @@ class ActPolicy:
         OFF (enforced in __init__)."""
         obs = self._build_obs(state, jpegs)
         rows = [self._predict_one(obs, task) for _ in range(self._chunk)]
-        return np.stack(rows, axis=0).astype(np.float32)  # (N,7)
+        return np.stack(rows, axis=0).astype(np.float32)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Websocket server
 # ─────────────────────────────────────────────────────────────────────────────
 class PolicyServer:
-    def __init__(self, backend):
+    def __init__(self, backend, contract_name, checkpoint_identity):
         self._backend = backend
+        self._metadata = {
+            "protocol_version": 1,
+            "contract_name": contract_name,
+            "state_dim": int(backend.state_dim),
+            "action_dim": int(backend.action_dim),
+            "checkpoint_identity": checkpoint_identity,
+        }
         self._n = 0
 
     async def handle(self, websocket):
@@ -275,11 +289,27 @@ class PolicyServer:
             log.warning("undecodable message: %s", exc)
             return {"ok": False, "error": f"bad msgpack: {exc}"}
 
+        if not isinstance(msg, dict):
+            return {
+                "ok": False,
+                "error": (
+                    "request must be a mapping, "
+                    f"got {type(msg).__name__}"
+                ),
+            }
         kind = msg.get("kind")
+        if not isinstance(kind, str):
+            return {"ok": False, "error": "request kind must be a string"}
         if kind == "ping":
             return {"ok": True}
+        if kind == "metadata":
+            return dict(self._metadata)
         if kind == "reset":
-            self._backend.reset()
+            try:
+                self._backend.reset()
+            except Exception as exc:  # noqa: BLE001
+                log.exception("reset failed")
+                return {"ok": False, "error": f"reset failed: {exc}"}
             log.info("reset")
             return {"ok": True}
         if kind == "predict":
@@ -331,8 +361,12 @@ def parse_bind(bind: str):
 
 
 def build_backend(args):
+    if not args.contract_name:
+        raise SystemExit(
+            "--contract-name is required for both real and --dry-run startup"
+        )
     if args.dry_run:
-        return DryRunPolicy(chunk=args.chunk or 1)
+        return DryRunPolicy(state_dim=10, action_dim=10, chunk=args.chunk or 1)
     if not args.ckpt:
         raise SystemExit("--ckpt is required unless --dry-run is set")
     return ActPolicy(args.ckpt, args.device, args.chunk, args.temporal_ensemble)
@@ -348,25 +382,42 @@ async def _serve(host, port, server):
 
 
 def self_check():
-    """In-process msgpack round-trip + dry-run predict — no network, no torch."""
-    backend = DryRunPolicy(chunk=2)
-    srv = PolicyServer(backend)
+    """In-process metadata/reset/predict check — no network and no torch."""
+    backend = DryRunPolicy(state_dim=10, action_dim=10, chunk=2)
+    srv = PolicyServer(
+        backend,
+        contract_name="droid_ft5",
+        checkpoint_identity="self-check://dry-run",
+    )
     # ping
     assert unpackb(packb(srv._dispatch(packb({"kind": "ping"}))))["ok"] is True
+    # metadata (must not call prediction)
+    metadata = unpackb(packb(srv._dispatch(packb({"kind": "metadata"}))))
+    assert metadata == {
+        "protocol_version": 1,
+        "contract_name": "droid_ft5",
+        "state_dim": 10,
+        "action_dim": 10,
+        "checkpoint_identity": "self-check://dry-run",
+    }
+    assert srv._n == 0
     # reset
     assert srv._dispatch(packb({"kind": "reset"}))["ok"] is True
     # predict round-trip
-    state = np.arange(7, dtype=np.float32)
+    state = np.arange(10, dtype=np.float32)
     req = {"kind": "predict", "state": state,
            "images": {"wrist": b"x", "exterior_1": b"y", "exterior_2": b"z"},
            "task": "demo"}
     reply = unpackb(packb(srv._dispatch(packb(req))))
     acts = reply["actions"]
-    assert acts.shape == (2, 7), acts.shape
+    assert acts.shape == (2, 10), acts.shape
     assert acts.dtype == np.float32, acts.dtype
     assert np.allclose(acts[0], state)
     assert isinstance(reply["predict_ms"], float)
-    print("[self-check] OK: msgpack round-trip + dry-run predict -> actions", acts.shape)
+    print(
+        "[self-check] OK: metadata/reset/predict protocol -> actions",
+        acts.shape,
+    )
 
 
 def main(argv=None):
@@ -374,11 +425,17 @@ def main(argv=None):
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     ap.add_argument("--ckpt", default=None, help="path to lerobot pretrained_model dir")
+    ap.add_argument(
+        "--contract-name",
+        choices=("droid_ft5", "fr3_station_rot6d10"),
+        default=None,
+        help="explicit semantic contract identity for the loaded checkpoint",
+    )
     ap.add_argument("--bind", default="tcp://0.0.0.0:8765",
                     help="tcp://host:port or host:port (default tcp://0.0.0.0:8765)")
     ap.add_argument("--device", default="cuda", help="cuda|cpu")
     ap.add_argument("--chunk", type=int, default=1,
-                    help="actions returned per predict (N,7); 1 = single action "
+                    help="actions returned per predict; 1 = single action "
                          "(faithful to the old server). Ignored with --temporal-ensemble.")
     ap.add_argument("--temporal-ensemble", type=float, default=None, metavar="COEFF",
                     help="enable ACT temporal ensembling (e.g. 0.01); forces single-action output")
@@ -398,7 +455,14 @@ def main(argv=None):
 
     host, port = parse_bind(args.bind)
     backend = build_backend(args)
-    server = PolicyServer(backend)
+    checkpoint_identity = (
+        f"dry-run://{args.contract_name}" if args.dry_run else str(args.ckpt)
+    )
+    server = PolicyServer(
+        backend,
+        contract_name=args.contract_name,
+        checkpoint_identity=checkpoint_identity,
+    )
     try:
         asyncio.run(_serve(host, port, server))
     except KeyboardInterrupt:

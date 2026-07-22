@@ -1,0 +1,9 @@
+{
+  "source": "act_wrench_dagger_ft5 observation convention",
+  "note": "Synthetic identity-orientation golden frame. The input is raw Robotiq knuckle radians; expected_state10 reproduces the prior DROID rot6d builder after explicit closed01 conversion.",
+  "frame": {
+    "fk_policy_pose6": [0.4, -0.05, 0.23, 0.0, 0.0, 0.0],
+    "gripper_knuckle_rad": 0.4,
+    "expected_state10": [0.4, -0.05, 0.23, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.5]
+  }
+}

@@ -19,11 +19,21 @@ msgpack-numpy encoding: ndarray -> `{__ndarray__, data=tobytes, dtype, shape}`.
 |---|---|
 | `{"kind":"ping"}` | `{"ok": true}` |
 | `{"kind":"reset"}` | `{"ok": true}` (clears chunk queue / temporal ensembler) |
-| `{"kind":"predict","state":(7,)f32,"images":{wrist,exterior_1,exterior_2: jpeg bytes},"task":str}` | `{"actions":(N,7)f32,"predict_ms":float}` |
+| `{"kind":"metadata"}` | `{"protocol_version":1,"contract_name":str,"state_dim":10,"action_dim":10,"checkpoint_identity":str}` |
+| `{"kind":"predict","state":(10,)f32,"images":{wrist,exterior_1,exterior_2: jpeg bytes},"task":str}` | `{"actions":(N,10)f32,"predict_ms":float}` |
 
-`state` = `[x,y,z,roll,pitch,yaw,gripper]`. Each action row =
-`[x,y,z,roll,pitch,yaw,gripper]` (xyz m, rpy rad XYZ-euler, gripper in [0,1]).
-A single-action policy returns `(1,7)`.
+The server is dimension-agnostic internally, but startup requires
+`--contract-name droid_ft5` or `--contract-name fr3_station_rot6d10`. Both
+supported contracts use `[xyz, rot6d(6), gripper]` 10D vectors, so dimensions
+cannot identify contract identity. `metadata` exposes the explicit identity and
+checkpoint dimensions; the robot-side node rejects any mismatch before
+prediction and remains in HOLD.
+
+`droid_ft5` state/action poses use the DROID Panda-hand-compatible wrist TCP;
+its state/action gripper is normalized `closed01`. `fr3_station_rot6d10` poses
+use the recorded measured Robotiq TCP (`o_t_ee`), its state gripper is raw
+knuckle radians, and its action gripper remains normalized `closed01`. Euler,
+FR3 20D, and normalized-state FR3 models are unsupported.
 
 ## Train / serve image-decode parity (do NOT change)
 
@@ -54,11 +64,16 @@ cd ~/franka_policy/gpu_server
 ./setup_env.sh                # default: --reuse-shared (layered, fast, proven)
 #   verifies torch.cuda is True on the RTX 6000 Ada + runs the server --self-check
 
-# 3. start the server in tmux + confirm it answers
-./run.sh start                # tmux session 'franka_infserver', logs server.log
-./run.sh ping                 # localhost ws ping -> {'ok': True}
-./run.sh status               # RUNNING + recent log lines
+# 3. start the server with the checkpoint's explicit contract
+~/venvs/franka_policy/bin/python franka_policy_server.py \
+  --ckpt ~/checkpoints/<run>/pretrained_model \
+  --contract-name fr3_station_rot6d10 \
+  --bind tcp://0.0.0.0:8765
 ```
+
+The legacy `run.sh` and systemd template in this folder do not yet pass the
+now-required `--contract-name`; do not use them until their invocation is
+updated for the selected checkpoint.
 
 ### How the env is built (`setup_env.sh`)
 
@@ -83,39 +98,29 @@ cd ~/franka_policy/gpu_server
 
 ### Checkpoint options
 
-| model | path | `state_dim` |
+| contract | checkpoint semantics | `state_dim` / `action_dim` |
 |---|---|---|
-| rot6d ACT (recommended) | `~/checkpoints/<run>/pretrained_model` | 10 (`[xyz, rot6d, gripper]`) |
-| euler ACT | `~/checkpoints/<run>/pretrained_model` | 7 (`[xyz, rpy, gripper]`) |
+| `droid_ft5` | DROID wrist-TCP frame; normalized `closed01` state/action gripper; +0.01 m Z | 10 / 10 |
+| `fr3_station_rot6d10` | measured Robotiq `o_t_ee`; raw-radian state gripper, normalized action gripper; 0 m Z | 10 / 10 |
 
-The server is dim-agnostic (it relays the policy's native vectors and logs the
-dim); the labs side must use the matching obs/action codec for the chosen ckpt.
+Pass the matching explicit `--contract-name`; a shared 10D shape is not a
+substitute for matching semantics.
 
 ## Run
 
-### tmux via `run.sh` (the live setup)
+### Direct server command
 ```bash
-./run.sh start            # defaults: $INSTALL_ROOT/checkpoints/pretrained_model, tcp://0.0.0.0:8765, --chunk 1
-./run.sh start --ckpt ~/checkpoints/<run>/pretrained_model   # pick your checkpoint
-./run.sh start --bind tcp://0.0.0.0:8765 --chunk 16   # open-loop chunks
-./run.sh status           # RUNNING? + tail of server.log
-./run.sh logs             # tail -f server.log (per-predict latency)
-./run.sh ping             # localhost ws ping
-./run.sh stop             # kill the tmux session
-```
-The raw command `run.sh start` runs is:
-```bash
-tmux new-session -d -s franka_infserver \
-  "~/venvs/franka_policy/bin/python \
-   ~/franka_policy/gpu_server/franka_policy_server.py \
-   --ckpt <ckpt> --bind tcp://0.0.0.0:8765 --chunk 1 \
-   > ~/franka_policy/server.log 2>&1"
+~/venvs/franka_policy/bin/python franka_policy_server.py \
+  --ckpt ~/checkpoints/<run>/pretrained_model \
+  --contract-name droid_ft5 \
+  --bind tcp://0.0.0.0:8765 --chunk 16
 ```
 
 ### systemd (optional, survives reboots)
-Use `franka-policy-inference.service` (a template; adjust `User=` and paths)
-when you want it to outlive a reboot instead of tmux. Stop tmux first
-(`./run.sh stop`) — only one process may bind `:8765`. Install as a system unit:
+Use `franka-policy-inference.service` only after adding the matching required
+`--contract-name` to its `ExecStart` (the checked-in template predates the
+metadata contract). Then adjust `User=` and paths. Only one process may bind
+`:8765`. Install as a system unit:
 ```bash
 sudo cp franka-policy-inference.service /etc/systemd/system/
 sudo systemctl daemon-reload
@@ -128,9 +133,10 @@ A user unit (no sudo) is documented in the file header.
 
 ```
 --ckpt PATH                lerobot pretrained_model dir (required unless --dry-run)
+--contract-name NAME       required: droid_ft5 or fr3_station_rot6d10
 --bind tcp://0.0.0.0:8765  also accepts host:port / ws://host:port (default 8765)
 --device cuda|cpu          default cuda
---chunk N                  actions returned per predict (N,7); 1 = single (default).
+--chunk N                  actions returned per predict (N,10); 1 = single (default).
                            Ignored when --temporal-ensemble is set.
 --temporal-ensemble COEFF  ACT temporal ensembling (e.g. 0.01); forces 1-action output
 --dry-run                  fake deterministic actions, no model load (no GPU/torch)
@@ -149,7 +155,7 @@ python franka_policy_server.py --self-check
 
 `ping` over the real wire — start a dry-run server, then probe it:
 ```bash
-python franka_policy_server.py --dry-run --bind tcp://0.0.0.0:8765 &
+python franka_policy_server.py --dry-run --contract-name fr3_station_rot6d10 --bind tcp://0.0.0.0:8765 &
 python - <<'PY'
 import asyncio, functools, msgpack, numpy as np, websockets
 def pa(o): return {b"__ndarray__":True,b"data":o.tobytes(),b"dtype":o.dtype.str,b"shape":o.shape} if isinstance(o,np.ndarray) else o
@@ -164,7 +170,7 @@ PY
 
 A real GPU run logs each request, e.g.:
 ```
-... INFO franka_policy_server: predict #42 -> actions(1, 7) in 9.3 ms
+... INFO franka_policy_server: predict #42 -> actions(1, 10) in 9.3 ms
 ```
 
 ## Firewall / ports

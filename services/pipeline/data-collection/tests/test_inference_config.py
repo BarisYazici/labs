@@ -55,3 +55,22 @@ def test_default_target_falls_back_when_its_target_is_skipped(tmp_path, monkeypa
     config = InferenceConfig.from_yaml(_write(tmp_path, body))
     assert config.default_target == "fake"
     assert [t.name for t in config.targets] == ["fake"]
+
+
+def test_remote_only_registry_never_substitutes_fake(tmp_path, monkeypatch) -> None:
+    monkeypatch.delenv("GPU_INFER_ENDPOINT", raising=False)
+    body = textwrap.dedent(
+        """
+        inference:
+          namespace: fr3
+          default_target: remote
+          targets:
+            - name: remote
+              endpoint: "${GPU_INFER_ENDPOINT}"
+              type: remote
+        """
+    )
+    config = InferenceConfig.from_yaml(_write(tmp_path, body))
+    assert config.default_target == "remote"
+    assert config.targets == []
+    assert config.get_target("fake") is None

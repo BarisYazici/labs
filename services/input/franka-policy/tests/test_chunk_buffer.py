@@ -14,7 +14,7 @@ from franka_policy.chunk_buffer import ChunkBuffer
 
 def _chunk(n):
     # n distinct (i, ...) rows so pop() ordering is observable.
-    return np.stack([np.full(7, float(i), dtype=np.float32) for i in range(n)])
+    return np.stack([np.full(10, float(i), dtype=np.float32) for i in range(n)])
 
 
 def test_pop_empty_returns_none():
@@ -31,7 +31,7 @@ def test_push_then_pop_in_order():
     a0 = buf.pop()
     a1 = buf.pop()
     a2 = buf.pop()
-    assert a0 is not None and a0.shape == (7,)
+    assert a0 is not None and a0.shape == (10,)
     assert np.allclose(a0, 0.0) and np.allclose(a1, 1.0) and np.allclose(a2, 2.0)
     # Drained -> underrun -> None (the tick HOLDs on this).
     assert buf.pop() is None
@@ -120,26 +120,25 @@ def test_per_step_refills_after_every_consumed_action():
 def test_push_rejects_wrong_shape():
     buf = ChunkBuffer()
     with pytest.raises(ValueError):
-        buf.push(np.zeros((4, 6), dtype=np.float32))   # not 7-wide
+        buf.push(np.zeros((4, 9), dtype=np.float32))
     with pytest.raises(ValueError):
-        buf.push(np.zeros(7, dtype=np.float32))        # not 2-D (N,7)
+        buf.push(np.zeros(10, dtype=np.float32))
 
 
-def test_accepts_rot6d_dim_10_chunk():
-    # action_dim=10 (rot6d): a (N,10) chunk is accepted and pops 10-wide rows.
+def test_accepts_contract_dim_10_chunk():
     buf = ChunkBuffer(action_dim=10)
     buf.push(np.zeros((5, 10), dtype=np.float32))
     row = buf.pop()
     assert row is not None and row.shape == (10,)
 
 
-def test_dim_10_buffer_rejects_dim_7_chunk():
+def test_dim_10_buffer_rejects_wrong_width_chunk():
     buf = ChunkBuffer(action_dim=10)
     with pytest.raises(ValueError):
-        buf.push(np.zeros((4, 7), dtype=np.float32))   # wrong width for this buffer
+        buf.push(np.zeros((4, 9), dtype=np.float32))
 
 
-def test_default_dim_is_7_for_back_compat():
+def test_default_dim_is_10():
     buf = ChunkBuffer()
-    with pytest.raises(ValueError):
-        buf.push(np.zeros((4, 10), dtype=np.float32))  # default still expects 7
+    buf.push(np.zeros((4, 10), dtype=np.float32))
+    assert buf.pop().shape == (10,)

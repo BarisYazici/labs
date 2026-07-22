@@ -38,17 +38,27 @@ class Observation:
     """Single observation built in labs and sent over the wire.
 
     Attributes:
-        state7: float32 ``(7,)`` == ``[x, y, z, roll, pitch, yaw, gripper]``.
-            xyz in meters (robot base frame), rpy in radians (XYZ-euler,
-            normalized), gripper in ``[0, 1]``.
+        state: Contract-native float32 state vector. Its dimension and semantics
+            are established by the explicit metadata handshake.
         jpegs: keys EXACTLY ``{"wrist", "exterior_1", "exterior_2"}``; each value
             is the JPEG bytes of a 480(H)x640(W) image.
         task: language instruction (may be the empty string).
     """
 
-    state7: np.ndarray
+    state: np.ndarray
     jpegs: dict[str, bytes] = field(default_factory=dict)
     task: str = ""
+
+
+@dataclass(frozen=True)
+class ServerMetadata:
+    """Identity and dimensions of the checkpoint loaded by an inference server."""
+
+    protocol_version: int
+    contract_name: str
+    state_dim: int
+    action_dim: int
+    checkpoint_identity: str
 
 
 # ---------------------------------------------------------------------------
@@ -110,14 +120,14 @@ def pack_request(obs: Observation) -> bytes:
     Wire shape::
 
         {"kind": "predict",
-         "state":  <ndarray (7,) f32>,
+         "state":  <contract-native ndarray f32>,
          "images": {"wrist": <bytes>, "exterior_1": <bytes>, "exterior_2": <bytes>},
          "task":   <str>}
 
     The state is coerced to contiguous float32 so the byte layout is stable
     across producers.
     """
-    state = np.ascontiguousarray(obs.state7, dtype=np.float32)
+    state = np.ascontiguousarray(obs.state, dtype=np.float32)
     payload = {
         "kind": "predict",
         "state": state,
@@ -127,20 +137,12 @@ def pack_request(obs: Observation) -> bytes:
     return packb(payload)
 
 
-# Supported action widths: 7 (euler [xyz,rpy,grip]) and 10 (rot6d
-# [xyz,rot6d,grip]). The transport is otherwise dim-agnostic — it relays the
-# server's native vectors and the labs side (ChunkBuffer / action_convert)
-# enforces the configured layout.
-_ACTION_WIDTHS = (7, 10)
-
-
 def unpack_response(data: bytes) -> np.ndarray:
-    """Decode a ``predict`` response frame into a ``(N, K)`` float32 action chunk.
+    """Decode a ``predict`` response frame into a float32 action array.
 
     Accepts the wire shape ``{"actions": <ndarray (N,K) f32>, "predict_ms": ...}``
-    where ``K`` is 7 (euler) or 10 (rot6d). If the server sent a bare string (error
-    convention, mirroring openpi), it is raised as a :class:`RuntimeError`. The
-    returned array is normalized to contiguous ``float32`` with shape ``(N, K)``.
+    without imposing model dimensions. Shape, width, and finiteness are enforced
+    at the policy node boundary against its selected model contract.
 
     ``predict_ms`` is decoded but discarded here to keep this function's return
     type/API frozen for existing callers (test_transport_contract.py asserts a bare
@@ -164,13 +166,15 @@ def unpack_response_with_latency(data: bytes) -> tuple[np.ndarray, float | None]
     obj = unpackb(data)
     if isinstance(obj, str):
         raise RuntimeError(f"server error: {obj}")
+    if (
+        isinstance(obj, dict)
+        and obj.get("ok") is False
+        and isinstance(obj.get("error"), str)
+    ):
+        raise RuntimeError(f"server error: {obj['error']}")
     if not isinstance(obj, dict) or "actions" not in obj:
         raise ValueError(f"malformed predict response: {obj!r}")
     actions = np.ascontiguousarray(obj["actions"], dtype=np.float32)
-    if actions.ndim == 1:
-        actions = actions.reshape(1, -1)
-    if actions.ndim != 2 or actions.shape[1] not in _ACTION_WIDTHS:
-        raise ValueError(f"expected actions (N,7|10), got shape {actions.shape}")
     predict_ms = obj.get("predict_ms")
     if predict_ms is not None:
         predict_ms = float(predict_ms)
@@ -190,8 +194,13 @@ class TransportClient(abc.ABC):
     """
 
     @abc.abstractmethod
+    def metadata(self) -> ServerMetadata:
+        """Return the loaded server/checkpoint contract without running prediction."""
+        raise NotImplementedError
+
+    @abc.abstractmethod
     def predict(self, obs: Observation) -> np.ndarray:
-        """Run inference; return the action chunk as ``(N, 7)`` float32 (N >= 1)."""
+        """Run inference and return the backend's native action array."""
         raise NotImplementedError
 
     @abc.abstractmethod

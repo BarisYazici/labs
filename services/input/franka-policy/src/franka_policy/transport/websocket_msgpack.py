@@ -10,10 +10,13 @@ machines that only need :class:`FakeTransport`.
 
 from __future__ import annotations
 
+import threading
+
 import numpy as np
 
 from .base import (
     Observation,
+    ServerMetadata,
     TransportClient,
     packb,
     unpack_response_with_latency,
@@ -38,6 +41,7 @@ class WebsocketMsgpackClient(TransportClient):
     def __init__(self, endpoint: str, timeout_s: float = DEFAULT_TIMEOUT_S) -> None:
         self.endpoint = endpoint
         self.timeout_s = float(timeout_s)
+        self._io_lock = threading.RLock()
         self._conn = None  # active websocket connection, or None
         # Server-reported predict_ms (model compute time) from the most recent
         # predict() call, or None before the first call / if the server didn't
@@ -74,29 +78,74 @@ class WebsocketMsgpackClient(TransportClient):
 
     def _roundtrip(self, frame: bytes) -> bytes:
         """Send one frame, return one reply; reconnect once on a broken pipe."""
-        # Import here so the error types are available without a hard top-level dep.
-        from websockets.exceptions import ConnectionClosed
+        with self._io_lock:
+            # Import here so the error types are available without a hard top-level dep.
+            from websockets.exceptions import ConnectionClosed
 
-        for attempt in (0, 1):
-            try:
-                conn = self._ensure_conn()
-                conn.send(frame)
-                return conn.recv(timeout=self.timeout_s)
-            except TimeoutError as exc:
-                self._drop_conn()
-                raise TransportTimeout(
-                    f"no reply from {self.endpoint} within {self.timeout_s}s"
-                ) from exc
-            except (ConnectionClosed, OSError) as exc:
-                # Stale connection -- drop and retry once with a fresh connect.
-                self._drop_conn()
-                if attempt == 1:
-                    raise ConnectionError(
-                        f"websocket to {self.endpoint} failed: {exc}"
+            for attempt in (0, 1):
+                try:
+                    conn = self._ensure_conn()
+                    conn.send(frame)
+                    return conn.recv(timeout=self.timeout_s)
+                except TimeoutError as exc:
+                    self._drop_conn()
+                    raise TransportTimeout(
+                        f"no reply from {self.endpoint} within {self.timeout_s}s"
                     ) from exc
+                except (ConnectionClosed, OSError) as exc:
+                    # Stale connection -- drop and retry once with a fresh connect.
+                    self._drop_conn()
+                    if attempt == 1:
+                        raise ConnectionError(
+                            f"websocket to {self.endpoint} failed: {exc}"
+                        ) from exc
         raise AssertionError("unreachable")
 
     # -- TransportClient ------------------------------------------------------
+
+    def metadata(self) -> ServerMetadata:
+        reply = self._roundtrip(packb({"kind": "metadata"}))
+        obj = unpackb(reply)
+        if not isinstance(obj, dict):
+            raise ValueError(f"malformed metadata response: {obj!r}")
+
+        protocol_version = obj.get("protocol_version")
+        contract_name = obj.get("contract_name")
+        state_dim = obj.get("state_dim")
+        action_dim = obj.get("action_dim")
+        checkpoint_identity = obj.get("checkpoint_identity")
+        if (
+            isinstance(protocol_version, bool)
+            or not isinstance(protocol_version, int)
+            or protocol_version != 1
+        ):
+            raise ValueError(
+                f"unsupported metadata protocol_version: {protocol_version!r}"
+            )
+        if not isinstance(contract_name, str):
+            raise ValueError("metadata contract_name must be a string")
+        for field_name, value in (
+            ("state_dim", state_dim),
+            ("action_dim", action_dim),
+        ):
+            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                raise ValueError(
+                    f"metadata {field_name} must be a positive integer"
+                )
+        if (
+            not isinstance(checkpoint_identity, str)
+            or not checkpoint_identity.strip()
+        ):
+            raise ValueError(
+                "metadata checkpoint_identity must be a nonempty string"
+            )
+        return ServerMetadata(
+            protocol_version=protocol_version,
+            contract_name=contract_name,
+            state_dim=state_dim,
+            action_dim=action_dim,
+            checkpoint_identity=checkpoint_identity,
+        )
 
     def predict(self, obs: Observation) -> np.ndarray:
         from .base import pack_request
@@ -113,4 +162,5 @@ class WebsocketMsgpackClient(TransportClient):
             raise RuntimeError(f"reset failed: {obj!r}")
 
     def close(self) -> None:
-        self._drop_conn()
+        with self._io_lock:
+            self._drop_conn()

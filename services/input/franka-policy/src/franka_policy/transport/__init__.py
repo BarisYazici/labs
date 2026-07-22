@@ -14,6 +14,7 @@ server import the SAME wire codec from a single source of truth.
 from .base import (
     Observation,
     Packer,
+    ServerMetadata,
     TransportClient,
     Unpacker,
     pack_array,
@@ -29,6 +30,7 @@ from .websocket_msgpack import WebsocketMsgpackClient
 
 __all__ = [
     "Observation",
+    "ServerMetadata",
     "TransportClient",
     "WebsocketMsgpackClient",
     "FakeTransport",

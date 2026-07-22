@@ -1,7 +1,7 @@
-"""Validate the fr3_station modality.json against the DROID/openpi layout.
+"""Validate the fr3_droid modality.json against the DROID/openpi layout.
 
 Hardware-free. Run with:
-  MODALITY_JSON=deployments/fr3_station/modality.json \
+  MODALITY_JSON=deployments/fr3_droid/modality.json \
     python -m pytest services/pipeline/dataset-builder/tests/test_openpi_schema.py -v
 """
 import json
@@ -14,7 +14,7 @@ import pytest
 def modality():
     path = os.environ.get(
         "MODALITY_JSON",
-        os.path.join(os.path.dirname(__file__), "../../../../deployments/fr3_station/modality.json"),
+        os.path.join(os.path.dirname(__file__), "../../../../deployments/fr3_droid/modality.json"),
     )
     with open(path) as f:
         return json.load(f)

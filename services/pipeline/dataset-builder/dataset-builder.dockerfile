@@ -32,23 +32,25 @@ RUN apt-get update \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 
-WORKDIR /workspace
+WORKDIR /workspace/pipeline/dataset-builder
 
-ENV PYTHONPATH="/opt/ros/jazzy/lib/python3.12/site-packages:/workspace/src"
+ENV PYTHONPATH="/opt/ros/jazzy/lib/python3.12/site-packages:/workspace/pipeline/dataset-builder/src"
 
-COPY pyproject.toml pyproject.toml
-COPY uv.lock uv.lock
+COPY pipeline/dataset-builder/pyproject.toml pyproject.toml
+COPY pipeline/dataset-builder/uv.lock uv.lock
+COPY libs/robotiq_conventions /workspace/libs/robotiq_conventions
+RUN uv pip install --system --break-system-packages /workspace/libs/robotiq_conventions
 
 RUN --mount=type=cache,target=/root/.cache/uv \
-    --mount=type=bind,source=uv.lock,target=uv.lock \
-    --mount=type=bind,source=pyproject.toml,target=pyproject.toml \
+    --mount=type=bind,source=pipeline/dataset-builder/uv.lock,target=uv.lock \
+    --mount=type=bind,source=pipeline/dataset-builder/pyproject.toml,target=pyproject.toml \
     uv sync --frozen
 
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv add "cmake<4.0" lerobot==0.3.3
 
-COPY src src
-COPY entrypoint.sh entrypoint.sh
+COPY pipeline/dataset-builder/src src
+COPY pipeline/dataset-builder/entrypoint.sh entrypoint.sh
 
 ARG BUILD_CREATED
 ARG BUILD_TARGET
@@ -77,28 +79,30 @@ RUN apt-get update \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 
-WORKDIR /workspace
+WORKDIR /workspace/pipeline/dataset-builder
 
-ENV PYTHONPATH="/opt/ros/jazzy/lib/python3.12/site-packages:/workspace/src"
+ENV PYTHONPATH="/opt/ros/jazzy/lib/python3.12/site-packages:/workspace/pipeline/dataset-builder/src"
 ENV UV_COMPILE_BYTECODE=1
 
-COPY uv.lock uv.lock
-COPY pyproject.toml pyproject.toml
+COPY pipeline/dataset-builder/uv.lock uv.lock
+COPY pipeline/dataset-builder/pyproject.toml pyproject.toml
+COPY libs/robotiq_conventions /workspace/libs/robotiq_conventions
+RUN uv pip install --system --break-system-packages /workspace/libs/robotiq_conventions
 
 RUN --mount=type=cache,target=/root/.cache/uv \
-    --mount=type=bind,source=uv.lock,target=uv.lock \
-    --mount=type=bind,source=pyproject.toml,target=pyproject.toml \
+    --mount=type=bind,source=pipeline/dataset-builder/uv.lock,target=uv.lock \
+    --mount=type=bind,source=pipeline/dataset-builder/pyproject.toml,target=pyproject.toml \
     uv sync --frozen --no-install-project --no-dev
 
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv add "cmake<4.0" lerobot==0.3.3
 
-COPY src src
+COPY pipeline/dataset-builder/src src
 
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --frozen --no-dev
 
-COPY entrypoint.sh entrypoint.sh
+COPY pipeline/dataset-builder/entrypoint.sh entrypoint.sh
 
 ARG BUILD_CREATED
 ARG BUILD_TARGET

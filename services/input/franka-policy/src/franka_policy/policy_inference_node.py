@@ -1,5 +1,30 @@
 import gc
 import os
+
+# IDLE-CPU FIX (OpenBLAS spin-wait): numpy/scipy here link against OpenBLAS,
+# whose worker-thread pool busy-SPINS (does not sleep) between calls for a
+# fixed timeout. This node calls small-matrix BLAS/LAPACK at ~1 kHz -- every
+# robot_state message runs FK + pose conversions (see _on_state), far faster
+# than the spin timeout -- so the pool never idles and its threads burn ~1 core
+# EACH (native threads that hold no Python state, invisible to py-spy),
+# REGARDLESS of whether inference is engaged. Every matrix this node touches is
+# tiny (<=7 DOF / 4x4), for which multi-threaded BLAS is pure overhead --
+# single-threaded is equal-or-FASTER, so this cannot slow the observation/IK/
+# publish path or change any numerical result (identical BLAS routines, one
+# thread). Must be set BEFORE numpy/scipy import so OpenBLAS reads it at
+# threadpool init; setdefault so an explicit external OPENBLAS_NUM_THREADS/
+# OMP_NUM_THREADS override still wins. This changes NOTHING about the control
+# contract: the 15 Hz HOLD tick, watchdog, and the no-endpoint fail-closed
+# behavior are all untouched.
+for _blas_env in (
+    "OPENBLAS_NUM_THREADS",   # numpy.libs + scipy.libs OpenBLAS
+    "OMP_NUM_THREADS",        # OpenMP-threaded builds
+    "MKL_NUM_THREADS",        # MKL (if ever swapped in)
+    "NUMEXPR_NUM_THREADS",
+    "VECLIB_MAXIMUM_THREADS",
+):
+    os.environ.setdefault(_blas_env, "1")
+
 import threading
 import time
 
@@ -25,16 +50,23 @@ from franka_ik import QPIKSolver, TeleopMapper, normalize_euler, pose_to_xyz_eul
 
 from franka_policy.chunk_buffer import ChunkBuffer
 from franka_policy.config import PolicyConfig
-from franka_policy.obs_builder import build_state, encode_jpegs, stale_roles
+from franka_policy.obs_builder import (
+    ObservationActionGate,
+    adapt_observation,
+    encode_jpegs,
+    stale_roles,
+)
 from franka_policy.action_convert import (
-    action_to_pose7,
+    adapt_action_to_wrist_target,
     action_to_q_target,
-    action_to_pos_quat,
     compute_pose_err,
+    euler_to_quat_xyzw,
+    matrix_to_quat_xyzw,
     rate_limit_gripper,
     select_hold_target,
 )
 from franka_policy.transport import Observation, WebsocketMsgpackClient, FakeTransport
+from robotiq_conventions import closed01_to_width_percent, knuckle_rad_to_closed01
 
 # The DROID-trained policy's state/actions are in the polymetis
 # ``panda_hand_tcp`` frame -- flange + 0.1034 m along the hand's LOCAL Z
@@ -59,6 +91,24 @@ RT_QOS = QoSProfile(
 )
 
 
+def validate_action_chunk(actions, action_dim):
+    """Validate untrusted model output against the selected node contract."""
+    chunk = np.ascontiguousarray(np.asarray(actions, dtype=np.float32))
+    if chunk.ndim != 2:
+        raise ValueError(
+            f"action chunk must be 2D (N, {action_dim}), got shape {chunk.shape}"
+        )
+    if chunk.shape[1] != int(action_dim):
+        raise ValueError(
+            f"action chunk width must be {action_dim}, got shape {chunk.shape}"
+        )
+    if chunk.shape[0] == 0:
+        raise ValueError("action chunk must contain at least one action")
+    if not np.all(np.isfinite(chunk)):
+        raise ValueError("action chunk contains non-finite values")
+    return chunk
+
+
 class PolicyInferenceNode(Node):
     def __init__(self):
         super().__init__("franka_policy")
@@ -66,32 +116,35 @@ class PolicyInferenceNode(Node):
         # defaults so the node is runnable without a YAML for bring-up/dry-run.
         self.declare_parameter("namespace", "fr3")
         self.declare_parameter("control_hz", 15.0)
-        self.declare_parameter("endpoint", "fake")          # "fake" -> in-process stub
+        self.declare_parameter("endpoint", "")
         self.declare_parameter("task", "")
         self.declare_parameter("cadence", "per_step")       # "per_step" (default) | "chunked_async"
         self.declare_parameter("refill_threshold", 0.5)
         self.declare_parameter("jpeg_quality", 90)
         self.declare_parameter("image_size", [480, 640])    # [H, W] (ALOHA spec)
-        self.declare_parameter("gripper_invert", False)
+        self.declare_parameter("gripper_invert", True)
         # Per-tick gripper-delta clamp (DROID max_gripper_delta parity); rate-limits
         # the commanded gripper to ±this of the measured position. See PolicyConfig.
         self.declare_parameter("gripper_max_delta", 0.25)
         # Output interface: "joint_target" (IK -> joint targets, default) |
         # "cartesian_pose" (skip IK, publish PoseStamped on policy/target_pose).
         self.declare_parameter("output_mode", "joint_target")
-        # World-Z scene calibration (meters) added to the commanded target
-        # position; positive raises the commanded pose. A CALIBRATION knob (not a
-        # frame fix -- POLICY_EE_SITE handles that), for the physical table height
-        # differing from the training scene. See PolicyConfig.ee_z_offset.
-        self.declare_parameter("ee_z_offset", 0.0)
         # Image-staleness gate (frozen-frame incident 2026-07-03): max age
         # (seconds) of the youngest required camera frame before
         # _build_observation holds instead of feeding a frozen frame to the
         # policy alongside live proprio. <= 0 disables. See PolicyConfig.
         self.declare_parameter("max_image_age_s", 0.5)
-        # "euler" (legacy 7-dim [xyz,rpy,grip]) | "rot6d" (10-dim [xyz,rot6d,grip],
-        # the act_wrench_dagger_ft4 checkpoint). Selects the state/action layout.
-        self.declare_parameter("action_space", "euler")
+        self.declare_parameter("max_state_age_s", 0.5)
+        self.declare_parameter("max_gripper_age_s", 0.5)
+        self.declare_parameter("profile", "droid_ft5")
+        self.declare_parameter(
+            "arm_source_topic", "/fr3/source/policy/joint_states"
+        )
+        self.declare_parameter(
+            "gripper_source_topic",
+            "/fr3/source/policy/gripper/gripper_client/"
+            "target_gripper_width_percent",
+        )
         # Per-step joint-delta clamp (rad) for the policy IK; bounds commanded
         # joint speed (clamp * control_hz) under the FR3 velocity limit. See
         # PolicyConfig.max_joint_delta. Applied to self._ik below (VR untouched).
@@ -116,9 +169,10 @@ class PolicyInferenceNode(Node):
             gripper_invert=bool(self.get_parameter("gripper_invert").value),
             gripper_max_delta=float(self.get_parameter("gripper_max_delta").value),
             output_mode=self.get_parameter("output_mode").value,
-            ee_z_offset=float(self.get_parameter("ee_z_offset").value),
             max_image_age_s=float(self.get_parameter("max_image_age_s").value),
-            action_space=self.get_parameter("action_space").value,
+            max_state_age_s=float(self.get_parameter("max_state_age_s").value),
+            max_gripper_age_s=float(self.get_parameter("max_gripper_age_s").value),
+            profile=self.get_parameter("profile").value,
             max_joint_delta=float(self.get_parameter("max_joint_delta").value),
             camera_topics={
                 "wrist": self.get_parameter("camera_topics.wrist").value,
@@ -163,6 +217,11 @@ class PolicyInferenceNode(Node):
         # Transport is the swap seam (design §5.3). Built from the configured
         # endpoint and re-pointable at runtime via the `endpoint` parameter (the
         # UI infra-target switch) — see _set_endpoint / _on_set_params.
+        # One websocket connection has one receive stream. Serialize every
+        # metadata/reset/predict/swap/close operation so replies cannot be
+        # consumed by the wrong caller and a handshake applies to one transport.
+        self._transport_lock = threading.RLock()
+        self._transition_lock = threading.RLock()
         self._endpoint = self._cfg.endpoint
         self._transport = self._make_transport(self._endpoint)
         self.get_logger().info(f"inference endpoint: {self._endpoint!r}")
@@ -170,18 +229,28 @@ class PolicyInferenceNode(Node):
         # chunked_async re-infers below refill_threshold; per_step uses threshold
         # 1.0 so any consumed action triggers a re-infer (same code path, §6).
         self._refill_threshold = 1.0 if self._cfg.cadence == "per_step" else self._cfg.refill_threshold
-        # Buffer width follows the configured ACTION width — 7 for the euler
-        # layout, 10 for rot6d ([xyz, rot6d, grip]); the server returns
-        # (N, action_dim).
+        # Buffer width follows the selected contract's action width.
         self._buffer = ChunkBuffer(action_dim=self._cfg.action_dim)
+        self._observation_gate = ObservationActionGate(self._buffer)
 
         self._lock = threading.Lock()
-        self._cart = np.zeros(6)         # x,y,z,r,p,yaw (xyz-euler, normalized)
-        self._ee_quat = np.array([0.0, 0.0, 0.0, 1.0])  # measured EE quat (xyzw); identity until first state
+        # Final publication barrier. Every control-state/observation transition
+        # advances this generation; popped actions carry a snapshot and must
+        # revalidate it while holding this lock immediately before publication.
+        self._publication_lock = threading.RLock()
+        self._publication_generation = 0
+        self._cart = np.zeros(6)         # FK(q)@POLICY_EE_SITE
+        self._cart_meas = np.zeros(6)    # measured O_T_EE
+        self._wrench = np.zeros(6)       # k_f_ext_hat_k: external wrench, stiffness frame
         self._q = np.zeros(7)
         self._dq = np.zeros(7)
-        self._gripper_pct = 0.0          # measured follower gripper, in [0,1]
+        self._safe_q = None
+        self._safe_wrist_pose = None  # [xyz(3), quat_xyzw(4)] at wrist_tcp_site
+        self._gripper_knuckle_rad = 0.0  # raw follower gripper feedback
         self._have_state = False
+        self._have_gripper = False
+        self._state_ts = None
+        self._gripper_ts = None
         self._images = {}                # role -> latest rgb8 ndarray (H,W,3)
         # role -> time.monotonic() at arrival of the frame currently in
         # self._images[role] (image-staleness gate; see _build_observation).
@@ -239,6 +308,8 @@ class PolicyInferenceNode(Node):
         self._stale_camera_active = False
         self._last_stale_warn_t = 0.0
         self._tick_stale_hold_count = 0
+        self._stale_feedback_active = set()
+        self._rate_limit_log_times = {}
         # Commanded CARTESIAN delta this tick (pos_err/ori_err from the SAME
         # pose error the IK consumes -- action_convert.compute_pose_err), so a
         # throttled log line can separate "policy commands a big Cartesian
@@ -283,15 +354,14 @@ class PolicyInferenceNode(Node):
             self.create_subscription(Image, topic, self._make_image_cb(role),
                                      qos_profile_sensor_data, callback_group=self._image_cbg)
 
-        # Control target: absolute joint positions, published DIRECTLY to the
-        # franka_ros2 follower controller's input topic — the SAME topic franka-vr
-        # uses (design §5.6). Only one action source may run at a time. BEST_EFFORT
-        # depth-1: the 1 kHz follower only ever wants the latest target.
-        self._pub_control = self.create_publisher(JointState, f"/{ns}/follower/vr/joint_states", RT_QOS)
-        # The robotiq gripper_client subscribes under its 'fr3/follower/gripper'
-        # namespace — the leader topic has no subscriber in this station.
+        # Joint and gripper commands are source-only. The control-source mux is
+        # the sole publisher to both hardware follower topics.
+        self._pub_control = self.create_publisher(
+            JointState, self.get_parameter("arm_source_topic").value, RT_QOS
+        )
         self._pub_grip = self.create_publisher(
-            Float32, f"/{ns}/follower/gripper/gripper_client/target_gripper_width_percent", 10)
+            Float32, self.get_parameter("gripper_source_topic").value, 10
+        )
         # output_mode="cartesian_pose" interface contract (design Bucket B / "Interface
         # contract"): absolute EE pose target for the C++ cartesian_impedance_controller.
         #   topic : /{ns}/policy/target_pose   type: geometry_msgs/msg/PoseStamped
@@ -328,14 +398,40 @@ class PolicyInferenceNode(Node):
         # the lock so the critical section is just field assignments (keeps it from
         # blocking a concurrent _on_tick / worker snapshot under the multi-threaded
         # executor). Identical to franka-vr's _on_state.
-        o = msg.o_t_ee.pose.orientation
-        # Keep the MEASURED EE quaternion (xyzw) too. The cartesian_pose HOLD path
-        # publishes the measured pose directly as a quaternion, avoiding the
-        # quat->euler->quat round trip (gimbal lock / wrap) that building HOLD from
-        # `cart`'s euler would reintroduce.
-        ee_quat = np.array([o.x, o.y, o.z, o.w], dtype=float)
-        q = np.array(msg.measured_joint_state.position[:7])
-        dq = np.array(msg.measured_joint_state.velocity[:7])
+        try:
+            position = list(msg.measured_joint_state.position)
+            velocity = list(msg.measured_joint_state.velocity)
+            p = msg.o_t_ee.pose.position
+            o = msg.o_t_ee.pose.orientation
+            w = msg.k_f_ext_hat_k.wrench
+            q = np.asarray(position, dtype=float)
+            dq = np.asarray(velocity, dtype=float)
+            ee_position = np.asarray([p.x, p.y, p.z], dtype=float)
+            ee_quat = np.asarray([o.x, o.y, o.z, o.w], dtype=float)
+            wrench = np.asarray(
+                [w.force.x, w.force.y, w.force.z,
+                 w.torque.x, w.torque.y, w.torque.z],
+                dtype=float,
+            )
+        except Exception as exc:
+            self._reject_state_feedback(f"malformed robot state: {exc}")
+            return
+        if (
+            q.shape != (7,)
+            or dq.shape != (7,)
+            or ee_position.shape != (3,)
+            or ee_quat.shape != (4,)
+            or wrench.shape != (6,)
+            or not np.all(np.isfinite(q))
+            or not np.all(np.isfinite(dq))
+            or not np.all(np.isfinite(ee_position))
+            or not np.all(np.isfinite(ee_quat))
+            or not np.all(np.isfinite(wrench))
+        ):
+            self._reject_state_feedback(
+                "malformed/non-finite robot state feedback"
+            )
+            return
         # ★ FRAME FIX (root cause of the wrist spin + no-descent): build the state
         # cartesian_position from the wrist_tcp_site FK of the MEASURED JOINTS --
         # POLICY_EE_SITE, the polymetis panda_hand_tcp frame the DROID policy was
@@ -344,22 +440,91 @@ class PolicyInferenceNode(Node):
         # disagree with training, which spun the wrist and blocked the descent.
         # DROID builds cartesian from FK(q) too, so this matches training.
         # (self._fk has its own mujoco model, pinned to the same POLICY_EE_SITE.)
-        fk_pos, fk_euler = self._fk.forward_kinematics(q)
-        cart = np.concatenate([np.asarray(fk_pos, float), normalize_euler(fk_euler)])
+        try:
+            fk_pos, fk_euler = self._fk.forward_kinematics(q)
+            cart = np.concatenate(
+                [np.asarray(fk_pos, float), normalize_euler(fk_euler)]
+            )
+        # The MEASURED O_T_EE pose, as the broadcaster reports it. This is the
+        # `cartesian_position` the fr3_station datasets recorded, and it is NOT
+        # the same frame as the FK above. Task 3 derives their rigid transform
+        # from every golden frame and applies it on the action path.
+            cart_meas = pose_to_xyz_euler(ee_position, ee_quat)
+        except Exception as exc:
+            self._reject_state_feedback(f"robot pose conversion failed: {exc}")
+            return
+        # External wrench on the stiffness frame -- already in this message, so
+        # it needs no extra subscription and shares the existing state freshness.
+        if (
+            np.asarray(cart).shape != (6,)
+            or np.asarray(cart_meas).shape != (6,)
+            or not np.all(np.isfinite(cart))
+            or not np.all(np.isfinite(cart_meas))
+        ):
+            self._reject_state_feedback("non-finite converted robot pose")
+            return
+        try:
+            safe_wrist_pose = np.concatenate(
+                [np.asarray(cart[:3], dtype=float), euler_to_quat_xyzw(cart[3:])]
+            )
+        except Exception as exc:
+            self._reject_state_feedback(f"wrist pose conversion failed: {exc}")
+            return
+        if safe_wrist_pose.shape != (7,) or not np.all(np.isfinite(safe_wrist_pose)):
+            self._reject_state_feedback("non-finite converted wrist pose")
+            return
+        now = time.monotonic()
         with self._lock:
             self._cart = cart
-            self._ee_quat = ee_quat
+            self._cart_meas = cart_meas
+            self._wrench = wrench
             self._q = q
             self._dq = dq
+            self._safe_q = q.copy()
+            self._safe_wrist_pose = safe_wrist_pose.copy()
             self._have_state = True
+            self._state_ts = now
 
     def _on_gripper(self, msg: JointState):
-        if msg.position:
+        try:
+            valid = len(msg.position) >= 1 and bool(np.isfinite(msg.position[0]))
+        except Exception:
+            valid = False
+        if not valid:
             with self._lock:
-                self._gripper_pct = float(msg.position[0])
+                self._have_gripper = False
+                self._gripper_ts = None
+            self._invalidate_observation()
+            return
+        with self._lock:
+            self._gripper_knuckle_rad = float(msg.position[0])
+            self._have_gripper = True
+            self._gripper_ts = time.monotonic()
 
     def _make_image_cb(self, role):
         def _cb(msg: Image):
+            # IDLE FAST-DROP (idle-CPU fix): while the policy is disengaged the
+            # inference worker never reads self._images -- it early-returns on
+            # `not self._enabled` (see _inference_loop) and builds no
+            # observation. Decoding+copying every frame here would then be pure
+            # waste: 3 ZED streams at ~29 Hz of 1280x720 bgra8 make the
+            # np.ascontiguousarray full-frame copy below (~2.76 MB each, ~88
+            # frames/s) the node's single largest CPU cost when nothing is
+            # running (profiled at ~58% of samples / ~0.5 core idle). Drop the
+            # frame at the callback boundary BEFORE any reshape/reorder/copy or
+            # lock. `_enabled` is a plain bool read GIL-atomically -- the same
+            # lock-free pattern this node already uses for it in _inference_loop
+            # and _on_tick. This changes ONLY the disengaged path: when engaged
+            # the body below runs byte-identically to before, so the LIVE
+            # inference data path (and the 15 Hz HOLD tick, watchdog, and
+            # no-endpoint fail-closed behavior, none of which touch _images) is
+            # unchanged. On engage, callbacks resume converting immediately and
+            # self._images repopulates within one frame period (~34 ms); until
+            # all three roles are present AND fresh, the existing completeness +
+            # staleness gates in _build_observation HOLD, exactly as they
+            # already do at cold start.
+            if not self._enabled:
+                return
             # COLOR ORDER (load-bearing): the labs ZED node publishes
             # rgb/image_rect_color as *bgra8* (4 ch, B,G,R,A) DESPITE the "rgb"
             # name (verified: encoding=bgra8, step=W*4). The policy was trained on
@@ -394,33 +559,66 @@ class PolicyInferenceNode(Node):
         staleness gate) any required camera's latest frame is older than
         max_image_age_s -- see stale_roles / _on_stale_cameras.
         """
+        build_epoch = self._observation_gate.snapshot_epoch()
         with self._lock:
-            if not self._have_state or len(self._images) < len(self._cfg.camera_topics):
-                return None
-            cart6 = self._cart.copy()
-            grip = self._gripper_pct
-            images = dict(self._images)   # shallow copy of role->ndarray refs
-            image_ts = dict(self._image_ts)
-            task = self._task
+            incomplete = (
+                not self._have_state
+                or not self._have_gripper
+                or len(self._images) < len(self._cfg.camera_topics)
+            )
+            if incomplete:
+                cart = cart_meas = images = image_ts = task = None
+                gripper_knuckle_rad = None
+            else:
+                cart = self._cart.copy()
+                cart_meas = self._cart_meas.copy()
+                gripper_knuckle_rad = self._gripper_knuckle_rad
+                state_ts = self._state_ts
+                gripper_ts = self._gripper_ts
+                images = dict(self._images)   # shallow copy of role->ndarray refs
+                image_ts = dict(self._image_ts)
+                task = self._task
+        if incomplete:
+            self._invalidate_observation()
+            return None
+        now = time.monotonic()
+        stale_feedback = []
+        if state_ts is None or now - state_ts > self._cfg.max_state_age_s:
+            stale_feedback.append(("robot state", state_ts, self._cfg.max_state_age_s))
+        if gripper_ts is None or now - gripper_ts > self._cfg.max_gripper_age_s:
+            stale_feedback.append(
+                ("gripper", gripper_ts, self._cfg.max_gripper_age_s)
+            )
+        if stale_feedback:
+            self._invalidate_observation()
+            self._on_stale_feedback(stale_feedback, now)
+            return None
+        self._on_feedback_fresh()
         # Image-staleness gate (frozen-frame incident 2026-07-03, root cause: a
         # dead ZED silently kept its LAST frame in self._images with no freshness
         # check, so the policy ran on frozen pixels + live proprio for ~90 min).
         # Ages are computed against the SAME clock (time.monotonic()) the image
         # callback stamped arrivals with -- see _make_image_cb. max_image_age_s
         # <= 0 disables the gate (stale_roles always returns []).
-        ages = {role: time.monotonic() - ts for role, ts in image_ts.items()}
+        ages = {role: now - ts for role, ts in image_ts.items()}
         stale = stale_roles(ages, self._cfg.max_image_age_s)
         if stale:
+            self._invalidate_observation()
             self._on_stale_cameras(stale, ages)
             return None
         self._on_cameras_fresh()
-        # Pure transforms outside the lock (resize/JPEG can take a few ms). The
-        # state width follows action_space: 7 (euler) or 10 (rot6d). Observation's
-        # field is still named state7 (the wire contract carries it dim-agnostic;
-        # the server accepts 7 or 10).
-        state = build_state(self._cfg.action_space, cart6, grip)
-        jpegs = encode_jpegs(images, self._cfg.image_size, self._cfg.jpeg_quality)
-        return Observation(state7=state, jpegs=jpegs, task=task)
+        try:
+            state = adapt_observation(
+                self._cfg.contract, cart, cart_meas, gripper_knuckle_rad
+            )
+            jpegs = encode_jpegs(images, self._cfg.image_size, self._cfg.jpeg_quality)
+        except Exception as exc:
+            self._invalidate_observation()
+            self.get_logger().warning(f"invalid observation feedback, holding: {exc}")
+            return None
+        if not self._observation_gate.mark_valid(build_epoch):
+            return None
+        return Observation(state=state, jpegs=jpegs, task=task)
 
     def _on_stale_cameras(self, stale_roles_list, ages):
         """One or more required cameras' latest frame is too old -- flip the
@@ -447,7 +645,7 @@ class PolicyInferenceNode(Node):
     def _inference_loop(self):
         while not self._stop_event.is_set():
             # The ENTIRE body is guarded: predict() network errors, a malformed
-            # frame in _build_observation, or a non-(N,7) chunk in push() must
+                # frame in _build_observation, or a malformed chunk in push() must
             # never kill this daemon thread (that would silently stop all future
             # inference while the tick HOLDs forever). On any error: log + back
             # off + keep looping. The tick keeps the stream alive regardless.
@@ -480,24 +678,31 @@ class PolicyInferenceNode(Node):
                     self._stop_event.wait(0.02)
                     continue
                 obs_ms = (time.perf_counter() - t_obs0) * 1e3
+                observation_epoch = self._observation_gate.snapshot_epoch()
                 # Capture the episode generation BEFORE the (blocking) predict so a
                 # result that lands after a stop/start boundary is discarded — never
                 # push a chunk computed against the previous episode's scene + the
                 # pre-reset() server temporal state into the freshly-cleared buffer.
                 gen = self._episode
                 t_rtt0 = time.perf_counter()
-                actions = self._transport.predict(obs)   # (N, state_dim) f32; may block
+                actions, predict_ms = self._predict_with_transport(obs)
+                # The transport codec is intentionally dimension-agnostic. This
+                # node is the trust boundary that binds output to the explicitly
+                # selected contract before ChunkBuffer can expose any row.
+                actions = validate_action_chunk(
+                    actions, self._cfg.contract.action_dim
+                )
                 rtt_ms = (time.perf_counter() - t_rtt0) * 1e3
                 # last_predict_ms is an optional attribute (WebsocketMsgpackClient
                 # stashes the server-reported compute time there; see transport/
                 # base.py unpack_response_with_latency). Absent on FakeTransport /
                 # older servers -> None, handled by _record_latency.
-                predict_ms = getattr(self._transport, "last_predict_ms", None)
                 self._record_latency(obs_ms, rtt_ms, predict_ms)
                 with self._lock:
                     stale = (not self._enabled) or (gen != self._episode)
-                if not stale:
-                    self._buffer.push(actions)
+                if not stale and self._observation_gate.push_if_current(
+                    observation_epoch, actions
+                ):
                     if self._push_log_count < 5:
                         self.get_logger().info(
                             f"pushed action chunk shape={tuple(actions.shape)} "
@@ -543,40 +748,108 @@ class PolicyInferenceNode(Node):
 
     # ---- control tick (tick_cbg thread, 15 Hz) ----------------------------
 
+    def _predict_with_transport(self, obs):
+        """Run one predict on a snapshotted transport with single-receive ordering."""
+        with self._transport_lock:
+            transport = self._transport
+            actions = transport.predict(obs)
+            return actions, getattr(transport, "last_predict_ms", None)
+
     def _on_tick(self):
+        now_mono = time.monotonic()
         with self._lock:
-            if not self._have_state:
-                # No measured q yet -> nothing safe to publish (the follower isn't
-                # operating before state flows). Same early-return as franka-vr.
-                return
-            robot_state = {
-                "cartesian_position": np.concatenate([self._cart[:3], self._cart[3:]]),
-                "ee_quat": self._ee_quat.copy(),   # measured EE quat (xyzw) for the cartesian HOLD
-                "joint_positions": self._q.copy(),
-                "joint_velocities": self._dq.copy(),
-                "gripper_position": self._gripper_pct,
-            }
+            safe_q = None if self._safe_q is None else self._safe_q.copy()
+            safe_wrist_pose = (
+                None
+                if self._safe_wrist_pose is None
+                else self._safe_wrist_pose.copy()
+            )
+            feedback_fresh = (
+                self._have_state
+                and self._have_gripper
+                and self._state_ts is not None
+                and self._gripper_ts is not None
+                and now_mono - self._state_ts <= self._cfg.max_state_age_s
+                and now_mono - self._gripper_ts <= self._cfg.max_gripper_age_s
+            )
+            if not feedback_fresh:
+                robot_state = None
+            else:
+                robot_state = {
+                    "cartesian_position": np.concatenate([self._cart[:3], self._cart[3:]]),
+                    "joint_positions": self._q.copy(),
+                    "joint_velocities": self._dq.copy(),
+                    "measured_knuckle_rad": self._gripper_knuckle_rad,
+                }
         now = self.get_clock().now().to_msg()
+        if not feedback_fresh:
+            self._invalidate_observation()
+            if self._cfg.output_mode == "cartesian_pose":
+                if safe_wrist_pose is None:
+                    self._warn_rate_limited(
+                        "no_safe_wrist_pose",
+                        "no finite wrist_tcp_site pose has been received; "
+                        "cannot publish a safe Cartesian HOLD",
+                    )
+                    return
+                self._publish_cartesian_hold(now, safe_wrist_pose)
+            else:
+                if safe_q is None:
+                    self._warn_rate_limited(
+                        "no_safe_q",
+                        "no finite robot state has been received; "
+                        "cannot publish a safe joint HOLD",
+                    )
+                    return
+                self._publish_hold(now, safe_q.tolist())
+                self._record_tick(is_live=False)
+            return
         # Consume the buffer once (None -> HOLD); both output modes pop identically,
         # only the realization differs (joint target vs Cartesian pose). Dispatch
         # on output_mode (design Bucket B): the default joint_target path is
         # unchanged; cartesian_pose skips the arm IK and publishes a PoseStamped.
-        action = self._buffer.pop() if self._enabled else None
+        with self._publication_lock:
+            publication_generation = self._publication_generation
+            action, action_epoch, observation_valid = (
+                self._observation_gate.pop_if_valid(self._enabled)
+            )
         if self._cfg.output_mode == "cartesian_pose":
-            self._tick_cartesian(now, robot_state, action)
+            self._tick_cartesian(
+                now,
+                robot_state,
+                action,
+                action_epoch,
+                observation_valid,
+                publication_generation,
+            )
         else:
-            self._tick_joint(now, robot_state, action)
+            self._tick_joint(
+                now,
+                robot_state,
+                action,
+                action_epoch,
+                observation_valid,
+                publication_generation,
+            )
 
-    def _tick_joint(self, now, robot_state, action):
-        """Legacy path (output_mode=joint_target): absolute Cartesian action ->
+    def _tick_joint(
+        self,
+        now,
+        robot_state,
+        action,
+        action_epoch,
+        observation_valid,
+        publication_generation=None,
+    ):
+        """Joint-target path: absolute Cartesian action ->
         bounded q_target via the reused mujoco IK + mapper, published as absolute
         joint targets to the joint_follower_controller."""
         hold_q = robot_state["joint_positions"].tolist()
         if action is None:
-            # HOLD: buffer underrun OR policy stopped. The franka_follower runs a
-            # ~0.5 s watchdog that calls rclcpp::shutdown() the instant the target
-            # stream goes stale (joint_follower_controller.cpp). So we must NEVER
-            # stop publishing. What we republish differs (DROID/polymetis parity,
+            # HOLD: buffer underrun OR policy stopped. Keep the policy source
+            # fresh for mux handoff; the mux normally keeps the follower fed,
+            # while the follower latches FAULT_HOLD if mux output becomes stale.
+            # What we republish differs (DROID/polymetis parity,
             # select_hold_target): MID-EPISODE (policy engaged AND a live target
             # has already gone out this episode) we keep converging toward the
             # LAST COMMANDED target instead of snapping back to measured q, which
@@ -584,7 +857,12 @@ class PolicyInferenceNode(Node):
             # stutters. Before the first live action, or once stopped, this is
             # exactly the legacy measured-q hold (self._last_cmd_q is None in
             # both cases -- reset on every start in _on_start / cleared on stop).
-            self._publish_hold(now, select_hold_target(self._enabled, self._last_cmd_q, hold_q))
+            self._publish_hold(
+                now,
+                select_hold_target(
+                    self._enabled and observation_valid, self._last_cmd_q, hold_q
+                ),
+            )
             self._record_tick(is_live=False)
             return
 
@@ -597,10 +875,19 @@ class PolicyInferenceNode(Node):
         # any failure, fall back to HOLD — never skip the publish. The gripper is
         # rate-limited (DROID parity, A2) inside action_to_q_target; invert unchanged.
         try:
-            out = action_to_q_target(action, robot_state, self._ik, self._mapper,
-                                     action_space=self._cfg.action_space,
-                                     gripper_max_delta=self._cfg.gripper_max_delta,
-                                     ee_z_offset=self._cfg.ee_z_offset)
+            wrist_target, gripper_closed01 = adapt_action_to_wrist_target(
+                self._cfg.contract, action
+            )
+            out = action_to_q_target(
+                wrist_target,
+                gripper_closed01,
+                measured_knuckle_rad=robot_state["measured_knuckle_rad"],
+                robot_state=robot_state,
+                ik=self._ik,
+                mapper=self._mapper,
+                gripper_max_delta=self._cfg.gripper_max_delta,
+                gripper_invert=self._cfg.gripper_invert,
+            )
             q_target = np.asarray(out["q_target"], dtype=float)
             if not np.all(np.isfinite(q_target)):
                 raise ValueError("non-finite q_target from policy action")
@@ -623,58 +910,76 @@ class PolicyInferenceNode(Node):
         # Commanded CARTESIAN delta this tick (distinguishes policy-commanded
         # motion from IK amplification of it, see _record_tick): recomputed
         # cheaply (pure numpy, no mujoco) from the SAME inputs action_to_q_target
-        # just fed the IK -- action_to_pose7 (with ee_z_offset) + compute_pose_err
+        # just fed the IK -- adapted target pose + compute_pose_err
         # against the measured cartesian_position. Not threaded out of
         # action_to_q_target to keep that function's signature unchanged.
         # Exception-isolated: must never affect the publish above.
         cart_pos_err = None
         cart_ori_err = None
         try:
-            pose7 = action_to_pose7(action, action_space=self._cfg.action_space,
-                                    ee_z_offset=self._cfg.ee_z_offset)
-            pose_err = compute_pose_err(robot_state["cartesian_position"], pose7)
+            pose_err = compute_pose_err(
+                robot_state["cartesian_position"], out["target_cartesian"]
+            )
             cart_pos_err = float(np.linalg.norm(pose_err[:3]))
             cart_ori_err = float(np.linalg.norm(pose_err[3:6]))
         except Exception as exc:
             self.get_logger().warning(f"cartesian delta instrumentation failed: {exc}")
 
-        js = JointState()
-        js.header.stamp = now
-        js.position = q_target.tolist()
-        self._pub_control.publish(js)
-        self._pub_grip.publish(Float32(data=float(out["gripper_width_pct"])))
-        # Track the live target/gripper just published for the next HOLD tick
-        # (select_hold_target) and for the step-norm instrumentation above.
-        self._last_cmd_q = q_target.tolist()
-        self._last_cmd_gripper = float(out["gripper_width_pct"])
+        def publish_live():
+            js = JointState()
+            js.header.stamp = now
+            js.position = q_target.tolist()
+            self._pub_control.publish(js)
+            self._pub_grip.publish(Float32(data=float(out["gripper_width_pct"])))
+            self._last_cmd_q = q_target.tolist()
+            self._last_cmd_gripper = float(out["gripper_width_pct"])
+
+        if publication_generation is None:
+            with self._publication_lock:
+                publication_generation = self._publication_generation
+        if not self._run_if_action_current(
+            publication_generation, action_epoch, action, publish_live
+        ):
+            self._publish_hold(now, hold_q)
+            self._record_tick(is_live=False)
+            return
         self._record_tick(is_live=True, step_norm=step_norm,
                           cart_pos_err=cart_pos_err, cart_ori_err=cart_ori_err)
 
-    def _tick_cartesian(self, now, robot_state, action):
-        """DROID-faithful path (output_mode=cartesian_pose): publish the ABSOLUTE EE
+    def _tick_cartesian(
+        self,
+        now,
+        robot_state,
+        action,
+        action_epoch,
+        observation_valid,
+        publication_generation=None,
+    ):
+        """DROID-faithful path (output_mode=cartesian_pose): publish the wrist-TCP
         pose target (PoseStamped) for the C++ cartesian_impedance_controller and
         SKIP the arm IK. On underrun/stop/bad action: HOLD by publishing the
-        MEASURED EE pose so the controller's internal interpolation keeps the arm
+        current wrist_tcp_site FK pose so internal interpolation keeps the arm
         put and its watchdog stays fed (analogue of the joint path's measured-q HOLD).
         The gripper is unchanged from the joint path: rate-limited (A2) then
         clip[0,1] + gripper_invert, on the same Float32 width-percent topic.
 
         ROTATION STAYS IN SO(3): the target orientation is decoded rot6d -> matrix ->
-        quaternion (action_to_pos_quat) and HOLD republishes the MEASURED quaternion
-        directly — neither goes through XYZ-euler. Routing rot6d through euler (as the
-        joint/IK path does) reintroduces gimbal lock near pitch ~= +/-90 deg and
-        +/-pi wrap flips, which showed up on hardware as the wrist tilting / failing
-        to track orientation for no physical reason. Position is euler-agnostic, so
-        only orientation was affected -- exactly the observed symptom."""
-        xyz_meas = np.asarray(robot_state["cartesian_position"], dtype=float).reshape(6)[:3]
-        quat_meas = np.asarray(robot_state["ee_quat"], dtype=float).reshape(4)
+        quaternion. HOLD reconstructs the current wrist-TCP FK orientation."""
+        wrist_pose = np.asarray(
+            robot_state["cartesian_position"], dtype=float
+        ).reshape(6)
+        xyz_meas = wrist_pose[:3]
+        quat_meas = euler_to_quat_xyzw(wrist_pose[3:])
         if action is None:
             self._pub_pose.publish(self._make_pose_stamped_quat(now, xyz_meas, quat_meas))
             return
         # UNTRUSTED model output: a non-finite pose must never reach the controller.
         try:
-            xyz, quat, grip = action_to_pos_quat(action, action_space=self._cfg.action_space,
-                                                 ee_z_offset=self._cfg.ee_z_offset)
+            wrist_target, grip = adapt_action_to_wrist_target(
+                self._cfg.contract, action
+            )
+            xyz = wrist_target[:3, 3]
+            quat = matrix_to_quat_xyzw(wrist_target[:3, :3])
             if not (np.all(np.isfinite(xyz)) and np.all(np.isfinite(quat))):
                 raise ValueError("non-finite pose from policy action")
         except Exception as exc:
@@ -682,14 +987,47 @@ class PolicyInferenceNode(Node):
             self._pub_pose.publish(self._make_pose_stamped_quat(now, xyz_meas, quat_meas))
             return
 
-        self._pub_pose.publish(self._make_pose_stamped_quat(now, xyz, quat))
-        # Gripper identical to the mapper's joint-path handling: rate-limit (DROID
-        # parity) -> clip to [0,1] -> invert, so gripper behavior matches across modes.
-        g_cmd = rate_limit_gripper(grip, robot_state["gripper_position"],
-                                   self._cfg.gripper_max_delta)
+        measured_closed01 = knuckle_rad_to_closed01(
+            robot_state["measured_knuckle_rad"]
+        )
+        g_cmd = rate_limit_gripper(
+            grip, measured_closed01, self._cfg.gripper_max_delta
+        )
         g_cmd = float(np.clip(g_cmd, 0.0, 1.0))
-        width = 1.0 - g_cmd if self._cfg.gripper_invert else g_cmd
-        self._pub_grip.publish(Float32(data=float(width)))
+        width = (
+            closed01_to_width_percent(g_cmd)
+            if self._cfg.gripper_invert
+            else g_cmd
+        )
+
+        def publish_live():
+            self._pub_pose.publish(self._make_pose_stamped_quat(now, xyz, quat))
+            self._pub_grip.publish(Float32(data=float(width)))
+
+        if publication_generation is None:
+            with self._publication_lock:
+                publication_generation = self._publication_generation
+        if not self._run_if_action_current(
+            publication_generation, action_epoch, action, publish_live
+        ):
+            self._pub_pose.publish(
+                self._make_pose_stamped_quat(now, xyz_meas, quat_meas)
+            )
+
+    def _run_if_action_current(
+        self, publication_generation, action_epoch, action, callback
+    ):
+        """Final action check, serialized against every invalidating transition."""
+        with self._publication_lock:
+            row = np.asarray(action)
+            if (
+                not self._enabled
+                or publication_generation != self._publication_generation
+                or row.shape != (self._cfg.contract.action_dim,)
+                or not np.all(np.isfinite(row))
+            ):
+                return False
+            return self._observation_gate.run_if_current(action_epoch, callback)
 
     def _make_pose_stamped_quat(self, now, xyz, quat_xyzw):
         """[x,y,z] + quaternion [x,y,z,w] (base frame) -> PoseStamped.
@@ -720,6 +1058,19 @@ class PolicyInferenceNode(Node):
         hold.header.stamp = now
         hold.position = joint_positions
         self._pub_control.publish(hold)
+
+    def _publish_cartesian_hold(self, now, wrist_pose):
+        """Publish a previously validated wrist_tcp_site pose as Cartesian HOLD."""
+        pose = np.asarray(wrist_pose, dtype=float)
+        if pose.shape != (7,) or not np.all(np.isfinite(pose)):
+            self._warn_rate_limited(
+                "invalid_safe_wrist_pose",
+                "stored wrist_tcp_site HOLD pose is invalid; refusing publication",
+            )
+            return
+        self._pub_pose.publish(
+            self._make_pose_stamped_quat(now, pose[:3], pose[3:])
+        )
 
     def _record_tick(self, is_live, step_norm=None, cart_pos_err=None, cart_ori_err=None):
         """Accumulate one _tick_joint outcome (Change 2c); every _tick_log_every
@@ -797,52 +1148,156 @@ class PolicyInferenceNode(Node):
 
     # ---- services / params ------------------------------------------------
 
-    def _on_start(self, request, response):
-        # Episode start: clear the server's temporal state and any stale chunk,
-        # then engage. reset() may touch the network -> report failure cleanly.
-        try:
-            self._transport.reset()
-        except Exception as exc:
-            response.success = False
-            response.message = f"transport.reset() failed: {exc}"
-            return response
-        # Bump the episode generation (under the lock the worker reads it with) so
-        # any predict() in flight from a previous episode is discarded, then clear
-        # and engage. Order matters: invalidate + clear BEFORE enabling.
+    def _invalidate_observation(self):
+        """Invalidate buffered/popped actions when observation feedback changes."""
+        with self._publication_lock:
+            self._publication_generation += 1
+            self._observation_gate.invalidate()
+
+    def _reject_state_feedback(self, reason):
+        """Reject one robot-state sample without overwriting the last safe q."""
         with self._lock:
-            self._episode += 1
-        self._buffer.clear()
-        self._obs_wait_log_count = 0
-        self._push_log_count = 0
-        # Reset HOLD tracking so a stale target from the PREVIOUS episode can
-        # never be replayed: until the first live action of this episode is
-        # published, HOLD falls back to measured q (select_hold_target).
-        self._last_cmd_q = None
-        self._last_cmd_gripper = None
-        self._enabled = True
+            self._have_state = False
+            self._state_ts = None
+        self._invalidate_observation()
+        self._warn_rate_limited("invalid_state", f"{reason}; holding last finite q")
+
+    def _warn_rate_limited(self, key, message, interval_s=1.0):
+        now = time.monotonic()
+        times = getattr(self, "_rate_limit_log_times", None)
+        if times is None:
+            self._rate_limit_log_times = {}
+            times = self._rate_limit_log_times
+        if now - times.get(key, float("-inf")) >= interval_s:
+            self.get_logger().warning(message)
+            times[key] = now
+
+    def _on_stale_feedback(self, stale_feedback, now):
+        names = {name for name, _timestamp, _limit in stale_feedback}
+        self._stale_feedback_active.update(names)
+        details = []
+        for name, timestamp, limit in stale_feedback:
+            age = float("inf") if timestamp is None else now - timestamp
+            details.append(f"{name} age={age:.2f}s (limit {limit:.2f}s)")
+        self._warn_rate_limited(
+            "stale_feedback", "STALE FEEDBACK: " + ", ".join(details) + " -- holding"
+        )
+
+    def _on_feedback_fresh(self):
+        if self._stale_feedback_active:
+            self.get_logger().info("robot and gripper feedback fresh again")
+            self._stale_feedback_active.clear()
+
+    def _disengage_and_invalidate(self):
+        """Enter HOLD and invalidate every in-flight, buffered, or popped action."""
+        with self._publication_lock:
+            self._enabled = False
+            self._publication_generation += 1
+            with self._lock:
+                self._episode += 1
+            self._observation_gate.invalidate()
+            self._last_cmd_q = None
+            self._last_cmd_gripper = None
+
+    def _on_start(self, request, response):
+        with self._transition_lock:
+            return self._on_start_serialized(request, response)
+
+    def _on_start_serialized(self, request, response):
+        # Bind the configured semantic contract to the loaded checkpoint BEFORE
+        # reset/predict. Shape alone is insufficient: both production contracts
+        # are 10D but use different frames and gripper-state semantics.
+        # Disengage before either blocking round-trip so the independent timer
+        # publishes measured-q HOLD throughout the handshake.
+        self._disengage_and_invalidate()
+        with self._transport_lock:
+            transport = self._transport
+            try:
+                metadata = transport.metadata()
+                contract = self._cfg.contract
+                mismatches = []
+                if metadata.protocol_version != 1:
+                    mismatches.append(
+                        f"protocol_version server={metadata.protocol_version} node=1"
+                    )
+                if metadata.contract_name != contract.name:
+                    mismatches.append(
+                        f"contract_name server={metadata.contract_name!r} "
+                        f"node={contract.name!r}"
+                    )
+                if metadata.state_dim != contract.state_dim:
+                    mismatches.append(
+                        f"state_dim server={metadata.state_dim} node={contract.state_dim}"
+                    )
+                if metadata.action_dim != contract.action_dim:
+                    mismatches.append(
+                        f"action_dim server={metadata.action_dim} node={contract.action_dim}"
+                    )
+                if mismatches:
+                    return self._fail_start(
+                        response,
+                        "server metadata mismatch: " + "; ".join(mismatches),
+                    )
+                transport.reset()
+            except Exception as exc:
+                return self._fail_start(
+                    response, f"metadata/reset handshake failed: {exc}"
+                )
+            # Still under the transport lock: the checked/reset instance is the
+            # exact instance made eligible for prediction. Endpoint swap cannot
+            # substitute a different transport until after this linearization.
+            if transport is not self._transport:
+                return self._fail_start(
+                    response, "inference endpoint changed during handshake"
+                )
+            self._obs_wait_log_count = 0
+            self._push_log_count = 0
+            with self._publication_lock:
+                self._publication_generation += 1
+                self._enabled = True
         self.get_logger().info(f"policy started (task={self._task!r}).")
         response.success = True
         response.message = "policy started"
         return response
 
-    def _on_stop(self, request, response):
-        # Disengage: the tick HOLDs from the next step. Clear so a later start
-        # never replays this episode's actions.
-        self._enabled = False
-        with self._lock:
-            self._episode += 1
-        self._buffer.clear()
-        self.get_logger().info("policy stopped (holding measured q).")
-        response.success = True
-        response.message = "policy stopped (holding)"
+    def _fail_start(self, response, message):
+        """Disengage atomically enough for the independent timer to HOLD."""
+        self._disengage_and_invalidate()
+        response.success = False
+        response.message = message
         return response
+
+    def _on_stop(self, request, response):
+        with self._transition_lock:
+            # Disengage: the tick HOLDs from the next step. Clear so a later start
+            # never replays this episode's actions.
+            self._disengage_and_invalidate()
+            self.get_logger().info("policy stopped (holding measured q).")
+            response.success = True
+            response.message = "policy stopped (holding)"
+            return response
 
     def _make_transport(self, endpoint):
         """Build a TransportClient for an endpoint. "fake" -> in-process echo stub
         (dry-run/bring-up/CI); anything else -> websocket+msgpack to a GPU server."""
         if endpoint == "fake":
-            self.get_logger().warning("endpoint='fake' -> in-process FakeTransport (no GPU).")
-            return FakeTransport()
+            self.get_logger().warning(
+                "endpoint='fake' enables action-producing FakeTransport; "
+                "development/tests only, never production or no-hardware-safe"
+            )
+            return FakeTransport(
+                contract_name=self._cfg.contract.name,
+                state_dim=self._cfg.contract.state_dim,
+                action_dim=self._cfg.contract.action_dim,
+            )
+        if not endpoint or "$" in endpoint:
+            # Keep the source node alive and publishing HOLD while no GPU target
+            # is configured. The operator API sets a concrete endpoint before
+            # start_policy, where metadata validation still fails closed.
+            self.get_logger().warning(
+                "inference endpoint is not configured; policy remains stopped "
+                "until the operator selects a valid target"
+            )
         return WebsocketMsgpackClient(endpoint)
 
     def _set_endpoint(self, endpoint):
@@ -850,19 +1305,19 @@ class PolicyInferenceNode(Node):
         infra-target switch). Disengages first so the tick HOLDs, invalidates any
         in-flight predict via the episode bump, swaps the transport, and closes the
         old one. Re-engage with start_policy to resume on the new server."""
-        if endpoint == self._endpoint:
-            return
-        self._enabled = False
-        with self._lock:
-            self._episode += 1
-        old = self._transport
-        self._transport = self._make_transport(endpoint)
-        self._endpoint = endpoint
-        self._buffer.clear()
-        try:
-            old.close()
-        except Exception:
-            pass
+        with self._transition_lock:
+            if endpoint == self._endpoint:
+                return
+            with self._transport_lock:
+                self._disengage_and_invalidate()
+                old = self._transport
+                replacement = self._make_transport(endpoint)
+                self._transport = replacement
+                self._endpoint = endpoint
+                try:
+                    old.close()
+                except Exception:
+                    pass
         self.get_logger().info(f"inference endpoint -> {endpoint!r} (disengaged; start_policy to resume).")
 
     def _on_set_params(self, params):
@@ -883,10 +1338,11 @@ class PolicyInferenceNode(Node):
         self._stop_event.set()
         if self._worker.is_alive():
             self._worker.join(timeout=1.0)
-        try:
-            self._transport.close()
-        except Exception:
-            pass
+        with self._transport_lock:
+            try:
+                self._transport.close()
+            except Exception:
+                pass
 
 
 def main():

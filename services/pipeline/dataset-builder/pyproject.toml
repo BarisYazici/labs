@@ -18,8 +18,12 @@ dependencies = [
     "pyarrow>=18.0.0",
     "pydantic>=2.11.8",
     "pyyaml>=6.0.2",
+    "robotiq-conventions",
     "scipy>=1.16.2",
 ]
+
+[tool.uv.sources]
+robotiq-conventions = { path = "../../libs/robotiq_conventions" }
 
 [dependency-groups]
 dev = [
