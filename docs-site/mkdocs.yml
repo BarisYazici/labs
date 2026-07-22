@@ -1,6 +1,8 @@
 site_name: LABS — FR3 VR Teleoperation Setup
 site_description: Follow-along setup guide for the LABS Franka FR3 VR teleoperation system
-site_url: https://barisyazici.github.io/labs/   # TODO: confirm final GitHub Pages repo/URL
+site_url: https://barisyazici.github.io/fr3-droid/
+repo_url: https://github.com/BarisYazici/fr3-droid
+repo_name: BarisYazici/fr3-droid
 docs_dir: docs
 
 theme:
