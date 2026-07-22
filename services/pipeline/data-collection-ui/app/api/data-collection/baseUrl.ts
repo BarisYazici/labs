@@ -1,6 +1,5 @@
-import { readFileSync } from 'fs'
-
 import type { Request as ExpressRequest } from 'express'
+import { readFileSync } from 'fs'
 import yaml from 'js-yaml'
 
 const CONFIG_FILE =

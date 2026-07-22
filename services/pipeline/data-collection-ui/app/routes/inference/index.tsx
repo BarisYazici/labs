@@ -46,9 +46,9 @@ export async function loader({ context: { DATA_COLLECTION_CLIENT: client } }: Ro
     if (inferenceStatus) {
       inferenceActive = inferenceStatus.is_active
       inferenceTarget = inferenceStatus.current_target ?? inferenceConfig?.default_target ?? null
-      currentTask = inferenceStatus.current_task
+      currentTask = inferenceStatus.current_task ?? null
       serverReachable = inferenceStatus.server_reachable
-      inferenceLastMessage = inferenceStatus.last_message
+      inferenceLastMessage = inferenceStatus.last_message ?? null
     }
 
     if (inferenceConfig) {

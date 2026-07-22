@@ -1,6 +1,14 @@
 import '@/app.css'
 
-import { isRouteErrorResponse, Links, Meta, Outlet, Scripts, ScrollRestoration } from 'react-router'
+import {
+  isRouteErrorResponse,
+  Links,
+  Meta,
+  Outlet,
+  Scripts,
+  ScrollRestoration,
+  type ShouldRevalidateFunctionArgs,
+} from 'react-router'
 
 import usePollLoader from '@/api/polling/usePollLoader'
 import AnimatedRunningGirl from '@/components/AnimatedRunningGirl'
@@ -31,7 +39,7 @@ export function shouldRevalidate({
   currentUrl,
   nextUrl,
   defaultShouldRevalidate,
-}: Route.ShouldRevalidateArgs) {
+}: ShouldRevalidateFunctionArgs) {
   if (formAction === '/api/control-mode') return true
   if (currentUrl.pathname !== nextUrl.pathname) return defaultShouldRevalidate
   return false

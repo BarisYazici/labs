@@ -7,7 +7,7 @@ import type { Route } from './+types/follower-reset'
 export async function action({ context: { DATA_COLLECTION_CLIENT: client } }: Route.ActionArgs) {
   try {
     const result = await unwrapOrThrow(client.POST('/api/v1/teleop/start_syncing', { signal: AbortSignal.timeout(5_000) }))
-    return data({}, { status: result.success ? 200 : 400 })
+    return data({}, { status: result.status === 'success' ? 200 : 400 })
   } catch (err: unknown) {
     if (typeof err !== 'object' || err === null) throw err
 

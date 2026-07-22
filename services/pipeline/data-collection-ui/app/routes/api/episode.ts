@@ -1,4 +1,4 @@
-import { redirect } from 'react-router'
+import { data, redirect } from 'react-router'
 
 import unwrapOrThrow from '@/utils/unwrapOrThrow'
 
