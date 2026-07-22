@@ -1,0 +1,26 @@
+# Production remote ACT policy. GPU_INFER_ENDPOINT is expanded by the node.
+/**:
+  ros__parameters:
+    namespace: fr3
+    control_hz: 15.0
+    endpoint: ${GPU_INFER_ENDPOINT}
+    task: "pick up the object"
+    cadence: per_step
+    refill_threshold: 0.5
+    jpeg_quality: 95
+    image_size: [480, 640]
+    # Schema/model contract identifier: intentionally unchanged by deployment rename.
+    profile: fr3_station_rot6d10
+    arm_source_topic: /fr3/source/policy/joint_states
+    gripper_source_topic: /fr3/source/policy/gripper/gripper_client/target_gripper_width_percent
+    max_joint_delta: 0.13
+    gripper_invert: true
+    gripper_max_delta: 0.25
+    output_mode: joint_target
+    max_image_age_s: 0.5
+    max_state_age_s: 0.5
+    max_gripper_age_s: 0.5
+    camera_topics:
+      wrist: /wrist/zed_node/rgb/image_rect_color
+      exterior_1: /exterior_1/zed_node/rgb/image_rect_color
+      exterior_2: /exterior_2/zed_node/rgb/image_rect_color

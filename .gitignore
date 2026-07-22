@@ -228,8 +228,7 @@ data/*
 # Deployments folders
 deployments/*
 !deployments/example_station
-!deployments/fr3_station
-!deployments/fr3_inference
+!deployments/fr3_droid
 !deployments/common
 
 # Custom

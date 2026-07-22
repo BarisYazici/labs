@@ -1,0 +1,53 @@
+FR3:
+  namespace: "fr3"
+  robot_ip: "172.16.0.2"
+  arm_id: "fr3"
+  mock_hardware: false
+  load_gripper: false
+  controller_names:
+    - safe_gravity_compensation_controller
+    - joint_follower_controller
+    - cartesian_impedance_controller
+  # control-source-mux is the sole publisher to this hardware target.
+  target_topic_name: "follower/vr/joint_states"
+  activate_controller: false
+  sync_after_activation: true
+
+  # DROID/Polymetis-compatible station impedance and safety settings.
+  k_alpha: 0.99
+  jacobian_frame: "tcp"
+  tcp_z_offset: 0.1034
+  torque_lpf_cutoff_hz: 100.0
+  enable_torque_clamp: true
+  torque_limits: [86.0, 86.0, 86.0, 86.0, 11.5, 11.5, 11.5]
+  k_gains: [40.0, 30.0, 50.0, 25.0, 35.0, 25.0, 10.0]
+  d_gains: [4.0, 6.0, 5.0, 5.0, 3.0, 2.0, 1.0]
+  cartesian_stiffness: [750.0, 750.0, 750.0, 15.0, 15.0, 15.0]
+  cartesian_damping: [37.0, 37.0, 37.0, 2.0, 2.0, 2.0]
+
+  safety_controller_active: true
+  cartesian_pos_upper: [1.0, 0.4, 1.0]
+  cartesian_pos_lower: [0.1, -0.4, -0.05]
+  joint_pos_upper: [2.80, 1.66, 2.80, -0.17, 2.80, 4.52, 2.80]
+  joint_pos_lower: [-2.80, -1.66, -2.80, -2.97, -2.80, 0.54, -2.80]
+  joint_vel_safety_limit: [2.075, 2.075, 2.075, 2.075, 2.51, 2.51, 2.51]
+  safety_margin_cartesian_pos: 0.05
+  safety_margin_joint_pos: 0.2
+  safety_margin_joint_vel: 0.5
+  safety_stiffness_cartesian_pos: 200.0
+  safety_stiffness_joint_pos: 50.0
+  safety_stiffness_joint_vel: 20.0
+
+  reset_position:
+    - 0.0
+    - -0.7853981633974483
+    - 0.0
+    - -2.356194490192345
+    - 0.0
+    - 1.5707963267948966
+    - 0.7853981633974483
+
+  upper_torque_thresholds_acceleration: [40.0, 40.0, 40.0, 40.0, 40.0, 40.0, 40.0]
+  upper_torque_thresholds_nominal: [40.0, 40.0, 40.0, 40.0, 40.0, 40.0, 40.0]
+  upper_force_thresholds_acceleration: [40.0, 40.0, 40.0, 40.0, 40.0, 40.0]
+  upper_force_thresholds_nominal: [40.0, 40.0, 40.0, 40.0, 40.0, 40.0]

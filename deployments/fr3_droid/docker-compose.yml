@@ -1,24 +1,14 @@
-# fr3_station: single FR3 + Robotiq 2F-85 + 3 ZED, VR (Quest) teleop.
-# ROS 2 Jazzy. Middleware is switchable via RMW_IMPLEMENTATION (default CycloneDDS):
-#   - First bring-up: CycloneDDS (all images already ship it; lowest risk).
-#   - Zenoh (follow-on): set RMW_IMPLEMENTATION=rmw_zenoh_cpp in .env AND start the
-#     `zenoh` profile (`docker compose --profile zenoh up`) so the zenoh-router runs.
-#     Requires rmw_zenoh in every image (franka-robot/franka-vr already have it; add
-#     ros-*-rmw-zenoh-cpp to the other labs images first).
-# franka_ros2 runs kIgnore on a non-RT kernel; franka-robot is best-effort RT tuned
-# (cpuset + SYS_NICE + ulimits) and the host should run ../common/host_rt_tune.sh first
-# (enforced by 'task start-vr' preflight).
-name: fr3_station
+# fr3_droid: unified FR3 recording and runtime-selectable VR/policy control.
+name: fr3_droid
 
 x-ros-environment: &common-ros-env
-  ROS_DOMAIN_ID: 58   # isolated domain (was 100) to avoid cross-talk with others on the lab network
+  ROS_DOMAIN_ID: 58
   RMW_IMPLEMENTATION: ${RMW_IMPLEMENTATION:-rmw_cyclonedds_cpp}
   CYCLONEDDS_URI: file:///workspace/cyclonedds.xml
 
 x-app-environment: &common-app-env
   LOG_LEVEL: INFO
 
-# Common host-networked service scaffolding (privileged ROS 2 nodes on the host bus).
 x-host-service: &host-service
   network_mode: host
   restart: unless-stopped
@@ -29,12 +19,10 @@ x-host-service: &host-service
   stdin_open: true
   tty: true
 
-# Shared volume mounts (anchored scalars — YAML cannot merge list items via <<).
 x-localtime-volume: &localtime-mount /etc/localtime:/etc/localtime:ro
 x-cyclonedds-volume: &cyclonedds-mount ../common/cyclonedds.xml:/workspace/cyclonedds.xml:ro
 
 services:
-  # --- middleware: Zenoh router. Only starts under the `zenoh` profile; unused on DDS. ----
   zenoh-router:
     image: registry.localhost/labs/zenoh-router:latest
     container_name: zenoh-router
@@ -46,7 +34,6 @@ services:
       ROS_DOMAIN_ID: 58
       RMW_IMPLEMENTATION: rmw_zenoh_cpp
 
-  # --- pipeline ---------------------------------------------------------------
   data-collection:
     image: registry.localhost/labs/data-collection:latest
     container_name: data-collection
@@ -69,8 +56,6 @@ services:
       TERM: ${TERM}
       QT_X11_NO_MITSHM: 1
       TF_CPP_MIN_LOG_LEVEL: 1
-      # Optional remote policy-inference endpoint; consumed by the `remote`
-      # target in config_data_collection.yml (empty -> target skipped).
       GPU_INFER_ENDPOINT: ${GPU_INFER_ENDPOINT:-}
 
   data-recorder:
@@ -98,9 +83,10 @@ services:
     environment:
       <<: *common-app-env
     volumes:
-      - /etc/localtime:/etc/localtime:ro
+      - *localtime-mount
       - ${DATA_ROOT:-../../data}:/workspace/data
       - ./config_data_processor.yml:/workspace/config_data_processor.yml
+    cpuset: "0-5,8-13"
 
   data-collection-ui:
     image: registry.localhost/labs/data-collection-ui:latest
@@ -109,30 +95,64 @@ services:
     network_mode: host
     volumes:
       - ./config_data_collection.yml:/workspace/config_data_collection.yml
+    environment:
+      EPISODE_VIZ_PORT: ${EPISODE_VIZ_PORT:-4100}
 
-  # --- input: VR (Quest) teleop. Profile `teleop` — MUTUALLY EXCLUSIVE with `policy`.
+  episode-viz:
+    image: registry.localhost/labs/episode-viz:latest
+    container_name: episode-viz
+    network_mode: host
+    restart: unless-stopped
+    volumes:
+      - *localtime-mount
+      - ${DATA_ROOT:-../../data}:/workspace/data:ro
+      - ${DATA_ROOT:-../../data}/viz_cache:/workspace/viz_cache
+    environment:
+      EPISODE_VIZ_PORT: ${EPISODE_VIZ_PORT:-4100}
+
   franka-vr:
     image: registry.localhost/labs/franka-vr:latest
     container_name: franka-vr
     profiles: ["teleop"]
-    <<: *host-service            # includes privileged (Quest USB/adb)
+    <<: *host-service
     shm_size: '1gb'
     volumes:
-      - /dev:/dev               # Quest adb passthrough
+      - /dev:/dev
       - *localtime-mount
       - *cyclonedds-mount
       - ./config_vr.yml:/workspace/config_vr.yml
-      # Persist Quest adb authorization across container recreates: present the
-      # host's already-authorized adb key (the headset has "always allow" set for
-      # it) so the in-container adb is trusted without re-prompting on the headset.
       - ${HOME}/.android/adbkey:/root/.android/adbkey:ro
       - ${HOME}/.android/adbkey.pub:/root/.android/adbkey.pub:ro
     environment:
       <<: [*common-ros-env, *common-app-env]
-      # ZENOH_ROUTER_CONFIG_URI: /workspace/zenoh_router_config.json5  # used only under zenoh
-      # OCULUS_READER_IP: 192.168.x.x   # set for Wi-Fi adb instead of USB
 
-  # --- actuators --------------------------------------------------------------
+  franka-policy:
+    image: registry.localhost/labs/franka-policy:latest
+    container_name: franka-policy
+    profiles: ["policy"]
+    <<: *host-service
+    shm_size: '1gb'
+    volumes:
+      - *localtime-mount
+      - *cyclonedds-mount
+      - ./config_policy.yml:/workspace/config_policy.yml
+    environment:
+      <<: [*common-ros-env, *common-app-env]
+      GPU_INFER_ENDPOINT: ${GPU_INFER_ENDPOINT:-}
+
+  control-source-mux:
+    image: registry.localhost/labs/control-source-mux:latest
+    container_name: control-source-mux
+    profiles: ["robot"]
+    <<: *host-service
+    shm_size: '1gb'
+    volumes:
+      - *localtime-mount
+      - *cyclonedds-mount
+      - ./config_control_source_mux.yml:/workspace/config_control_source_mux.yml
+    environment:
+      <<: [*common-ros-env, *common-app-env]
+
   franka-robot:
     image: registry.localhost/labs/franka-robot:latest
     container_name: franka-robot
@@ -146,10 +166,6 @@ services:
       <<: [*common-ros-env, *common-app-env]
       COLLISION_SCALE: '1.5'
       CONTROLLER_TYPE: ${CONTROLLER_TYPE:-joint}
-    # Best-effort RT (non-RT kernel): pin to dedicated cores + allow SCHED_FIFO.
-    # Cores MUST match the kernel's isolcpus/nohz_full set (currently 6,7,14,15);
-    # was "2-7" which leaked the 1 kHz thread onto non-isolated cores 2-5 and
-    # tripped communication_constraints_violation under host load.
     cpuset: "6,7,14,15"
     cap_add:
       - SYS_NICE
@@ -192,7 +208,6 @@ services:
       <<: [*common-ros-env, *common-app-env]
       FAKE_HARDWARE: false
 
-  # --- sensors: one ZED container launches all cameras in config_zed_camera.yml
   zed-camera:
     image: registry.localhost/labs/zed-camera:latest
     container_name: zed-camera
@@ -209,8 +224,8 @@ services:
       - *cyclonedds-mount
       - ./config_zed_camera.yml:/workspace/config_zed_camera.yml
     runtime: nvidia
+    cpuset: "0-5,8-13"
 
-  # --- persistence ------------------------------------------------------------
   migrate:
     image: registry.localhost/labs/migrate:latest
     container_name: migrate
@@ -222,7 +237,7 @@ services:
     environment:
       DATABASE_URL: 'postgres://postgres:postgres@localhost:5433/labs?sslmode=disable'
     volumes:
-      - /etc/localtime:/etc/localtime:ro
+      - *localtime-mount
 
   postgres:
     image: postgres:18rc1
@@ -244,3 +259,4 @@ services:
 
 volumes:
   labs_postgres_data:
+    name: fr3_station_labs_postgres_data

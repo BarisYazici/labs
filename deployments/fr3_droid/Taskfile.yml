@@ -1,32 +1,28 @@
 version: '3'
 
 vars:
-  # Service image names for building — must match directory names under services/.
-  # Note: compose service names in docker-compose.yml may differ and are used for
-  # logs/exec. For this station they happen to match (single arm, one zed-camera).
   SERVICES:
     - ros-py-base
     - franka-ros2
     - controller-coordinator
+    - control-source-mux
     - data-collection
     - data-collection-ui
     - data-processor
     - data-recorder
+    - episode-viz
+    - franka-policy
     - franka-robot
     - franka-vr
     - migrate
     - robotiq-gripper
     - zed-camera
     - zenoh-router
-
-  # SINGLE SOURCE of the default compose profile set. Tiltfile reads this var
-  # via read_yaml(); README references it. Do not duplicate the list elsewhere.
   PROFILES: robot,cameras,teleop
-  OTHER_DEPLOYMENT: fr3_inference
+  INFERENCE_PROFILES: robot,cameras,teleop,policy
 
 tasks:
   _cache-deps:
-    # Cache build dependencies for air-gapped deployments
     cmds:
       - |
         docker pull postgres:18rc1 || true &
@@ -35,13 +31,12 @@ tasks:
         docker pull node:22 || true &
         docker pull golang:1.25 || true &
         docker pull debian:bookworm-slim || true &
-        docker pull ros:humble-ros-base || true &
         docker pull ros:jazzy-ros-base || true &
         docker pull stereolabs/zed:5.0-devel-cuda12.8-ubuntu24.04 || true &
         wait
 
   build:
-    desc: "Build all docker images (default: dev, set BUILD_TARGET=prod for production)"
+    desc: "Build all unified FR3 images (BUILD_TARGET=prod for production)"
     deps: [_cache-deps]
     cmds:
       - for: {var: SERVICES}
@@ -50,49 +45,49 @@ tasks:
   _preflight:
     internal: true
     preconditions:
-      - sh: '[ -z "$(docker ps -q --filter label=com.docker.compose.project={{.OTHER_DEPLOYMENT}})" ]'
-        msg: "{{.OTHER_DEPLOYMENT}} is running and shares the physical robot. Run 'task stop' (repo root) first."
       - sh: '[ "$(sysctl -n kernel.sched_rt_runtime_us)" = "-1" ]'
-        msg: "RT throttling still enabled. Apply host tuning first: sudo ../common/host_rt_tune.sh"
+        msg: "RT throttling enabled. Apply host tuning: sudo ../common/host_rt_tune.sh"
       - sh: 'grep -q performance /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor'
-        msg: "cpufreq governor is not 'performance'. Apply host tuning first: sudo ../common/host_rt_tune.sh"
+        msg: "cpufreq governor is not performance. Apply host tuning: sudo ../common/host_rt_tune.sh"
 
   start:
-    desc: Start the services with tilt (profiles from PROFILES var)
+    desc: Start the unified development stack with Tilt
     deps: [_preflight]
     cmds:
       - xhost +
       - tilt up --port 10360 --host 0.0.0.0
 
   stop:
-    desc: Stop the services with tilt
+    desc: Stop the unified development stack
     cmds:
       - tilt down
 
   restart:
-    desc: Restart the services with tilt
     cmds:
       - task stop
       - task start
 
   build-prod:
-    desc: Build all docker images for production
     cmds:
       - BUILD_TARGET=prod task build
 
   start-prod:
-    desc: Start production services with docker compose
+    desc: "Start the unified production stack (teleop + data collection; no franka-policy)"
     deps: [_preflight]
     cmds:
       - COMPOSE_PROFILES={{.PROFILES}} docker compose up -d
 
+  start-prod-inference:
+    desc: "Start the unified production stack with franka-policy enabled (requires GPU_INFER_ENDPOINT)"
+    deps: [_preflight]
+    cmds:
+      - COMPOSE_PROFILES={{.INFERENCE_PROFILES}} docker compose up -d
+
   stop-prod:
-    desc: Stop production services
     cmds:
       - docker compose down
 
   restart-prod:
-    desc: "Restart production services (all, or one container with SERVICE=name)"
     cmds:
       - |
         if [[ -n "{{.SERVICE}}" ]]; then
@@ -103,7 +98,6 @@ tasks:
         fi
 
   logs:
-    desc: "Show container logs (usage: task logs [SERVICE=name])"
     cmds:
       - |
         if [[ -n "{{.SERVICE}}" ]]; then
@@ -113,9 +107,8 @@ tasks:
         fi
 
   exec:
-    desc: "Exec into a container (usage: task exec SERVICE=name)"
     preconditions:
       - sh: '[ -n "{{.SERVICE}}" ]'
-        msg: "SERVICE is required. Usage: task exec SERVICE=name"
+        msg: "SERVICE is required"
     cmds:
       - docker compose exec {{.SERVICE}} bash

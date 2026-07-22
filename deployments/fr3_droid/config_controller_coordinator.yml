@@ -1,0 +1,4 @@
+FR3:
+  namespace: "fr3"
+  ready_controller: "safe_gravity_compensation_controller"
+  operating_controller: "joint_follower_controller"

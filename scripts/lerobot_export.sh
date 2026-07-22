@@ -11,7 +11,7 @@
 #
 # Usage:
 #   scripts/lerobot_export.sh DATASET=my_dataset [INPUT=data/raw_episodes]
-#       [DEPLOYMENT=deployments/fr3_station] [FPS=20] [LIMIT=0] [OUTPUT=...]
+#       [DEPLOYMENT=deployments/fr3_droid] [FPS=20] [LIMIT=0] [OUTPUT=...]
 set -euo pipefail
 
 # --- args (KEY=VALUE, order-independent) -------------------------------------
@@ -20,7 +20,7 @@ for kv in "$@"; do case "$kv" in *=*) export "${kv?}";; esac; done
 
 REPO="$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
 INPUT="${INPUT:-$REPO/data/raw_episodes}"
-DEPLOYMENT="${DEPLOYMENT:-$REPO/deployments/fr3_station}"
+DEPLOYMENT="${DEPLOYMENT:-$REPO/deployments/fr3_droid}"
 OUTPUT="${OUTPUT:-$REPO/data/datasets/lerobot/$DATASET}"
 FPS="${FPS:-20}"
 LIMIT="${LIMIT:-0}"

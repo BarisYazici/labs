@@ -1,0 +1,15 @@
+/**:
+  ros__parameters:
+    active_source: idle
+    control_hz: 15.0
+    max_source_age_s: 0.5
+    minimum_hold_ticks: 3
+    vr_arm_topic: /fr3/source/vr/joint_states
+    policy_arm_topic: /fr3/source/policy/joint_states
+    vr_gripper_topic: /fr3/leader/gripper/gripper_client/target_gripper_width_percent
+    policy_gripper_topic: /fr3/source/policy/gripper/gripper_client/target_gripper_width_percent
+    robot_state_topic: /fr3/franka_robot_state_broadcaster/robot_state
+    vr_engaged_topic: /fr3/source/vr/engaged
+    arm_output_topic: /fr3/follower/vr/joint_states
+    gripper_output_topic: /fr3/follower/gripper/gripper_client/target_gripper_width_percent
+    status_topic: /fr3/control_source_mux/status

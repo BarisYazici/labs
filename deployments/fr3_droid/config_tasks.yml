@@ -1,5 +1,3 @@
-# Task Configuration: available tasks for data collection (edit for your DROID tasks).
-
 tasks:
   - id: b06d85e1-c053-49db-acbb-685fc64ddf8a
     name: Pick and place
@@ -13,7 +11,6 @@ tasks:
         - red_box
       success_criteria: box_placed_and_returned
       estimated_duration_sec: 45
-
   - id: 0197e863-2e2b-7d64-a5f8-f9e8d93d2a11
     name: Wrench toolbox
     description: Place the wrench in the toolbox.

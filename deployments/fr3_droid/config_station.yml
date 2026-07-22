@@ -1,0 +1,60 @@
+metadata:
+  # Keep the physical station identity stable across the deployment rename so
+  # existing episodes remain visible and new recordings join the same history.
+  station_id: fr3_station
+
+# Unified FR3 + Robotiq + three-ZED station. Both control sources publish to
+# source-specific topics; control-source-mux is the only hardware-target writer.
+embodiment:
+  teleop_robots:
+    - id: fr3_arm
+      type: TELEOP_ROBOT
+      config:
+        namespace: fr3
+        ros_message_type: geometry_msgs/PoseStamped
+        leader_topic: /fr3/leader/vr/cartesian_pose
+        leader_device: franka_vr
+        monitor_topic: /fr3/source/vr/joint_states
+        follower_topic: /fr3/follower/vr/cartesian_pose
+        follower_device: franka_fr3
+
+    - id: fr3_gripper
+      type: TELEOP_ROBOT
+      config:
+        namespace: fr3
+        ros_message_type: std_msgs/Float32
+        leader_topic: /fr3/leader/gripper/gripper_client/target_gripper_width_percent
+        leader_device: franka_vr
+        monitor_topic: /fr3/follower/gripper/gripper_client/target_gripper_width_percent
+        follower_topic: /fr3/follower/gripper/gripper_client/target_gripper_width_percent
+        follower_device: robotiq_2f_85
+        # The mux owns the follower hardware command. Keep leader/follower metadata
+        # for recording and coordinator wiring, but do not run the bridge publisher.
+        bridge_enabled: false
+
+  observer_devices:
+    # UI preview and policy inference consume live raw RGB; recording is ffmpeg-only.
+    - id: exterior_1
+      type: ZED_CAMERA
+      config:
+        rgb:
+          topic: /exterior_1/zed_node/rgb/image_rect_color
+    - id: exterior_2
+      type: ZED_CAMERA
+      config:
+        rgb:
+          topic: /exterior_2/zed_node/rgb/image_rect_color
+    - id: wrist
+      type: ZED_CAMERA
+      config:
+        rgb:
+          topic: /wrist/zed_node/rgb/image_rect_color
+
+    - id: fr3_robot
+      type: ROBOT_OBSERVER
+      config:
+        topics:
+          - /fr3/franka_robot_state_broadcaster/current_pose
+          - /fr3/follower/gripper/joint_states
+          - /fr3/franka_robot_state_broadcaster/measured_joint_states
+          - /fr3/franka_robot_state_broadcaster/external_wrench_in_stiffness_frame

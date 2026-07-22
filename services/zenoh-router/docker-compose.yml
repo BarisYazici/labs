@@ -11,4 +11,4 @@ services:
       # Optional explicit router config; defaults are fine for single-host.
       # - ZENOH_ROUTER_CONFIG_URI=/zenoh_router_config.json5
     # volumes:
-    #   - ../../deployments/fr3_station/zenoh_router_config.json5:/zenoh_router_config.json5
+    #   - ../../deployments/fr3_droid/zenoh_router_config.json5:/zenoh_router_config.json5

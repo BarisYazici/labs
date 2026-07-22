@@ -1,0 +1,16 @@
+data_collection:
+  url: "0.0.0.0:3001"
+
+data_recorder:
+  url: "http://localhost:3002"
+
+# Production exposes only the remote policy target. The endpoint is optional at
+# Compose resolution; when unset the target is unavailable and policy start fails
+# closed. Literal `fake` belongs only in explicit development/test configuration.
+inference:
+  namespace: fr3
+  default_target: remote
+  targets:
+    - name: remote
+      endpoint: "${GPU_INFER_ENDPOINT}"
+      type: remote

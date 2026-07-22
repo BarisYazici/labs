@@ -1,0 +1,22 @@
+url: "0.0.0.0:3002"
+output_path: "/workspace/data/raw_episodes"
+ros_topics:
+  - '/parameter_events'
+  - '/rosout'
+  - '/tf'
+  - '/tf_static'
+  - '/fr3/franka_robot_state_broadcaster/current_pose'
+  - '/fr3/franka_robot_state_broadcaster/measured_joint_states'
+  - '/fr3/follower/gripper/joint_states'
+  - '/fr3/franka_robot_state_broadcaster/external_wrench_in_stiffness_frame'
+  - '/fr3/franka_robot_state_broadcaster/external_wrench_in_base_frame'
+  - '/fr3/franka_robot_state_broadcaster/external_joint_torques'
+  - '/fr3/follower/vr/cartesian_pose'
+  - '/fr3/follower/gripper/gripper_client/target_gripper_width_percent'
+  - '/fr3/leader/vr/joint_velocity'
+  # Camera recording is H.264 FFMPEGPacket only. Never add raw image topics:
+  # three explicit 4 MiBit/s streams are bounded around 1.5 MiB/s total
+  # (~90 MiB/minute, ~900 MiB/10 minutes).
+  - '/exterior_1/zed_node/rgb/image_rect_color/ffmpeg'
+  - '/exterior_2/zed_node/rgb/image_rect_color/ffmpeg'
+  - '/wrist/zed_node/rgb/image_rect_color/ffmpeg'

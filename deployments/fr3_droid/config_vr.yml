@@ -1,0 +1,13 @@
+franka_vr:
+  ros__parameters:
+    namespace: fr3
+    control_hz: 15.0
+    arm_source_topic: /fr3/source/vr/joint_states
+    engaged_topic: /fr3/source/vr/engaged
+    stock_mapping: false
+    # This rig maps width_percent=1 to open; trigger push should close.
+    gripper_invert: true
+    # Quest right-stick UI navigation publishes left/right/up/down with
+    # edge-triggered hold repeat; right-controller A publishes activate. Set
+    # false to retain legacy A/B save/discard review_event controls instead.
+    ui_navigation_enabled: true

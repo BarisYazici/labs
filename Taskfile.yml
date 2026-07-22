@@ -6,12 +6,9 @@ includes:
   install:
     dir: .
     taskfile: Taskfile.install.yml
-  station:
-    dir: deployments/fr3_station
-    taskfile: deployments/fr3_station/Taskfile.yml
-  inference:
-    dir: deployments/fr3_inference
-    taskfile: deployments/fr3_inference/Taskfile.yml
+  droid:
+    dir: deployments/fr3_droid
+    taskfile: deployments/fr3_droid/Taskfile.yml
 
 vars:
   PRETTIER_VERSION: 3.6.2
@@ -79,20 +76,20 @@ tasks:
         cd "$SERVICE_PATH"
         docker compose up -d
 
-  start-vr:
-    desc: "Start fr3_station (VR teleop + data collection); refuses to run while fr3_inference is up"
-    aliases: [vr]
+  start-droid:
+    desc: "Start unified fr3_droid recording and teleop stack (no franka-policy; ~1 core lighter per node)"
+    aliases: [droid]
     cmds:
-      - task: station:start-prod
+      - task: droid:start-prod
 
-  start-inference:
-    desc: "Start fr3_inference (remote ACT policy); refuses to run while fr3_station is up"
-    aliases: [inference]
+  start-droid-inference:
+    desc: "Start unified fr3_droid stack with franka-policy enabled (requires GPU_INFER_ENDPOINT in .env)"
+    aliases: [droid-inference]
     cmds:
-      - task: inference:start
+      - task: droid:start-prod-inference
 
   stop:
-    desc: "Stop a service (SERVICE=name) or, with no SERVICE, stop BOTH robot deployments"
+    desc: "Stop a service (SERVICE=name) or the unified fr3_droid project"
     cmds:
       - |
         if [ -n "{{.SERVICE}}" ]; then
@@ -100,8 +97,7 @@ tasks:
           if [ -z "$SERVICE_PATH" ]; then echo "Error: Service not found: {{.SERVICE}}" >&2; exit 1; fi
           cd "$SERVICE_PATH" && docker compose down
         else
-          docker compose -p fr3_station down --remove-orphans
-          docker compose -p fr3_inference down --remove-orphans
+          docker compose -p fr3_droid down --remove-orphans
         fi
 
   restart:
@@ -229,7 +225,7 @@ tasks:
     vars:
       INPUT_MCAP: '{{.INPUT_MCAP | default .Env.INPUT_MCAP}}'
       DATASET_NAME: '{{.DATASET_NAME | default (.Env.DATASET_NAME | default "my-dataset")}}'
-      DEPLOYMENT_DIR: '{{.DEPLOYMENT_DIR | default (.Env.DEPLOYMENT_DIR | default "/workspace/deployments/example_station")}}'
+      DEPLOYMENT_DIR: '{{.DEPLOYMENT_DIR | default (.Env.DEPLOYMENT_DIR | default "/workspace/deployments/fr3_droid")}}'
     preconditions:
       - sh: '[ -n "{{.INPUT_MCAP}}" ]'
         msg: "INPUT_MCAP is required. Usage: task dataset-builder-convert-episode INPUT_MCAP=... DATASET_NAME=..."

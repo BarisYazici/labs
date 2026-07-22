@@ -1,0 +1,4 @@
+# Robotiq 2F-85 over the station's stable FTDI by-id path.
+FR3:
+  com_port: '/dev/serial/by-id/usb-FTDI_USB_TO_RS-485_DAAL90NC-if00-port0'
+  namespace: 'fr3/follower/gripper'

@@ -18,7 +18,7 @@ LABS runs a set of containerized services grouped by role: input devices, sensor
 Users interact with the data collection UI, which triggers data recording for the ROS 2 nodes of actuators, input devices and sensors.
 A processing service saves episodes in MCAP format, allowing users to build datasets and export them in LeRobot format v2.1.
 
-**Typical Workflow**: Configure hardware (station) → Start software stack and collect episodes via the UI → Automatically process and save in MCAP format → Replay and analyze through the UI _(Not yet available)_ → Export to a dataset with the desired format for model training
+**Typical Workflow**: Configure hardware → start `fr3_droid` → select VR or policy control at runtime → record VR episodes → process/replay MCAP → export LeRobot data.
 
 For a detailed architecture diagram, see the [Architecture Diagram](docs/labs-architecture.svg).
 
@@ -129,11 +129,10 @@ Please refer to the [Deployments README.md](deployments/README.md) for further i
 
 Kindly note that most individual services also contain `README.md` files for service-specific development guidelines.
 
-> **Single-FR3 lab rig?** If you're bringing up the `fr3_station` (VR teleop +
-> data collection) or `fr3_inference` (remote ACT policy) deployment, skip
-> ahead to their step-by-step Quickstarts:
-> [`deployments/fr3_station/README.md`](deployments/fr3_station/README.md#quickstart-fresh-machine) /
-> [`deployments/fr3_inference/README.md`](deployments/fr3_inference/README.md#quickstart-fresh-machine).
+> **Single-FR3 lab rig?** Use the unified
+> [`deployments/fr3_droid/README.md`](deployments/fr3_droid/README.md#quickstart).
+> Both VR and policy services run; control ownership switches at runtime through
+> the mux. Start it from the repository root with `task start-droid`.
 
 #### Running & Managing the Stack
 
@@ -208,7 +207,7 @@ The data collection UI currently allows you to record data by teleoperating the 
 4. **Sync robots:** Make sure the robot(s) and input device(s) are in a suitable start pose. Press the _Reset robot position_ button to move to the robot(s) to the pose of the input device(s). It is recommended to keep the input device(s) still until the robot(s) have reached a synchronized state. Once synchronized, the robot pose(s) will be mirrored from your input device(s).
 5. **Record episodes:** Start and stop recording episodes as you like. After stopping a recording, you will be presented with the options _discard_, _save as failed_ and _save as successful_.
 6. **Exit the workflow:** Press the _Stop teleoperation_ button before leaving the teleoperation device.
-7. **Review episodes:** You can review your recorded episodes in the _Episodes tab_ of the UI and also per default in the `data` folder of your repository. If you did not customize the default setting, both raw and processed episodes will be stored.
+7. **Review episodes:** Replay is always available in the unified stack. Raw data is deleted only after successful processing, so raw and processed files overlap temporarily rather than being retained permanently.
 8. **Exit the program:** Before shutting down your PC or devices, do not forget to shut down the software stack with `task stop`.
 
 > **Error recovery:** If a Franka robot error occurs, it should generally be recovered automatically. In case this does not work or the robot(s) is/are in an unsuitable state, manually switch to _Programming mode_ in _Desk_ (https://robot-ip/desk) and move the robot(s) into a suitable position. Switch back to _Execution mode_, restart the robot controller if necessary (e.g. in the Tilt UI) and continue operation.
@@ -238,7 +237,6 @@ For service specific issues, please check each service's individual codebase and
 
 ## Known Limitations & Issues
 
-- No episode playback or management in data-collection UI.
 - Episode length in the episode list of the UI is incorrect.
 
 ## Contributing
