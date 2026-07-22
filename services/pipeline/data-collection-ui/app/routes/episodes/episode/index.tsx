@@ -6,10 +6,8 @@ import Separator from '@/components/Container/Separator'
 import ContainerTitle from '@/components/Container/Title'
 import EpisodeActions from '@/components/EpisodeActions'
 import EpisodeDetails from '@/components/EpisodeDetails'
-import { WebsocketCanvas } from '@/components/WebsocketCanvas/WebsocketCanvas'
-import compareDeviceDirectionNames from '@/utils/compareDeviceDirectionNames'
+import EpisodeReplay from '@/components/EpisodeReplay'
 import secondsToMMSS from '@/utils/secondsToMMSS'
-import snakeCaseToTitleCase from '@/utils/snakeCaseToTitleCase'
 import unwrapOrThrow from '@/utils/unwrapOrThrow'
 import useLocalizedDateTime from '@/utils/useLocalizedDateTime'
 
@@ -17,7 +15,7 @@ import type { Route } from './+types/index'
 
 export async function loader({
   params: { episode_id },
-  context: { DATA_COLLECTION_CLIENT: client, DATA_COLLECTION_URL: url },
+  context: { DATA_COLLECTION_CLIENT: client, EPISODE_VIZ_PORT: episodeVizPort },
 }: Route.LoaderArgs) {
   const episode = await unwrapOrThrow(
     client.GET('/api/v1/episodes/{episode_id}', {
@@ -36,20 +34,8 @@ export async function loader({
     }),
   )
 
-  const devices = await unwrapOrThrow(client.GET('/api/v1/devices'))
-
-  const cameras = devices
-    .filter((device) => device.type.includes('CAMERA'))
-    .map((device) => ({
-      name: snakeCaseToTitleCase(device.id),
-      id: device.id,
-      status: device.status,
-      type: device.type as 'ZED_CAMERA' | 'REALSENSE_CAMERA',
-      wsUrl: `${url.href}api/v1/ws/cameras/${device.id}`,
-    }))
-    .toSorted((a, b) => compareDeviceDirectionNames(a.id, b.id))
-
   return {
+    episodeVizPort,
     episode: {
       id: episode.episode_id,
       dateTimeIso: episode.created_at,
@@ -57,17 +43,16 @@ export async function loader({
       type: episode.label === 'REVIEW_SUCCESS' ? 'success' : episode.label === 'REVIEW_FAILED' ? 'failed' : 'unknown',
       taskDescription: task.description,
     },
-    cameras,
   }
 }
 
 export default function Episode({
   loaderData: {
+    episodeVizPort,
     episode: { id, dateTimeIso, duration, type, taskDescription },
-    cameras,
   },
 }: Route.ComponentProps) {
-  usePollLoader()
+  usePollLoader(2000)
   const { date, time } = useLocalizedDateTime(dateTimeIso)
 
   return (
@@ -75,11 +60,8 @@ export default function Episode({
       <ContainerTitle>{`Episode ${id}`}</ContainerTitle>
       <EpisodeDetails date={date} time={time} duration={duration} type={type} taskDescription={taskDescription} />
       <Separator />
-      <div className='screen:gap-6 bg-pastel-grey-100 flex w-full flex-row justify-around gap-3 overflow-auto rounded-sm'>
-        {cameras.map(({ name, wsUrl, status }) => (
-          <WebsocketCanvas key={wsUrl} status={status} name={name} url={wsUrl} />
-        ))}
-      </div>
+      <ContainerTitle>Replay</ContainerTitle>
+      <EpisodeReplay episodeId={id} port={episodeVizPort} />
       <Separator />
       <ContainerTitle>Actions</ContainerTitle>
       <EpisodeActions id={id} />

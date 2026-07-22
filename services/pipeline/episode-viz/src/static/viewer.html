@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Episode Replay</title>
+    <style>
+      html,
+      body {
+        margin: 0;
+        height: 100%;
+        background: #0d0d0d;
+        color: #eaeaea;
+        font-family: system-ui, sans-serif;
+      }
+      #viewer-root {
+        position: fixed;
+        inset: 0;
+      }
+      #loading {
+        position: fixed;
+        inset: 0;
+        z-index: 10;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        background: rgba(13, 13, 13, 0.9);
+        font-size: 1.1rem;
+        text-align: center;
+        padding: 0 2rem;
+      }
+      #loading.hidden {
+        display: none;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="loading">Preparing replay&hellip; first view takes a few seconds</div>
+    <div id="viewer-root"></div>
+
+    <script type="module">
+      import { WebViewer } from "/viewer-assets/index.js?v={{WEB_VIEWER_VERSION}}";
+
+      // The server templates in a same-origin relative path (e.g. "/rrd/<id>.rrd"). Resolve it to
+      // an absolute URL client-side: WebViewer's URL parser treats a leading-slash relative path's
+      // first segment as a hostname, so passing it unresolved fails with "left unexpectedly:
+      // Failed to fetch .rrd file ... url: http://rrd/<id>.rrd". Resolving here (rather than
+      // server-side) keeps this correct regardless of the host/port the page is reached on.
+      const rrdUrl = new URL("{{RRD_URL}}", window.location.origin).href;
+      const parent = document.getElementById("viewer-root");
+      const loading = document.getElementById("loading");
+
+      const viewer = new WebViewer();
+      viewer.on("ready", () => loading.classList.add("hidden"));
+      viewer
+        // render_backend: "webgl" is REQUIRED here -- do not remove. WebViewer defaults to
+        // preferring WebGPU, which makes wgpu build its instance with both backends enabled
+        // (Backends(GL | BROWSER_WEBGPU)). On a browser where WebGPU is present but its
+        // adapter/device is not actually usable (common with some GPU/driver combos, e.g. the
+        // NVIDIA laptop GPUs on the operator stations), wgpu first claims this canvas via
+        // canvas.getContext("webgpu"), the WebGPU adapter request then fails, and the WebGL2
+        // fallback calls canvas.getContext("webgl2") on the already-claimed canvas -- which
+        // returns null. That surfaces as the crash we hit in the embedded replay iframe:
+        //   "Failed to create surface for any enabled backend: {Gl: InstanceError { message:
+        //    'canvas.getContext() returned null; webgl2 not available or canvas already in use' }}"
+        // Forcing "webgl" builds a GL-only wgpu instance (Backends(GL)), so getContext("webgpu")
+        // is never called, the canvas is never pre-claimed, and WebGL2 initialises cleanly. WebGL2
+        // is also the universally-available backend (works via SwiftShader with no GPU at all), so
+        // this is strictly safer for a viewer that must run on whatever browser the operator opens.
+        .start(rrdUrl, parent, { width: "100%", height: "100%", hide_welcome_screen: true, render_backend: "webgl" })
+        .catch((err) => {
+          loading.textContent = "Failed to load replay: " + err;
+        });
+    </script>
+  </body>
+</html>

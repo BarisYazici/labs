@@ -1,0 +1,26 @@
+services:
+  episode-viz:
+    image: ${DOCKER_REGISTRY:-registry.localhost}/labs/episode-viz:${DOCKER_TAG:-latest}
+    build:
+      context: .
+      dockerfile: episode-viz.dockerfile
+      target: ${BUILD_TARGET:-dev}
+      # The `assets`/`web_viewer` stages fetch pypi/GitHub/npm over HTTPS at build time. The
+      # default isolated build-network bridge timed out on the development machine, so RUN steps
+      # use the host's network stack instead. No other service in this repo needs this.
+      # TODO: confirm whether this is required on the real station host; drop it if the default
+      # bridge works there.
+      network: host
+      args:
+        BUILD_TARGET: ${BUILD_TARGET:-dev}
+        BUILD_CREATED: ${BUILD_CREATED:-}
+        BUILD_VERSION: ${BUILD_VERSION:-}
+        GIT_COMMIT: ${GIT_COMMIT:-}
+    container_name: episode-viz
+    network_mode: host
+    restart: unless-stopped
+    volumes:
+      - ${DATA_ROOT:-../../../data}:/workspace/data:ro
+      - ${DATA_ROOT:-../../../data}/viz_cache:/workspace/viz_cache
+    environment:
+      EPISODE_VIZ_PORT: ${EPISODE_VIZ_PORT:-4100}

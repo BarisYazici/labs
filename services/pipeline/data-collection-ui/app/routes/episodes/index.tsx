@@ -65,7 +65,7 @@ export default function Episodes({ loaderData: { episodes } }: Route.ComponentPr
         </div>
         <div className='screen:h-30 pointer-events-none absolute right-0 bottom-0 left-0 h-25 w-full bg-gradient-to-b from-transparent to-white' />
       </div>
-      <div className='col-span-4'>
+      <div className='col-span-4 h-full min-h-0 overflow-x-hidden overflow-y-auto'>
         <Outlet />
       </div>
     </main>
