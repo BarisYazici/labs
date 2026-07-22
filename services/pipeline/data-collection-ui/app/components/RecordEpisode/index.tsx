@@ -13,17 +13,25 @@ function getLabel(state: string): string {
   return state.charAt(0).toUpperCase() + state.slice(1).toLowerCase()
 }
 
+// Teleop is the entry point recording needs, not a manually-selected control mode —
+// the backend now switches into TELEOP itself when teleop starts (from IDLE or
+// INFERENCE alike). workflowState === 'IDLE' means teleop hasn't been started yet.
 function getAlert(workflowState: string, recordingState: string): string | null {
   if (recordingState === 'REVIEWING') return 'Recording ended. You can now save or discard the episode.'
   if (recordingState === 'RECORDING') return 'Recording in progress. You can stop recording at any time.'
-  if (workflowState === 'IDLE') return 'Start teleoperation and engage the arm.'
+  if (workflowState === 'IDLE') return 'Recording is disabled. Start teleoperation to collect data.'
   if (workflowState === 'SYNCING') return 'Engaging arm — waiting for leader targets…'
   if (workflowState === 'READY') return 'Engage the arm to start recording.'
   if (workflowState === 'FOLLOWING') return 'Ready to record.'
   return null
 }
 
-export default function RecordEpisode({ workflowState, recordingState, duration, episodeCount }: RecordEpisodeProps) {
+export default function RecordEpisode({
+  workflowState,
+  recordingState,
+  duration,
+  episodeCount,
+}: RecordEpisodeProps) {
   const alert = getAlert(workflowState, recordingState)
 
   return (

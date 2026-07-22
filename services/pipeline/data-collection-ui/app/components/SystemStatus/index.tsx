@@ -2,6 +2,7 @@ import { CircleQuestionMark } from 'lucide-react'
 
 import Container from '@/components/Container'
 import mapKnownDeviceToIcon from '@/utils/mapKnownDeviceToIcon'
+import snakeCaseToTitleCase from '@/utils/snakeCaseToTitleCase'
 
 import Device from './Device'
 import type { DeviceStatus, DeviceStatusSeverity, DeviceType } from './types'
@@ -13,9 +14,17 @@ const STATUS_TO_SEVERITY: Record<DeviceStatus, DeviceStatusSeverity> = {
   ERROR: 'negative',
 }
 
+type SectionLabels = Record<AcceptedKeys, string>
+
+const DEFAULT_SECTION_LABELS: SectionLabels = {
+  teleop: 'Teleoperation',
+  cameras: 'Cameras',
+  robots: 'Robots',
+}
+
 type AcceptedKeys = 'robots' | 'cameras' | 'teleop'
 
-type SystemStatusProps = {
+type StatusDevices = {
   [x in AcceptedKeys]: Array<{
     name: string
     id: string
@@ -24,27 +33,59 @@ type SystemStatusProps = {
   }>
 }
 
-export default function SystemStatus({ cameras, teleop, robots }: SystemStatusProps) {
+type SystemStatusProps = StatusDevices & {
+  sectionLabels?: Partial<SectionLabels>
+  workflowState?: string | null
+  healthAvailable?: boolean
+}
+
+export default function SystemStatus({
+  cameras,
+  teleop,
+  robots,
+  sectionLabels,
+  workflowState,
+  healthAvailable = true,
+}: SystemStatusProps) {
+  const labels = { ...DEFAULT_SECTION_LABELS, ...sectionLabels }
+
   return (
     <Container spacing='compact' title='System status'>
-      <div className='screen:gap-9 flex flex-row gap-5'>
-        {[['Teleoperation', teleop] as const, ['Cameras', cameras] as const, ['Robots', robots] as const].map(
-          ([title, devices]) => (
-            <div key={title} className='screen:gap-3 flex h-full w-full flex-col gap-2'>
-              <span className='text font-bold'>{title}</span>
-              <div className='grid h-full w-full grid-flow-row grid-cols-2 gap-2'>
-                {devices.map((device) => (
-                  <Device
-                    Icon={mapKnownDeviceToIcon(device.id) ?? CircleQuestionMark}
-                    key={device.name}
-                    name={device.name}
-                    status={STATUS_TO_SEVERITY[device.status]}
-                  />
-                ))}
-              </div>
+      {(workflowState || !healthAvailable) && (
+        <div className='mb-2 flex flex-row flex-wrap items-center gap-x-4 gap-y-1'>
+          {workflowState && (
+            <div className='flex flex-row items-center gap-2'>
+              <span className='text font-bold'>Coordinator</span>
+              <span className='action bg-pastel-grey-300 rounded-sm px-2 py-0.5'>
+                {snakeCaseToTitleCase(workflowState)}
+              </span>
             </div>
-          ),
-        )}
+          )}
+          {!healthAvailable && <span className='text text-adriatic-200'>Device health unavailable</span>}
+        </div>
+      )}
+      <div className='screen:gap-9 flex flex-row gap-5'>
+        {(
+          [
+            [labels.teleop, teleop],
+            [labels.cameras, cameras],
+            [labels.robots, robots],
+          ] as const
+        ).map(([title, devices]) => (
+          <div key={title} className='screen:gap-3 flex h-full w-full flex-col gap-2'>
+            <span className='text font-bold'>{title}</span>
+            <div className='grid h-full w-full grid-flow-row grid-cols-2 gap-2'>
+              {devices.map((device) => (
+                <Device
+                  Icon={mapKnownDeviceToIcon(device.id) ?? CircleQuestionMark}
+                  key={device.id}
+                  name={device.name}
+                  status={STATUS_TO_SEVERITY[device.status]}
+                />
+              ))}
+            </div>
+          </div>
+        ))}
       </div>
     </Container>
   )

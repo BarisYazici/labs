@@ -11,6 +11,7 @@ declare module 'react-router' {
   interface AppLoadContext {
     DATA_COLLECTION_URL: URL
     DATA_COLLECTION_CLIENT: Client<paths, `${string}/${string}`>
+    EPISODE_VIZ_PORT: string
   }
 }
 
@@ -30,6 +31,7 @@ app.use(
             'Content-Type': 'application/json',
           },
         }),
+        EPISODE_VIZ_PORT: process.env.EPISODE_VIZ_PORT ?? '4100',
       }
     },
   }),

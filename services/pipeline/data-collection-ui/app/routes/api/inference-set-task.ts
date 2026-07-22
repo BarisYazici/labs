@@ -9,10 +9,7 @@ export async function action({ request, context: { DATA_COLLECTION_CLIENT: clien
     throw new Error('Missing task in /api/inference-set-task')
   }
 
-  // TODO(openapi): regenerate app/api/data-collection/types.d.ts once the backend exposes
-  // /api/v1/inference/* so this call is typed without the `as any` cast.
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const result = await (client as any).POST('/api/v1/inference/set-task', {
+  const result = await client.POST('/api/v1/inference/set-task', {
     params: { query: { task } },
   })
 

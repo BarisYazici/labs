@@ -32,6 +32,7 @@ export default function TeleoperationButton({
       <button
         ref={ref}
         type='button'
+        data-vr-control
         disabled={disabled}
         onClick={onClick}
         className={clsx(

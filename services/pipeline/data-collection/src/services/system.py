@@ -13,6 +13,7 @@ from configs.station import StationConfig
 from models.db import EpisodeDB, EpisodeStatusDB
 from models.system import ActiveEpisode, SystemGetResponse
 from repos.episodes import EpisodeListFilters, EpisodeRepo
+from services.control_mode import ControlModeService
 from state_machine.franka_workflow import FrankaWorkflowStateMachine
 from state_machine.recording import RecordingStateMachine
 
@@ -26,12 +27,14 @@ class SystemService:
         workflow_sm: FrankaWorkflowStateMachine,
         episode_repo: EpisodeRepo,
         station_config: StationConfig,
+        control_mode_service: ControlModeService,
     ) -> None:
         """Initialize the system service with required repos."""
         self.recording_sm: RecordingStateMachine = recording_sm
         self.workflow_sm: FrankaWorkflowStateMachine = workflow_sm
         self.episode_repo: EpisodeRepo = episode_repo
         self.station_config: StationConfig = station_config
+        self.control_mode_service = control_mode_service
 
     def get_system_info(self) -> SystemGetResponse:
         """Get consolidated system information."""
@@ -61,9 +64,13 @@ class SystemService:
         except Exception as e:
             logger.error(f"Error counting episodes for system info: {e}")
 
+        control_mode = self.control_mode_service.status()
         return SystemGetResponse(
             workflow_state=self.workflow_sm.current_state.name,
             recording_state=self.recording_sm.current_state.name,
+            control_mode=control_mode.mode,
+            control_mode_available=control_mode.available,
+            control_mode_message=control_mode.message,
             system_status="HEALTHY",
             station_id=self.station_config.metadata.station_id,
             active_episode=active_episode,

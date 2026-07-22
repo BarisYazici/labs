@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from pydantic import BaseModel
 
+from models.control_mode import ControlMode
+
 
 class ActiveEpisode(BaseModel):
     """Represents an active episode summary."""
@@ -17,6 +19,9 @@ class SystemGetResponse(BaseModel):
 
     workflow_state: str
     recording_state: str
+    control_mode: ControlMode
+    control_mode_available: bool
+    control_mode_message: str | None = None
     system_status: str
     station_id: str
     active_episode: ActiveEpisode | None = None

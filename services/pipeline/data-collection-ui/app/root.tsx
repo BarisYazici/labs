@@ -12,6 +12,31 @@ import fontStyles from '@/styles/fonts.css?url'
 
 import type { Route } from './+types/root'
 
+export async function loader({ context: { DATA_COLLECTION_CLIENT: client } }: Route.LoaderArgs) {
+  const { data: controlMode, error } = await client.GET('/api/v1/control-mode')
+  return {
+    controlMode:
+      controlMode ??
+      ({
+        mode: 'IDLE',
+        mux_source: 'unknown',
+        available: false,
+        message: error ? 'Control mode unavailable' : null,
+      } as const),
+  }
+}
+
+export function shouldRevalidate({
+  formAction,
+  currentUrl,
+  nextUrl,
+  defaultShouldRevalidate,
+}: Route.ShouldRevalidateArgs) {
+  if (formAction === '/api/control-mode') return true
+  if (currentUrl.pathname !== nextUrl.pathname) return defaultShouldRevalidate
+  return false
+}
+
 export const links: Route.LinksFunction = () => [
   { rel: 'icon', type: 'image/png', href: '/favicon-96x96.png', sizes: '96x96' },
   { rel: 'icon', type: 'image/svg+xml', href: '/favicon.svg' },

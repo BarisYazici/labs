@@ -6,6 +6,7 @@ export default [
   route('/episodes', 'routes/episodes/index.tsx', [route(':episode_id', 'routes/episodes/episode/index.tsx')]),
   route('/inference', 'routes/inference/index.tsx'),
   ...prefix('/api', [
+    route('control-mode', 'routes/api/control-mode.ts'),
     route('episode', 'routes/api/episode.ts'),
     route('teleop', 'routes/api/teleop.ts'),
     route('follower-reset', 'routes/api/follower-reset.ts'),
@@ -18,5 +19,6 @@ export default [
     route('inference-set-task', 'routes/api/inference-set-task.ts'),
     route('robot-recover', 'routes/api/robot-recover.ts'),
     route('robot-gravity-comp', 'routes/api/robot-gravity-comp.ts'),
+    route('vr-ui-events', 'routes/api/vr-ui-events.ts'),
   ]),
 ] satisfies RouteConfig

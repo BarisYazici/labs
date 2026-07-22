@@ -28,6 +28,7 @@ export default function RobotRecovery() {
       <span className='action text-adriatic-200 shrink-0'>Robot</span>
       <button
         type='button'
+        data-vr-control
         onClick={onGravityComp}
         disabled={isBusy}
         title='Recover the arm and put it in gravity-compensation (compliant / hand-guidable) mode'
@@ -37,6 +38,7 @@ export default function RobotRecovery() {
       </button>
       <button
         type='button'
+        data-vr-control
         onClick={onRecover}
         disabled={isBusy}
         title='Recover the arm after a reflex (re-activate hardware + broadcasters)'

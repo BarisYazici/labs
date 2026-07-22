@@ -135,15 +135,19 @@ class DeviceMonitor:
 
     def _topics_for_teleop(self, cfg: TeleopRobotConfig) -> list[str]:
         topics: list[str] = []
-        # Check leader_topic first: it reflects whether the input device (e.g. GELLO) is
-        # online and publishing. The follower_topic only has a publisher while teleop is
-        # actively running (TeleopRobotNode), so it would always appear offline in IDLE state.
-        if cfg.leader_topic:
+        if cfg.monitor_topic:
+            topics.append(cfg.resolve_topic(cfg.monitor_topic))
+        elif cfg.leader_topic:
+            # Check leader_topic: it reflects whether the input device (e.g. GELLO) is
+            # online and publishing. The follower_topic only has a publisher while teleop is
+            # actively running (TeleopRobotNode), so it would always appear offline in IDLE state.
             topics.append(cfg.resolve_topic(cfg.leader_topic))
         if cfg.follower_topic:
-            topics.append(cfg.resolve_topic(cfg.follower_topic))
+            follower_topic = cfg.resolve_topic(cfg.follower_topic)
+            if follower_topic not in topics:
+                topics.append(follower_topic)
         if cfg.observer_topics:
-            topics.extend(cfg.observer_topics)
+            topics.extend(topic for topic in cfg.observer_topics if topic not in topics)
         return topics
 
     def _topics_for_realsense(self, cfg: RealSenseCameraConfig) -> list[str]:
@@ -362,6 +366,7 @@ class DeviceMonitor:
             return cfg.model_copy(
                 update={
                     "leader_topic": cfg.resolve_topic(cfg.leader_topic),
+                    "monitor_topic": None,
                     "follower_topic": "",
                     "observer_topics": None,
                 }
@@ -391,7 +396,7 @@ class DeviceMonitor:
             logger.debug("Upserted teleop robot {} into DB", teleop_robot.id)
 
         vr_headset_config: TeleopRobotConfig | None = self._vr_headset_monitor_config()
-        if vr_headset_config is not None:
+        if self.station_config.embodiment.register_vr_headset and vr_headset_config is not None:
             repo.upsert(
                 device_id=VR_HEADSET_DEVICE_ID,
                 device_type=DeviceTypeDB.TELEOP_ROBOT,

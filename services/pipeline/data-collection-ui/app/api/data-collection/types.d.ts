@@ -86,10 +86,11 @@ export interface paths {
          * Start Teleop
          * @description Start teleoperation mode.
          *
-         *     Transitions the system from IDLE to TELEOP state, allowing the operator to control the robot.
+         *     Transitions the system from IDLE to READY state, allowing the operator to control the robot.
          *
          *     Args:
          *         teleop_service: Injected TeleopService dependency.
+         *         control_mode_service: Runtime mode guard.
          *
          *     Returns:
          *         TeleopResponse: Result of the start teleoperation operation.
@@ -118,7 +119,6 @@ export interface paths {
          * @description Stop teleoperation mode.
          *
          *     Stops teleoperation and transitions the system back to IDLE state.
-         *     Note: This is a custom transition not explicitly defined in the state machine.
          *
          *     Args:
          *         teleop_service: Injected TeleopService dependency.
@@ -147,12 +147,13 @@ export interface paths {
         put?: never;
         /**
          * Start Syncing
-         * @description Start syncing
+         * @description Start syncing.
          *
          *     Transitions the system from READY to SYNCING state.
          *
          *     Args:
          *         teleop_service: Injected TeleopService dependency.
+         *         control_mode_service: Runtime mode guard.
          *
          *     Returns:
          *         TeleopResponse: Result of the start syncing operation.
@@ -187,6 +188,177 @@ export interface paths {
         get: operations["teleop_status_api_v1_teleop_status_get"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/control-mode": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Control Mode
+         * @description Return the mux-authoritative control mode.
+         */
+        get: operations["get_control_mode_api_v1_control_mode_get"];
+        put?: never;
+        /**
+         * Set Control Mode
+         * @description Safely select a runtime control mode.
+         */
+        post: operations["set_control_mode_api_v1_control_mode_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/inference/config": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Inference Config
+         * @description Get the inference target registry (default target and available targets).
+         */
+        get: operations["inference_config_api_v1_inference_config_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/inference/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Inference Status
+         * @description Get the current inference status and target reachability.
+         */
+        get: operations["inference_status_api_v1_inference_status_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/inference/start": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Start Inference
+         * @description Start policy inference against ``target`` with the given ``task``.
+         */
+        post: operations["start_inference_api_v1_inference_start_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/inference/stop": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Stop Inference
+         * @description Stop policy inference and mark the node inactive.
+         */
+        post: operations["stop_inference_api_v1_inference_stop_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/inference/set-task": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Set Inference Task
+         * @description Set the policy task without restarting inference.
+         */
+        post: operations["set_inference_task_api_v1_inference_set_task_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/robot/recover": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Recover Robot
+         * @description Recover the FR3 after a reflex / hardware deactivation.
+         *
+         *     Re-activates the hardware component (clears the latched reflex via libfranka
+         *     automaticErrorRecovery on reconnect) and the state broadcasters. Cannot clear
+         *     a Desk user-stop or a dropped FCI connection — those return ``partial``.
+         */
+        post: operations["recover_robot_api_v1_robot_recover_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/robot/gravity-comp": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Gravity Comp
+         * @description Recover the arm, then put it in gravity-compensation (compliant) mode.
+         *
+         *     The arm becomes hand-guidable. Recovers first so the controller can start
+         *     even right after a reflex.
+         */
+        post: operations["gravity_comp_api_v1_robot_gravity_comp_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -282,6 +454,7 @@ export interface paths {
          *     Args:
          *         task_id: Unique identifier for the task.
          *         recording_service: Injected RecordingService dependency.
+         *         control_mode_service: Runtime mode guard.
          *
          *     Returns:
          *         StartRecordingResponse: Result of the start recording operation.
@@ -311,6 +484,7 @@ export interface paths {
          *
          *     Args:
          *         recording_service: Injected RecordingService dependency.
+         *         control_mode_service: Runtime mode guard.
          *
          *     Returns:
          *         StopRecordingResponse: Result of the stop recording operation.
@@ -342,6 +516,7 @@ export interface paths {
          *         tags: Optional tags for the save operation (must be 'successful' or 'failed').
          *         label: Label for the episode (REVIEW_SUCCESS or REVIEW_FAILED).
          *         recording_service: Injected RecordingService dependency.
+         *         control_mode_service: Runtime mode guard.
          *
          *     Returns:
          *         SaveRecordingResponse: Result of the save operation.
@@ -371,6 +546,7 @@ export interface paths {
          *
          *     Args:
          *         recording_service: Injected RecordingService dependency.
+         *         control_mode_service: Runtime mode guard.
          *
          *     Returns:
          *         DiscardRecordingResponse: Result of the discard operation.
@@ -484,6 +660,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/vr/ui-events": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Ui Events
+         * @description Return retained UI events with a sequence greater than ``after``.
+         */
+        get: operations["get_ui_events_api_v1_vr_ui_events_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/": {
         parameters: {
             query?: never;
@@ -523,6 +719,35 @@ export interface components {
             task_id?: string | null;
         };
         /**
+         * ControlMode
+         * @description Operator-facing control modes.
+         * @enum {string}
+         */
+        ControlMode: "IDLE" | "TELEOP" | "INFERENCE";
+        /**
+         * ControlModeRequest
+         * @description Request to select a control mode.
+         */
+        ControlModeRequest: {
+            mode: components["schemas"]["ControlMode"];
+        };
+        /**
+         * ControlModeResponse
+         * @description Authoritative control mode reported by the source mux.
+         */
+        ControlModeResponse: {
+            mode: components["schemas"]["ControlMode"];
+            /** Mux Source */
+            mux_source: string;
+            /**
+             * Available
+             * @default true
+             */
+            available: boolean;
+            /** Message */
+            message?: string | null;
+        };
+        /**
          * DeviceResponse
          * @description Response model for a device.
          */
@@ -548,7 +773,10 @@ export interface components {
          * @enum {string}
          */
         DeviceType: "TELEOP_ROBOT" | "REALSENSE_CAMERA" | "ZED_CAMERA" | "ROBOT_OBSERVER";
-        /** DiscardRecordingResponse */
+        /**
+         * DiscardRecordingResponse
+         * @description Response model for discarding a recording.
+         */
         DiscardRecordingResponse: {
             /** Status */
             status: string;
@@ -607,6 +835,30 @@ export interface components {
              * Format: uuid
              */
             task_id: string;
+            /**
+             * Task Name
+             * @default
+             */
+            task_name: string;
+            /**
+             * Task Description
+             * @default
+             */
+            task_description: string;
+            /** Task Version */
+            task_version?: string | null;
+            /**
+             * Task Language Instructions
+             * @default []
+             */
+            task_language_instructions: string[];
+            /**
+             * Task Metadata
+             * @default {}
+             */
+            task_metadata: {
+                [key: string]: unknown;
+            };
             /** Station Id */
             station_id: string;
             status: components["schemas"]["EpisodeStatus"];
@@ -659,14 +911,96 @@ export interface components {
             /** Status */
             status: string;
         };
-        /** SaveRecordingResponse */
+        /**
+         * InferenceConfigResponse
+         * @description Response model for the inference config endpoint.
+         */
+        InferenceConfigResponse: {
+            /** Default Target */
+            default_target: string;
+            /** Targets */
+            targets: components["schemas"]["InferenceTarget"][];
+        };
+        /**
+         * InferenceResponse
+         * @description Response model for inference start/stop/set-task endpoints.
+         */
+        InferenceResponse: {
+            /** Status */
+            status: string;
+            /** Message */
+            message: string;
+        };
+        /**
+         * InferenceStatusResponse
+         * @description Response model for the inference status endpoint.
+         */
+        InferenceStatusResponse: {
+            /** Is Active */
+            is_active: boolean;
+            /** Current Target */
+            current_target?: string | null;
+            /** Current Task */
+            current_task?: string | null;
+            /** Server Reachable */
+            server_reachable: boolean;
+            /** Last Message */
+            last_message?: string | null;
+        };
+        /**
+         * InferenceTarget
+         * @description A single inference-server target the policy node can connect to.
+         *
+         *     Represents the multi-infrastructure abstraction: a ``remote`` target points
+         *     at a GPU inference server (e.g. ``ws://policy.example.com:8765``) while a
+         *     ``local`` target (e.g. ``fake``) runs without a real server.
+         */
+        InferenceTarget: {
+            /** Name */
+            name: string;
+            /** Endpoint */
+            endpoint: string;
+            /**
+             * Type
+             * @enum {string}
+             */
+            type: "remote" | "local";
+            /** Reachable */
+            reachable?: boolean | null;
+        };
+        /**
+         * RobotActionResponse
+         * @description Result of a robot-control action (recover / gravity-comp).
+         *
+         *     ``status`` is ``"success"`` when every step worked, ``"partial"`` when some
+         *     steps failed (e.g. a Desk-side user-stop or dropped FCI the backend can't
+         *     clear), and ``"error"`` on an unexpected failure. ``detail`` carries the
+         *     per-step booleans for debugging in the UI.
+         */
+        RobotActionResponse: {
+            /** Status */
+            status: string;
+            /** Message */
+            message: string;
+            /** Detail */
+            detail?: {
+                [key: string]: unknown;
+            } | null;
+        };
+        /**
+         * SaveRecordingResponse
+         * @description Response model for saving a recording.
+         */
         SaveRecordingResponse: {
             /** Status */
             status: string;
             /** Message */
             message: string;
         };
-        /** StartRecordingResponse */
+        /**
+         * StartRecordingResponse
+         * @description Response model for starting a recording.
+         */
         StartRecordingResponse: {
             /**
              * Episode Id
@@ -678,7 +1012,10 @@ export interface components {
             /** Message */
             message: string;
         };
-        /** StopRecordingResponse */
+        /**
+         * StopRecordingResponse
+         * @description Response model for stopping a recording.
+         */
         StopRecordingResponse: {
             /** Status */
             status: string;
@@ -694,11 +1031,21 @@ export interface components {
             workflow_state: string;
             /** Recording State */
             recording_state: string;
+            control_mode: components["schemas"]["ControlMode"];
+            /** Control Mode Available */
+            control_mode_available: boolean;
+            /** Control Mode Message */
+            control_mode_message?: string | null;
             /** System Status */
             system_status: string;
             /** Station Id */
             station_id: string;
             active_episode?: components["schemas"]["ActiveEpisode"] | null;
+            /**
+             * Episode Count
+             * @default 0
+             */
+            episode_count: number;
         };
         /**
          * TaskResponse
@@ -742,6 +1089,27 @@ export interface components {
             status: string;
             /** Is Active */
             is_active: boolean;
+        };
+        /**
+         * UiEvent
+         * @description A sequenced VR UI navigation event.
+         */
+        UiEvent: {
+            /** Sequence */
+            sequence: number;
+            /**
+             * Event
+             * @enum {string}
+             */
+            event: "left" | "right" | "up" | "down" | "activate";
+        };
+        /**
+         * UiEventResponse
+         * @description Response containing UI events newer than a requested sequence.
+         */
+        UiEventResponse: {
+            /** Events */
+            events: components["schemas"]["UiEvent"][];
         };
         /** ValidationError */
         ValidationError: {
@@ -839,6 +1207,13 @@ export interface operations {
                     "application/json": components["schemas"]["TeleopResponse"];
                 };
             };
+            /** @description TELEOP mode is required */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     stop_teleop_api_v1_teleop_stop_post: {
@@ -879,6 +1254,13 @@ export interface operations {
                     "application/json": components["schemas"]["TeleopResponse"];
                 };
             };
+            /** @description TELEOP mode is required */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     teleop_status_api_v1_teleop_status_get: {
@@ -897,6 +1279,239 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["TeleopStatusResponse"];
+                };
+            };
+        };
+    };
+    get_control_mode_api_v1_control_mode_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ControlModeResponse"];
+                };
+            };
+        };
+    };
+    set_control_mode_api_v1_control_mode_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ControlModeRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ControlModeResponse"];
+                };
+            };
+            /** @description Mode transition conflicts with recording state */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    inference_config_api_v1_inference_config_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InferenceConfigResponse"];
+                };
+            };
+        };
+    };
+    inference_status_api_v1_inference_status_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InferenceStatusResponse"];
+                };
+            };
+        };
+    };
+    start_inference_api_v1_inference_start_post: {
+        parameters: {
+            query: {
+                /** @description Name of a registered inference target. */
+                target: string;
+                /** @description Language instruction / task to run. */
+                task: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InferenceResponse"];
+                };
+            };
+            /** @description INFERENCE mode is required */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    stop_inference_api_v1_inference_stop_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InferenceResponse"];
+                };
+            };
+        };
+    };
+    set_inference_task_api_v1_inference_set_task_post: {
+        parameters: {
+            query: {
+                /** @description New language instruction / task. */
+                task: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InferenceResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    recover_robot_api_v1_robot_recover_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RobotActionResponse"];
+                };
+            };
+        };
+    };
+    gravity_comp_api_v1_robot_gravity_comp_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RobotActionResponse"];
                 };
             };
         };
@@ -1063,6 +1678,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["StartRecordingResponse"];
                 };
+            };
+            /** @description TELEOP mode is required */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Validation Error */
             422: {
@@ -1253,6 +1875,38 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["TaskResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_ui_events_api_v1_vr_ui_events_get: {
+        parameters: {
+            query: {
+                after: number;
+                wait_s?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiEventResponse"];
                 };
             };
             /** @description Validation Error */

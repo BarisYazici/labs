@@ -248,11 +248,24 @@ class VRPolicy:
             return action
 
     def get_info(self):
+        # OculusReader can omit joystick data in individual frames (for example
+        # while a controller reacquires tracking). Keep the teleop caller's input
+        # contract stable with a neutral, finite right-stick value.
+        buttons = self._state.get("buttons", {})
+        right_js = buttons.get("rightJS", (0.0, 0.0))
+        try:
+            right_js = (float(right_js[0]), float(right_js[1]))
+        except (IndexError, TypeError, ValueError):
+            right_js = (0.0, 0.0)
+        if not np.isfinite(right_js).all():
+            right_js = (0.0, 0.0)
+
         return {
-            "success": self._state["buttons"]["A"] if self.controller_id == 'r' else self._state["buttons"]["X"],
-            "failure": self._state["buttons"]["B"] if self.controller_id == 'r' else self._state["buttons"]["Y"],
-            "movement_enabled": self._state["movement_enabled"],
-            "controller_on": self._state["controller_on"],
+            "success": bool(buttons.get("A" if self.controller_id == 'r' else "X", False)),
+            "failure": bool(buttons.get("B" if self.controller_id == 'r' else "Y", False)),
+            "rightJS": right_js,
+            "movement_enabled": bool(self._state.get("movement_enabled", False)),
+            "controller_on": bool(self._state.get("controller_on", False)),
         }
 
     def forward(self, obs_dict, include_info=False):

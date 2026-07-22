@@ -71,7 +71,7 @@
 
 @layer components {
   .keyboard-focus {
-    @apply focus-visible:focus:ring-deep-sky/30 focus-visible:focus:ring-4 focus-visible:focus:outline-none;
+    @apply focus:ring-deep-sky/30 focus:ring-4 focus:outline-none;
   }
 
   dialog.sidebar-menu {
@@ -208,4 +208,18 @@
   .shimmer-text {
     animation: none;
   }
+}
+
+/* Programmatic Quest focus must be unmistakable from across the workspace.
+   Keep this outside Tailwind layers so it wins over per-button color utilities. */
+[data-vr-control]:focus {
+  background-color: var(--color-information-500) !important;
+  color: white !important;
+  outline: 4px solid var(--color-deep-sky-200) !important;
+  outline-offset: 3px;
+  box-shadow: 0 0 0 7px rgb(43 178 223 / 28%) !important;
+}
+
+[data-vr-control]:focus svg {
+  stroke: white !important;
 }

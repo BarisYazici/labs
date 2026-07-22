@@ -1,7 +1,7 @@
 import type { Client } from 'openapi-fetch'
 import { createCookie } from 'react-router'
 
-import type { paths } from '@/api/data-collection/types'
+import type { components, paths } from '@/api/data-collection/types'
 import unwrapOrThrow from '@/utils/unwrapOrThrow'
 
 import base from './base'
@@ -16,6 +16,7 @@ const taskCookie = createCookie('task_id', {
 export async function verifyTask(
   cookieScope: CookieScope,
   client: Client<paths, `${string}/${string}`>,
+  loadedTasks?: components['schemas']['TaskResponse'][],
 ): Promise<void> {
   let cookieValue: string | null = null
   const parsedCookie = await cookieScope.get(taskCookie)
@@ -25,7 +26,7 @@ export async function verifyTask(
     cookieValue = parsedCookie
   }
 
-  const tasks = await unwrapOrThrow(client.GET('/api/v1/tasks'))
+  const tasks = loadedTasks ?? (await unwrapOrThrow(client.GET('/api/v1/tasks')))
 
   const byId = (id: string | null) => (id ? tasks.find((t) => t.task_id === id) : undefined)
 

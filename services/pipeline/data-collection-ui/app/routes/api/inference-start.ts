@@ -11,12 +11,25 @@ export async function action({ request, context: { DATA_COLLECTION_CLIENT: clien
     throw new Error('Missing target in /api/inference-start')
   }
 
-  // TODO(openapi): regenerate app/api/data-collection/types.d.ts once the backend exposes
-  // /api/v1/inference/* so this call is typed without the `as any` cast.
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const result = await (client as any).POST('/api/v1/inference/start', {
+  const result = await client.POST('/api/v1/inference/start', {
     params: { query: { target, task: typeof task === 'string' ? task : '' } },
   })
 
-  return data(result, { status: result.response.ok ? 200 : 400 })
+  // The backend now switches the mux source automatically when teleop/inference
+  // start — a cross-mode start (e.g. starting inference while teleop is active)
+  // is silently safe. The only 409 (ControlModeConflict) is raised when a
+  // recording is in progress (RECORDING/REVIEWING). Surface that in the shape
+  // InferenceControl already reads for inline errors (fetcher.data.error.detail).
+  if (result.response.status === 409) {
+    return data(
+      {
+        error: {
+          detail: 'A recording is in progress. Stop or save the recording before starting inference.',
+        },
+      },
+      { status: 409 },
+    )
+  }
+
+  return data(result, { status: result.response.status })
 }

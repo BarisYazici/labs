@@ -16,17 +16,34 @@ from configs.logger import LoggerConfig, load_logger_config
 from configs.station import StationConfig, load_station_config
 from db import wait_for_db
 from dependencies import (
+    get_control_mux,
     get_inference_service,
     get_robot_service,
     get_teleop_service,
+    get_ui_event_service,
     get_workflow_state_machine,
+    shutdown_control_mode_service,
 )
-from handlers import camera, devices, episode, health, inference, recording, robot, system, tasks, teleop
+from handlers import (
+    camera,
+    control_mode,
+    devices,
+    episode,
+    health,
+    inference,
+    recording,
+    robot,
+    system,
+    tasks,
+    teleop,
+    vr_ui_events,
+)
 from helpers.logging import setup_logging
 from helpers.rclpy_guard import is_initialized, safe_init, safe_shutdown
 from repos.devices import DeviceRepo
 from services.device_monitor import DeviceMonitor
 from services.franka_robot import FrankaRobotService
+from services.vr_ui_event_relay import UiEventRelay
 from state_machine.franka_workflow import FrankaWorkflowStateMachine
 
 
@@ -38,6 +55,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     workflow_state_machine: FrankaWorkflowStateMachine = get_workflow_state_machine(robot_service=robot_service)
     get_teleop_service(state_machine=workflow_state_machine, robot_service=robot_service)
     get_inference_service(robot_service=robot_service)
+    ui_event_service = get_ui_event_service()
 
     logger.info("Waiting for database to be available before startup")
 
@@ -49,24 +67,43 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         logger.error("Failed to initialize rclpy during app startup: {}", e)
         raise
 
-    # Block until DB is available
-    wait_for_db()
+    # A backend restart must never inherit an armed source. The mux is the
+    # authority, so force its parameter to idle before serving requests.
+    get_control_mux(robot_service=robot_service).set_active_source("idle")
 
-    # Start thread for monitoring devices
-    logger.info("Database available, starting device monitor daemon thread")
-    config: DataCollectionConfig = load_data_collection_config()
-    station_config: StationConfig = load_station_config()
-    monitor = DeviceMonitor(config, station_config, repo_factory=lambda db: DeviceRepo(db))
-    monitor.start(app)
+    ui_event_relay = UiEventRelay(ui_event_service)
+    monitor: DeviceMonitor | None = None
 
     try:
+        ui_event_relay.start()
+
+        # Block until DB is available
+        wait_for_db()
+
+        # Start thread for monitoring devices
+        logger.info("Database available, starting device monitor daemon thread")
+        config: DataCollectionConfig = load_data_collection_config()
+        station_config: StationConfig = load_station_config()
+        monitor = DeviceMonitor(config, station_config, repo_factory=lambda db: DeviceRepo(db))
+        monitor.start(app)
         yield
     finally:
         logger.info("Exiting application lifespan: stopping device monitor")
+        if monitor is not None:
+            try:
+                monitor.stop()
+            except Exception as e:
+                logger.error("Error while stopping device monitor: {}", e)
+
         try:
-            monitor.stop()
+            ui_event_relay.stop()
         except Exception as e:
-            logger.error("Error while stopping device monitor: {}", e)
+            logger.error("Error while stopping VR UI event relay: {}", e)
+
+        try:
+            shutdown_control_mode_service()
+        except Exception as e:
+            logger.error("Error while stopping control-mode status refresher: {}", e)
 
         # Shutdown rclpy if running.
         try:
@@ -103,6 +140,7 @@ app.add_middleware(
 # Include routers for different handlers
 app.include_router(health.router, tags=["Health"])
 app.include_router(teleop.router, tags=["Teleoperation"])
+app.include_router(control_mode.router, tags=["Control Mode"])
 app.include_router(inference.router, tags=["Inference"])
 app.include_router(robot.router, tags=["Robot"])
 app.include_router(episode.router, tags=["Episode"])
@@ -111,6 +149,7 @@ app.include_router(devices.router, tags=["Devices"])
 app.include_router(camera.router, tags=["Camera"])
 app.include_router(system.router, tags=["System"])
 app.include_router(tasks.router, tags=["Tasks"])
+app.include_router(vr_ui_events.router, tags=["VR UI"])
 
 
 @app.get("/", tags=["Root"])

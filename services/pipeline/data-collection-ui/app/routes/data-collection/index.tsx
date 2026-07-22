@@ -7,13 +7,12 @@ import RobotRecovery from '@/components/RobotRecovery'
 import SystemStatus from '@/components/SystemStatus'
 import Task from '@/components/Task'
 import TeleoperationActions from '@/components/TeleoperationActions'
+import VrUiNavigation from '@/components/VrUiNavigation'
 import { WebsocketCanvas } from '@/components/WebsocketCanvas/WebsocketCanvas'
 import { CookieScope } from '@/sessions/CookieScope'
 import { getTask, verifyTask } from '@/sessions/task'
-import compareDeviceDirectionNames from '@/utils/compareDeviceDirectionNames'
-import mapKnownDeviceName from '@/utils/mapKnownDeviceNames'
 import secondsToMMSS from '@/utils/secondsToMMSS'
-import snakeCaseToTitleCase from '@/utils/snakeCaseToTitleCase'
+import shapeDevices from '@/utils/shapeDevices'
 import unwrapOrThrow from '@/utils/unwrapOrThrow'
 
 import type { Route } from './+types/index'
@@ -27,55 +26,23 @@ export async function loader({
   context: { DATA_COLLECTION_CLIENT: client, DATA_COLLECTION_URL: url },
 }: Route.LoaderArgs) {
   const cookieScope = new CookieScope(request)
-  // verify if the task cookie is correct
-  // currently hard-coded
-  await verifyTask(cookieScope, client)
-  const systemInfo = await unwrapOrThrow(client.GET('/api/v1/system/info'))
+  const [systemInfo, devices, tasks] = await Promise.all([
+    unwrapOrThrow(client.GET('/api/v1/system/info')),
+    unwrapOrThrow(client.GET('/api/v1/devices')),
+    unwrapOrThrow(client.GET('/api/v1/tasks')),
+  ])
+
+  await verifyTask(cookieScope, client, tasks)
   const activeEpisodeId = systemInfo.active_episode?.id
-  // TODO(openapi): regenerate app/api/data-collection/types.d.ts once /api/v1/system/info
-  // exposes episode_count so this read is typed without the cast.
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const episodeCount = ((systemInfo as any).episode_count ?? 0) as number
+  const episodeCount = systemInfo.episode_count
 
   const task_id = await getTask(cookieScope)
 
-  const devices = await unwrapOrThrow(client.GET('/api/v1/devices'))
-
-  const tasks = await unwrapOrThrow(client.GET('/api/v1/tasks'))
-
-  const cameras = devices
-    .filter((device) => device.type.includes('CAMERA'))
-    .map((device) => ({
-      name: mapKnownDeviceName(device.id) ?? snakeCaseToTitleCase(device.id),
-      id: device.id,
-      status: device.status,
-      type: device.type as 'ZED_CAMERA' | 'REALSENSE_CAMERA',
-      wsUrl: `${url.href}api/v1/ws/cameras/${device.id}`,
-    }))
-    .toSorted((a, b) => compareDeviceDirectionNames(a.id, b.id))
-
-  const teleop = devices
-    .filter((device) => device.type === 'TELEOP_ROBOT')
-    .map((device) => ({
-      name: mapKnownDeviceName(device.id) ?? snakeCaseToTitleCase(device.id),
-      id: device.id,
-      status: device.status,
-      type: device.type,
-    }))
-    .toSorted((a, b) => compareDeviceDirectionNames(a.id, b.id))
-
-  const robots = devices
-    .filter((device) => device.type === 'ROBOT_OBSERVER')
-    .map((device) => ({
-      name: mapKnownDeviceName(device.id) ?? snakeCaseToTitleCase(device.id),
-      id: device.id,
-      status: device.status,
-      type: device.type,
-    }))
-    .toSorted((a, b) => compareDeviceDirectionNames(a.id, b.id))
+  const { cameras, teleop, robots } = shapeDevices(devices, { url })
 
   const workflowState = systemInfo.workflow_state
   const recordingState = systemInfo.recording_state
+  const controlMode = systemInfo.control_mode
 
   let duration: string | undefined
 
@@ -100,6 +67,7 @@ export async function loader({
     {
       workflowState,
       recordingState,
+      controlMode,
       duration,
       episodeCount,
       cameras,
@@ -115,12 +83,23 @@ export async function loader({
 }
 
 export default function Home({
-  loaderData: { workflowState, recordingState, duration, episodeCount, cameras, robots, teleop, tasks, activeTask },
+  loaderData: {
+    workflowState,
+    recordingState,
+    duration,
+    episodeCount,
+    cameras,
+    robots,
+    teleop,
+    tasks,
+    activeTask,
+  },
 }: Route.ComponentProps) {
-  usePollLoader()
+  usePollLoader(500)
 
   return (
     <main className='screen:gap-5 screen:p-5 flex h-full min-h-0 w-full flex-col gap-3 p-3'>
+      <VrUiNavigation endpoint='/api/vr-ui-events' />
       <div className='grid grid-cols-6 gap-3'>
         <div className='col-span-2'>
           <RecordEpisode
@@ -141,7 +120,10 @@ export default function Home({
       </div>
       <Task tasks={tasks} activeTask={activeTask} recordingState={recordingState} />
       <Container className='shrink-0' spacing='compact' title='Controls'>
-        <div className='flex w-full shrink-0 flex-row gap-9'>
+        {/* flex-wrap: Container has overflow-hidden (see .section-container), so if the
+            teleop button group + RobotRecovery don't fit on one line, RobotRecovery must
+            wrap to a new row rather than get clipped/invisible past the edge. */}
+        <div className='flex w-full shrink-0 flex-row flex-wrap gap-9'>
           <TeleoperationActions workflowState={workflowState} recordingState={recordingState} />
           <RobotRecovery />
         </div>
