@@ -53,9 +53,13 @@ plugins:
 nav:
   - Overview: index.md
   - Prerequisites: prerequisites.md
+  - Hardware Setup: hardware-setup.md
   - Connect the robot: connect-robot.md
   - Connect the cameras: connect-cameras.md
   - Connect the VR headset: connect-vr-headset.md
   - Start teleoperation: start-teleop.md
+  - Operator UI Guide: operator-ui.md
+  - Review recorded episodes: review-recorded-episodes.md
+  - Run policy inference: run-policy-inference.md
   - Managing the stack: common-commands.md
   - Troubleshooting: troubleshooting.md

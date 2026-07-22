@@ -1,0 +1,187 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1300 760" width="1300" height="760" font-family="ui-sans-serif, system-ui, sans-serif" role="img" aria-label="Teleoperation and inference control flow behind the buttons">
+  <defs>
+    <marker id="ah" markerWidth="10" markerHeight="10" refX="7.5" refY="3" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0,0 L8,3 L0,6 z" fill="#5a6b72"/>
+    </marker>
+  </defs>
+
+  <!-- solid subtle background -->
+  <rect x="0" y="0" width="1300" height="760" fill="#eef2f4"/>
+  <rect x="6" y="6" width="1288" height="748" rx="16" fill="#f7f9fa" stroke="#d5dcde" stroke-width="2"/>
+
+  <!-- title -->
+  <text x="30" y="34" font-size="23" font-weight="700" fill="#182a31">What happens behind the buttons</text>
+
+  <!-- legend of step types -->
+  <g font-size="11.5" fill="#26343b">
+    <circle cx="40" cy="52" r="5" fill="#2d88ef"/><text x="52" y="56">user action</text>
+    <circle cx="240" cy="52" r="5" fill="#8d6e63"/><text x="252" y="56">REST backend</text>
+    <circle cx="440" cy="52" r="5" fill="#7b4bc4"/><text x="452" y="56">control mux</text>
+    <circle cx="640" cy="52" r="5" fill="#1e8a4c"/><text x="652" y="56">controller / coordinator</text>
+    <circle cx="900" cy="52" r="5" fill="#b8863b"/><text x="912" y="56">recording / data</text>
+    <circle cx="1110" cy="52" r="5" fill="#55707c"/><text x="1122" y="56">GPU / WebSocket</text>
+  </g>
+
+  <!-- ================= LANE A ================= -->
+  <rect x="24" y="70" width="1252" height="252" rx="12" fill="#f0f4f5" stroke="#dbe2e4" stroke-width="2"/>
+  <rect x="24" y="70" width="7" height="252" rx="3" fill="#2d88ef"/>
+  <text x="44" y="94" font-size="15" font-weight="700" fill="#1b2f36">Lane A &#183; Start teleoperation &#8594; record</text>
+
+  <!-- arrows lane A -->
+  <g stroke="#5a6b72" stroke-width="2" fill="none" marker-end="url(#ah)">
+    <path d="M 310 144 L 348 144"/>
+    <path d="M 620 144 L 658 144"/>
+    <path d="M 930 144 L 968 144"/>
+    <path d="M 1240 178 L 1240 200 L 175 200 L 175 226"/>
+    <path d="M 310 262 L 348 262"/>
+    <path d="M 620 262 L 658 262"/>
+    <path d="M 930 262 L 968 262"/>
+  </g>
+
+  <!-- A1 (click) -->
+  <g>
+    <rect x="40" y="110" width="270" height="68" rx="9" fill="#eaf3fe" stroke="#bcd9f7" stroke-width="1.5"/>
+    <circle cx="58" cy="130" r="5" fill="#2d88ef"/>
+    <text x="72" y="134" font-size="12.5" font-weight="700" fill="#1b2f36">Click</text>
+    <text x="72" y="154" font-size="12.5" fill="#26343b">Start teleoperation</text>
+  </g>
+  <!-- A2 (backend) -->
+  <g>
+    <rect x="350" y="110" width="270" height="68" rx="9" fill="#ffffff" stroke="#d3dbde" stroke-width="1.5"/>
+    <circle cx="368" cy="130" r="5" fill="#8d6e63"/>
+    <text x="382" y="134" font-size="12.5" font-weight="700" fill="#1b2f36">Backend</text>
+    <text x="382" y="154" font-size="12.5" fill="#26343b">POST /api/v1/teleop/start</text>
+  </g>
+  <!-- A3 (mux) -->
+  <g>
+    <rect x="660" y="110" width="270" height="68" rx="9" fill="#ffffff" stroke="#d3dbde" stroke-width="1.5"/>
+    <circle cx="678" cy="130" r="5" fill="#7b4bc4"/>
+    <text x="692" y="134" font-size="12.5" font-weight="700" fill="#1b2f36">mux: idle &#8594; vr</text>
+    <text x="692" y="154" font-size="12" fill="#3e515a">requires VR grip released</text>
+  </g>
+  <!-- A4 (coordinator) -->
+  <g>
+    <rect x="970" y="110" width="270" height="68" rx="9" fill="#ffffff" stroke="#d3dbde" stroke-width="1.5"/>
+    <circle cx="988" cy="128" r="5" fill="#1e8a4c"/>
+    <text x="1002" y="132" font-size="12" font-weight="700" fill="#1b2f36">coordinator: activate</text>
+    <text x="1002" y="149" font-size="11.5" fill="#26343b">safe_gravity_compensation_controller</text>
+    <text x="1002" y="166" font-size="12" font-weight="600" fill="#1e7a44">&#8594; state READY</text>
+  </g>
+  <!-- A5 (click) -->
+  <g>
+    <rect x="40" y="228" width="270" height="68" rx="9" fill="#eaf3fe" stroke="#bcd9f7" stroke-width="1.5"/>
+    <circle cx="58" cy="248" r="5" fill="#2d88ef"/>
+    <text x="72" y="252" font-size="12.5" font-weight="700" fill="#1b2f36">Click</text>
+    <text x="72" y="272" font-size="12.5" fill="#26343b">Engage arm</text>
+  </g>
+  <!-- A6 (controller) -->
+  <g>
+    <rect x="350" y="228" width="270" height="68" rx="9" fill="#ffffff" stroke="#d3dbde" stroke-width="1.5"/>
+    <circle cx="368" cy="246" r="5" fill="#1e8a4c"/>
+    <text x="382" y="250" font-size="11.5" font-weight="700" fill="#1b2f36">switch to joint_follower_controller</text>
+    <text x="382" y="267" font-size="12" font-weight="600" fill="#1e7a44">SYNCING &#8594; FOLLOWING</text>
+    <text x="382" y="284" font-size="11.5" fill="#3e515a">arm mirrors VR</text>
+  </g>
+  <!-- A7 (click + record) -->
+  <g>
+    <rect x="660" y="228" width="270" height="68" rx="9" fill="#eaf3fe" stroke="#bcd9f7" stroke-width="1.5"/>
+    <circle cx="678" cy="248" r="5" fill="#b8863b"/>
+    <text x="692" y="252" font-size="12" font-weight="700" fill="#1b2f36">Click Start recording</text>
+    <text x="692" y="272" font-size="12" fill="#26343b">ros2 bag &#8594; MCAP episode</text>
+  </g>
+  <!-- A8 (record) -->
+  <g>
+    <rect x="970" y="228" width="270" height="68" rx="9" fill="#ffffff" stroke="#d3dbde" stroke-width="1.5"/>
+    <circle cx="988" cy="246" r="5" fill="#b8863b"/>
+    <text x="1002" y="250" font-size="12" font-weight="700" fill="#1b2f36">Stop recording &#8594; REVIEWING</text>
+    <text x="1002" y="267" font-size="11.5" fill="#3e515a">Discard / Save failed /</text>
+    <text x="1002" y="284" font-size="11.5" fill="#3e515a">Save successful</text>
+  </g>
+
+  <!-- ================= LANE B ================= -->
+  <rect x="24" y="336" width="1252" height="216" rx="12" fill="#f0f4f5" stroke="#dbe2e4" stroke-width="2"/>
+  <rect x="24" y="336" width="7" height="216" rx="3" fill="#7b4bc4"/>
+  <text x="44" y="360" font-size="15" font-weight="700" fill="#1b2f36">Lane B &#183; Start inference</text>
+
+  <!-- arrows lane B -->
+  <g stroke="#5a6b72" stroke-width="2" fill="none" marker-end="url(#ah)">
+    <path d="M 310 412 L 348 412"/>
+    <path d="M 620 412 L 658 412"/>
+    <path d="M 930 412 L 968 412"/>
+    <path d="M 1240 446 L 1240 458 L 175 458 L 175 468"/>
+    <path d="M 310 504 L 348 504"/>
+  </g>
+
+  <!-- B1 (click) -->
+  <g>
+    <rect x="40" y="378" width="270" height="68" rx="9" fill="#eaf3fe" stroke="#bcd9f7" stroke-width="1.5"/>
+    <circle cx="58" cy="396" r="5" fill="#2d88ef"/>
+    <text x="72" y="400" font-size="12" font-weight="700" fill="#1b2f36">Inference page: pick target</text>
+    <text x="72" y="420" font-size="12" fill="#26343b">+ task, click Start inference</text>
+  </g>
+  <!-- B2 (backend) -->
+  <g>
+    <rect x="350" y="378" width="270" height="68" rx="9" fill="#ffffff" stroke="#d3dbde" stroke-width="1.5"/>
+    <circle cx="368" cy="398" r="5" fill="#8d6e63"/>
+    <text x="382" y="402" font-size="12.5" font-weight="700" fill="#1b2f36">Backend</text>
+    <text x="382" y="422" font-size="12" fill="#26343b">POST /api/v1/inference/start</text>
+  </g>
+  <!-- B3 (mux) -->
+  <g>
+    <rect x="660" y="378" width="270" height="68" rx="9" fill="#ffffff" stroke="#d3dbde" stroke-width="1.5"/>
+    <circle cx="678" cy="412" r="5" fill="#7b4bc4"/>
+    <text x="692" y="416" font-size="12.5" font-weight="700" fill="#1b2f36">mux: idle &#8594; policy</text>
+  </g>
+  <!-- B4 (coordinator) -->
+  <g>
+    <rect x="970" y="378" width="270" height="68" rx="9" fill="#ffffff" stroke="#d3dbde" stroke-width="1.5"/>
+    <circle cx="988" cy="398" r="5" fill="#1e8a4c"/>
+    <text x="1002" y="402" font-size="12.5" font-weight="700" fill="#1b2f36">ensure_operating:</text>
+    <text x="1002" y="422" font-size="12" font-weight="600" fill="#1e7a44">auto READY &#8594; FOLLOWING</text>
+  </g>
+  <!-- B5 (backend/service) -->
+  <g>
+    <rect x="40" y="468" width="270" height="68" rx="9" fill="#ffffff" stroke="#d3dbde" stroke-width="1.5"/>
+    <circle cx="58" cy="488" r="5" fill="#8d6e63"/>
+    <text x="72" y="492" font-size="12.5" font-weight="700" fill="#1b2f36">start_policy service &#8594;</text>
+    <text x="72" y="512" font-size="12" fill="#26343b">franka-policy node</text>
+  </g>
+  <!-- B6 (external/GPU) -->
+  <g>
+    <rect x="350" y="468" width="270" height="68" rx="9" fill="#ffffff" stroke="#d3dbde" stroke-width="1.5"/>
+    <circle cx="368" cy="488" r="5" fill="#55707c"/>
+    <text x="382" y="492" font-size="12" font-weight="700" fill="#1b2f36">policy actions from GPU server</text>
+    <text x="382" y="512" font-size="12" fill="#26343b">over WebSocket ws://:8765</text>
+  </g>
+
+  <!-- ================= STATE STRIP ================= -->
+  <rect x="24" y="566" width="1252" height="182" rx="12" fill="#eef3f4" stroke="#dbe2e4" stroke-width="2"/>
+  <text x="44" y="592" font-size="15" font-weight="700" fill="#1b2f36">Robot state machine</text>
+
+  <!-- state arrows -->
+  <g stroke="#5a6b72" stroke-width="2" fill="none" marker-end="url(#ah)">
+    <path d="M 210 636 L 250 636"/>
+    <path d="M 414 636 L 454 636"/>
+    <path d="M 618 636 L 658 636"/>
+    <path d="M 822 636 L 862 636"/>
+    <path d="M 1026 636 L 1066 636"/>
+  </g>
+
+  <!-- pills -->
+  <g font-size="13" font-weight="700" fill="#ffffff" text-anchor="middle">
+    <rect x="50"   y="616" width="160" height="40" rx="20" fill="#9aa7ad"/><text x="130"  y="641">IDLE</text>
+    <rect x="254"  y="616" width="160" height="40" rx="20" fill="#1e8a4c"/><text x="334"  y="641">READY</text>
+    <rect x="458"  y="616" width="160" height="40" rx="20" fill="#b8863b"/><text x="538"  y="641">SYNCING</text>
+    <rect x="662"  y="616" width="160" height="40" rx="20" fill="#2d88ef"/><text x="742"  y="641">FOLLOWING</text>
+    <rect x="866"  y="616" width="160" height="40" rx="20" fill="#c85c5c"/><text x="946"  y="641">RECORDING</text>
+    <rect x="1070" y="616" width="160" height="40" rx="20" fill="#7b4bc4"/><text x="1150" y="641">REVIEWING</text>
+  </g>
+
+  <!-- controller annotations under READY and FOLLOWING -->
+  <g>
+    <line x1="334" y1="656" x2="334" y2="686" stroke="#1e8a4c" stroke-width="1.5"/>
+    <text x="334" y="702" text-anchor="middle" font-size="11" font-weight="600" fill="#1e7a44">safe_gravity_compensation_controller</text>
+    <line x1="742" y1="656" x2="742" y2="686" stroke="#2d88ef" stroke-width="1.5"/>
+    <text x="742" y="702" text-anchor="middle" font-size="11" font-weight="600" fill="#256fc4">joint_follower_controller</text>
+  </g>
+</svg>

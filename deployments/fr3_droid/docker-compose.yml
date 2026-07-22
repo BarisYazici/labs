@@ -86,7 +86,7 @@ services:
       - *localtime-mount
       - ${DATA_ROOT:-../../data}:/workspace/data
       - ./config_data_processor.yml:/workspace/config_data_processor.yml
-    cpuset: "0-5,8-13"
+    cpuset: "${FR3_NON_RT_CPUSET:-}"
 
   data-collection-ui:
     image: registry.localhost/labs/data-collection-ui:latest
@@ -166,7 +166,7 @@ services:
       <<: [*common-ros-env, *common-app-env]
       COLLISION_SCALE: '1.5'
       CONTROLLER_TYPE: ${CONTROLLER_TYPE:-joint}
-    cpuset: "6,7,14,15"
+    cpuset: "${FR3_RT_CPUSET:-}"
     cap_add:
       - SYS_NICE
     ulimits:
@@ -224,7 +224,7 @@ services:
       - *cyclonedds-mount
       - ./config_zed_camera.yml:/workspace/config_zed_camera.yml
     runtime: nvidia
-    cpuset: "0-5,8-13"
+    cpuset: "${FR3_NON_RT_CPUSET:-}"
 
   migrate:
     image: registry.localhost/labs/migrate:latest

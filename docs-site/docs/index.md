@@ -10,32 +10,38 @@ format, and you can then export them as **LeRobot** datasets for model training.
 ## What you'll build here
 
 By the end of this guide you will be teleoperating a **Franka FR3** arm with a **Meta Quest** headset,
-recording episodes through the Data Collection UI, on the **`fr3_station`** deployment — a single-FR3
-rig with ZED cameras, VR input, and the full data pipeline.
+recording episodes through the Data Collection UI, on the unified **`fr3_droid`** deployment — a
+single-FR3 rig with ZED cameras, VR and policy sources, runtime mux switching, the full data
+pipeline, and offline episode replay.
 
-!!! warning "fr3_station vs. fr3_inference"
-    `fr3_station` (VR teleoperation + data collection) and `fr3_inference` (remote ACT policy inference)
-    share **one physical robot**. The two deployments are mutually exclusive — only one may be running
-    against the arm at a time. Make sure any inference stack is stopped before bringing up `fr3_station`.
+!!! warning "One hardware-target writer"
+    VR and policy run together, but publish separate source topics. `control-source-mux`
+    grants runtime ownership to one source and alone publishes arm/gripper follower targets.
+    Policy mode disables recording.
 
 ## How this guide is organized
 
 Work through the pages in order:
 
 1. [Prerequisites](prerequisites.md) — hardware, software, and one-time bootstrap.
-2. Connect the robot — network the FR3 controller and verify FCI access. *(coming next)*
-3. Connect the cameras — mount and configure the ZED stereo cameras. *(coming next)*
-4. Connect the VR headset — pair the Meta Quest for teleoperation input. *(coming next)*
-5. Start teleoperation — bring up the stack and record your first episode. *(coming next)*
-6. Managing the stack — day-to-day `task` commands, logs, and shells. *(coming next)*
-7. Troubleshooting — common failure modes and how to recover. *(coming next)*
+2. [Hardware setup](hardware-setup.md) — wiring the workstation, robot, cameras, and headset.
+3. [Connect the robot](connect-robot.md) — network the FR3 controller and verify FCI access.
+4. [Connect the cameras](connect-cameras.md) — mount and configure the ZED stereo cameras.
+5. [Connect the VR headset](connect-vr-headset.md) — pair the Meta Quest for teleoperation input.
+6. [Start teleoperation](start-teleop.md) — bring up the stack and record your first episode.
+7. [Operator UI guide](operator-ui.md) — a tour of the Collect, Episodes, and Inference pages.
+8. [Review recorded episodes](review-recorded-episodes.md) — inspect robot motion, cameras,
+   torques, and gripper state.
+9. [Run policy inference](run-policy-inference.md) — safely start a supported remote policy.
+10. [Managing the stack](common-commands.md) — day-to-day `task` commands, logs, and shells.
+11. [Troubleshooting](troubleshooting.md) — common failure modes and how to recover.
 
 ## Architecture
 
 ![LABS architecture](assets/labs-architecture.svg)
 
 !!! tip
-    Run `task -l` from a deployment directory (e.g. `deployments/fr3_station/`) at any time to list the
+    Run `task -l` from `deployments/fr3_droid/` at any time to list the
     tasks available for that station.
 
 ---

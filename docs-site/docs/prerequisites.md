@@ -49,7 +49,7 @@ git submodule update --init
 Once bootstrap completes, switch into the station folder and edit its configs to match your hardware:
 
 ```bash
-cd deployments/fr3_station
+cd deployments/fr3_droid
 ```
 
 !!! tip

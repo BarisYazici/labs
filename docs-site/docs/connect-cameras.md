@@ -1,8 +1,8 @@
 # Connect the cameras
 
-`fr3_station` observes the workspace with three **Stereolabs ZED** stereo cameras (two exterior views
+`fr3_droid` observes the workspace with three **Stereolabs ZED** stereo cameras (two exterior views
 + one wrist-mounted view) — no RealSense hardware is used on this rig. The `zed-camera` service reads
-its configuration from `deployments/fr3_station/config_zed_camera.yml`.
+its configuration from `deployments/fr3_droid/config_zed_camera.yml`.
 
 ## The `zed-cameras` config
 
@@ -32,11 +32,11 @@ zed-cameras:
 - **`camera_name`** — namespace prefix for this camera's topics (e.g. `exterior_1`, `exterior_2`,
   `wrist`); resulting topics look like `/<camera_name>/zed_node/rgb/image_rect_color`.
 - **`serial_number`** — the ZED SDK serial of the physical unit this entry should bind to.
-- **`camera_model`** — one of `zed`, `zedm`, `zed2`, `zed2i`, `zedx`, `zedxm`, ... (`fr3_station` uses
+- **`camera_model`** — one of `zed`, `zedm`, `zed2`, `zed2i`, `zedx`, `zedxm`, ... (`fr3_droid` uses
   `zed2i` for the two exterior cameras and `zedm` for the wrist camera).
 - **Resolution / frame rate / streams** are set in the shared `common_camera_parameters` anchor rather
-  than per-camera — `fr3_station` publishes `CUSTOM` resolution at a `2.0` downscale off an `HD720`
-  grab (i.e. 640x360) at 30 fps, RGB-only, with depth/point-cloud/positional-tracking all disabled to
+  than per-camera — `fr3_droid` grabs `HD720` and publishes `NATIVE` with a `4.0` downscale at
+  30 fps, RGB-only, with depth/point-cloud/positional-tracking all disabled to
   save GPU and bandwidth across three simultaneous streams. `exterior_1`/`exterior_2` are
   interchangeable — swap them if left/right ends up physically reversed.
 
@@ -49,7 +49,7 @@ zed-cameras:
 
 Serials are auto-detected from the connected camera's USB HID interface and match the number the ZED
 SDK reports. On a fresh setup, `example_station`'s reference config uses a placeholder serial
-(`xxxxxxxxxxxx`) that you replace per camera — real fr3_station serials look like plain 8-digit numbers
+(`xxxxxxxxxxxx`) that you replace per camera — real fr3_droid serials look like plain 8-digit numbers
 (e.g. `xxxxxxxxxxxx`).
 
 To find yours:
@@ -81,17 +81,17 @@ Swap the topic for one of your configured cameras, e.g.
 camera's stream and a green status indicator in the Data Collection UI once the pipeline is up.
 
 !!! note "Recording uses an H.264 packet-copy path"
-    `fr3_station`'s `data-recorder` subscribes to the ZED wrapper's already-encoded
+    `fr3_droid`'s `data-recorder` subscribes only to the ZED wrapper's already-encoded
     `.../rgb/image_rect_color/ffmpeg` topic (H.264) instead of raw `bgra8` images, and
     `data-processor` packet-copies that stream into the processed dataset without re-encoding. This
-    keeps raw MCAPs roughly 40x smaller for three simultaneous camera streams. See the H.264 capture
-    path (the "Camera recording (H.264 capture path)" section of `deployments/fr3_station/README.md`
+    bounds three cameras around 1.5 MiB/s (~90 MiB/minute, ~900 MiB/10 minutes). See the H.264 capture
+    path in `deployments/fr3_droid/README.md`
     in the repo) for the full mechanism.
 
 !!! tip "RealSense is out of scope here"
     LABS also supports Intel RealSense cameras (`config_realsense_camera.yml`,
     `realsense-camera-wrist` service) for other rigs such as `example_station`. The single-arm
-    `fr3_station` deployment used in this guide is ZED-only, so RealSense setup isn't covered on this
+    `fr3_droid` deployment used in this guide is ZED-only, so RealSense setup isn't covered on this
     page.
 
 ---

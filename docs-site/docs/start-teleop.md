@@ -1,12 +1,12 @@
 # Start teleoperation
 
-This page walks through the `fr3_station` Quickstart end to end: configure, tune the host, build,
+This page walks through the `fr3_droid` Quickstart end to end: configure, tune the host, build,
 bring up the stack, and record your first episode.
 
 ## 1. Configure the deployment
 
 ```bash
-cd deployments/fr3_station
+cd deployments/fr3_droid
 cp .env.example .env
 ```
 
@@ -25,10 +25,8 @@ Edit `.env` for your setup:
     sudo ../common/host_rt_tune.sh
     ```
     This sets the CPU governor to `performance` and RT scheduling runtime
-    (`kernel.sched_rt_runtime_us`) to `-1`, among other host tuning. The `task start-vr` /
-    `task start` / `task start-prod` preflight checks both of these and **refuses to start** if
-    either isn't set — as well as refusing to start while `fr3_inference` is already running
-    against the same physical robot.
+    (`kernel.sched_rt_runtime_us`) to `-1`, among other host tuning. The `task start-droid` /
+    `task start` / `task start-prod` preflight checks both and refuses to start if either is unset.
 
 ## 3. Build the images
 
@@ -36,7 +34,7 @@ Edit `.env` for your setup:
 task build-prod       # or: task build   (dev-target images)
 ```
 
-There's no auto-build on the production/compose path that `task start-vr` uses, so build once
+There's no auto-build on the production/compose path that `task start-droid` uses, so build once
 before first bring-up (and again after dependency changes).
 
 ## 4. Unlock the robot
@@ -49,11 +47,16 @@ Make sure the FR3 is unlocked and FCI is enabled before bringing up the stack �
 From the **repo root**:
 
 ```bash
-task start-vr          # alias: task vr
+task start-droid          # alias: task droid
 ```
 
-This runs the shared RT/mutual-exclusion preflight, then brings the station up via
-`docker compose` with the `robot,cameras,teleop` profiles (`vars.PROFILES` in `Taskfile.yml`).
+This runs the RT preflight, then brings the unified station up via `docker compose`
+with the `robot,cameras,teleop` profiles.
+
+!!! note "Bringing up policy inference too"
+    `task start-droid-inference` (alias `task droid-inference`) is the same bring-up plus the
+    `policy` profile, for stations that will run `franka-policy` inference. See
+    [Run policy inference](run-policy-inference.md).
 
 Once containers are healthy:
 
@@ -73,18 +76,28 @@ In the Data Collection UI:
 4. **Squeeze the grip trigger** to start following (see
    [Connect the VR headset](connect-vr-headset.md#engaging-teleop) for the engage-pose warning).
 5. **Record**: start/stop recording episodes as you go. After stopping, choose *discard*, *save as
-   failed*, or *save as successful*.
+   failed*, or *save as successful*. You can drive this whole flow from the headset with the right
+   thumbstick — see
+   [Navigating the UI from the headset](connect-vr-headset.md#navigating-the-ui-from-the-headset).
 6. Press **Stop teleoperation** before leaving the device.
 
-## 7. Stop the stack
+## 7. Review the episode
+
+Open the **Episodes** page, select the saved episode, and press **Show replay**. The first open
+can take several seconds while `episode-viz` converts the MCAP; later opens use the bounded
+`.rrd` cache.
+
+See [Review recorded episodes](review-recorded-episodes.md) for viewer contents, processed-bag
+requirements, and service checks.
+
+## 8. Stop the stack
 
 ```bash
 task stop
 ```
 
-!!! note "`task stop` (no `SERVICE=`) stops BOTH robot deployments"
-    This is required before switching from `fr3_station` to `fr3_inference` (or vice versa) — they
-    share one physical robot and are mutually exclusive.
+!!! note "`task stop` stops the unified project"
+    Switch VR/policy ownership in the UI; do not restart the stack to change modes.
 
 !!! tip
     See [Managing the stack](common-commands.md) for restarting individual containers, tailing
@@ -93,4 +106,4 @@ task stop
 
 ---
 
-Next: [Managing the stack](common-commands.md){ .md-button }
+Next: [Review recorded episodes](review-recorded-episodes.md){ .md-button }

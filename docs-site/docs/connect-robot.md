@@ -37,7 +37,7 @@ Still in Desk, enable the **Franka Control Interface (FCI)**. This is what allow
 
 ## 4. Point LABS at the robot
 
-Set `robot_ip` for the FR3 entry in `deployments/fr3_station/config_franka_robot.yml`:
+Set `robot_ip` for the FR3 entry in `deployments/fr3_droid/config_franka_robot.yml`:
 
 ```yaml
 FR3:

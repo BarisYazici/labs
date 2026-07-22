@@ -9,7 +9,7 @@
 
     LABS reuses the same Oculus/Quest teleop lineage (`oculus_reader` + `droid.controllers.VRPolicy`),
     so complete that guide first. The rest of this page only covers what's specific to the LABS
-    `fr3_station` deployment.
+    `fr3_droid` deployment.
 
 ## Connection mode: USB or Wi-Fi adb
 
@@ -23,10 +23,10 @@ The `franka-vr` container talks to the headset over `adb`, either through a USB 
 
 === "Wi-Fi"
 
-    Set the headset's IP address in `deployments/fr3_station/.env` (commented out in
+    Set the headset's IP address in `deployments/fr3_droid/.env` (commented out in
     `.env.example`):
 
-    ```bash title="deployments/fr3_station/.env"
+    ```bash title="deployments/fr3_droid/.env"
     OCULUS_READER_IP=192.168.x.x
     ```
 
@@ -60,10 +60,10 @@ node does automatically on every run).
 ## Teleop mapping config
 
 Tracker-to-robot mapping, control rate, and gripper direction live in
-`deployments/fr3_station/config_vr.yml` — there's no IP address or pairing state in this file,
+`deployments/fr3_droid/config_vr.yml` — there's no IP address or pairing state in this file,
 just teleop ergonomics:
 
-```yaml title="deployments/fr3_station/config_vr.yml"
+```yaml title="deployments/fr3_droid/config_vr.yml"
 franka_vr:
   ros__parameters:
     namespace: fr3
@@ -83,6 +83,26 @@ control stream. The full engage/record/disengage flow is covered on the next pag
     headset is drifting, tilted away from the workspace, or was just picked up, that bad pose gets
     baked in as the reference frame and teleop motion will feel offset or rotated. Aim the headset
     at the workspace and hold it steady for a moment before gripping to engage.
+
+## Navigating the UI from the headset
+
+The **right** thumbstick can drive focus around the Collect page's buttons without taking the
+headset off: deflecting the stick past a 0.65 deadzone emits a discrete left/right/up/down event,
+and holding it past the deadzone key-repeats in that direction. Pressing the **A** button
+activates whichever control currently has focus. This lets you run the whole record/review
+workflow — start teleoperation, engage the arm, start/stop recording, discard or save an episode —
+without leaving the headset.
+
+Events are published by the `franka-vr` node as `std_msgs/String` messages on
+`/fr3/leader/vr/ui_event`, and the web UI long-polls them from the backend at
+`/api/v1/vr/ui-events`.
+
+The feature is gated by `ui_navigation_enabled` in `config_vr.yml`. When it's disabled, the
+legacy A/B save/discard button mapping applies instead.
+
+!!! note
+    The **left** thumbstick is currently unused by this feature. UI navigation only moves focus
+    and activates page controls — it never touches arm or gripper control.
 
 ---
 

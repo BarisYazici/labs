@@ -108,7 +108,8 @@ database key used to show its historical episodes.
 
 - ROS domain: `58`
 - FR3 IP: `172.16.0.2`
-- RT cpuset: `6,7,14,15`
+- RT cpuset: opt-in via `FR3_RT_CPUSET` in `.env` (recommended `6,7,14,15` on a
+  tuned >=16-thread workstation); unset (no pinning) by default
 - Robotiq FTDI path and all station controller gains, limits, reset pose, and
   ZED serials are retained in this directory.
 - The policy profile `fr3_station_rot6d10` is a model/schema contract identifier
