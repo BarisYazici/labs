@@ -80,7 +80,11 @@ class CameraService:
         while True:
             image = self._node.get_latest_image() if self._node is not None else None
             if image is not None:
-                success, encoded_image = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, 70])
+                # JPEG encoding is CPU-bound; run it in a worker thread so it does
+                # not block the asyncio event loop (and every other websocket).
+                success, encoded_image = await asyncio.to_thread(
+                    cv2.imencode, ".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, 70]
+                )
                 if success:
                     await websocket.send_bytes(encoded_image.tobytes())
             await asyncio.sleep(0.05)

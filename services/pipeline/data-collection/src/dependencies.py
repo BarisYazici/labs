@@ -19,6 +19,7 @@ from repos.devices import DeviceRepo
 from repos.episode_metadata import EpisodeMetadataRepo
 from repos.episodes import EpisodeRepo
 from repos.tasks import TaskRepo
+from services.control_mode import ControlModeService, MuxParameterClient, RosMuxParameterClient
 from services.device import DeviceService
 from services.episode import EpisodeService
 from services.franka_robot import FrankaRobotService
@@ -27,6 +28,7 @@ from services.recording import RecordingService
 from services.system import SystemService
 from services.task import TaskService
 from services.teleop import TeleopService
+from services.vr_ui_events import UiEventService
 from state_machine.franka_workflow import FrankaWorkflowStateMachine
 from state_machine.recording import RecordingStateMachine
 
@@ -36,6 +38,9 @@ _workflow_state_machine_instance: FrankaWorkflowStateMachine | None = None
 _recording_state_machine_instance: RecordingStateMachine | None = None
 _teleop_service_instance: TeleopService | None = None
 _inference_service_instance: InferenceService | None = None
+_control_mux_instance: MuxParameterClient | None = None
+_control_mode_service_instance: ControlModeService | None = None
+_ui_event_service_instance: UiEventService | None = None
 
 
 def get_data_collection_config() -> DataCollectionConfig:
@@ -124,6 +129,24 @@ def get_inference_service(
     return _inference_service_instance
 
 
+def get_control_mux(
+    robot_service: FrankaRobotService = Depends(get_robot_service),
+) -> MuxParameterClient:
+    """Get the process-wide ROS mux parameter client."""
+    global _control_mux_instance  # noqa: PLW0603
+    if _control_mux_instance is None:
+        _control_mux_instance = RosMuxParameterClient(robot_service)
+    return _control_mux_instance
+
+
+def get_ui_event_service() -> UiEventService:
+    """Get the process-wide VR UI event backlog."""
+    global _ui_event_service_instance  # noqa: PLW0603
+    if _ui_event_service_instance is None:
+        _ui_event_service_instance = UiEventService()
+    return _ui_event_service_instance
+
+
 def get_episode_service(
     data_recorder_repo: DataRecorderRepo = Depends(get_data_recorder_repo),
     episode_repo: EpisodeRepo = Depends(get_episode_repo),
@@ -153,6 +176,30 @@ def get_recording_state_machine(
         _recording_state_machine_instance = RecordingStateMachine(episode_service, data_recorder_repo)
         logger.info("Initialized RecordingStateMachine")
     return _recording_state_machine_instance
+
+
+def get_control_mode_service(
+    mux: MuxParameterClient = Depends(get_control_mux),
+    teleop_service: TeleopService = Depends(get_teleop_service),
+    inference_service: InferenceService = Depends(get_inference_service),
+    recording_state_machine: RecordingStateMachine = Depends(get_recording_state_machine),
+) -> ControlModeService:
+    """Get the serialized runtime control-mode service."""
+    global _control_mode_service_instance  # noqa: PLW0603
+    if _control_mode_service_instance is None:
+        _control_mode_service_instance = ControlModeService(
+            mux=mux,
+            teleop_service=teleop_service,
+            inference_service=inference_service,
+            recording_state_machine=recording_state_machine,
+        )
+    return _control_mode_service_instance
+
+
+def shutdown_control_mode_service() -> None:
+    """Stop the control-mode status refresher if the service was constructed."""
+    if _control_mode_service_instance is not None:
+        _control_mode_service_instance.shutdown()
 
 
 def get_recording_service(
@@ -188,7 +235,8 @@ def get_system_service(
     recording_sm: RecordingStateMachine = Depends(get_recording_state_machine),
     workflow_sm: FrankaWorkflowStateMachine = Depends(get_workflow_state_machine),
     episode_repo: EpisodeRepo = Depends(get_episode_repo),
+    control_mode_service: ControlModeService = Depends(get_control_mode_service),
 ) -> SystemService:
     """Get the system service instance."""
     station_config: StationConfig = load_station_config()
-    return SystemService(recording_sm, workflow_sm, episode_repo, station_config)
+    return SystemService(recording_sm, workflow_sm, episode_repo, station_config, control_mode_service)

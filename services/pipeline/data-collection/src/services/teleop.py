@@ -76,7 +76,11 @@ class TeleopService:
             try:
                 self._nodes = []
                 for teleop_robot in self.station_config.embodiment.teleop_robots or []:
-                    if teleop_robot.config.leader_topic and teleop_robot.config.follower_topic:
+                    if (
+                        teleop_robot.config.bridge_enabled
+                        and teleop_robot.config.leader_topic
+                        and teleop_robot.config.follower_topic
+                    ):
                         node = TeleopRobotNode(
                             name=f"{teleop_robot.id}".replace("-", "_").replace(" ", "_"),
                             ros_message_type=teleop_robot.config.ros_message_type,
@@ -189,6 +193,6 @@ class TeleopService:
         """
         logger.info("Getting teleoperation status")
 
-        is_active: bool = self.state_machine.current_state.name in ("READY", "SYNCING")
+        is_active: bool = self.state_machine.current_state.name in ("READY", "SYNCING", "FOLLOWING")
 
         return TeleopStatusResponse(status="success", is_active=is_active)

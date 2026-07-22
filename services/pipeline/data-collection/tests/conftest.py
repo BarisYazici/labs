@@ -17,11 +17,17 @@ _ROS_MODULES = (
     "rclpy.client",
     "rclpy.executors",
     "rclpy.node",
+    "rclpy.publisher",
     "rclpy.qos",
     "rclpy.subscription",
+    "rclpy.timer",
     "rclpy.topic_endpoint_info",
+    "sensor_msgs",
+    "sensor_msgs.msg",
     "controller_manager_msgs",
     "controller_manager_msgs.srv",
+    "geometry_msgs",
+    "geometry_msgs.msg",
     "lifecycle_msgs",
     "lifecycle_msgs.msg",
     "rcl_interfaces",
@@ -31,12 +37,18 @@ _ROS_MODULES = (
     "std_msgs.msg",
     "std_srvs",
     "std_srvs.srv",
+    "geometry_msgs",
+    "geometry_msgs.msg",
+    "sensor_msgs",
+    "sensor_msgs.msg",
+    "cv_bridge",
 )
 
 
 def _ros_available() -> bool:
     try:
-        import rclpy  # noqa: F401, PLC0415
+        import rclpy  # noqa: PLC0415
+        import rclpy.publisher  # noqa: F401, PLC0415
     except Exception:
         return False
     return True

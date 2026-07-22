@@ -1,7 +1,33 @@
 import gc
 import os
+
+# IDLE-CPU FIX (OpenBLAS spin-wait): numpy/scipy here link against OpenBLAS,
+# whose worker-thread pool busy-SPINS (does not sleep) between calls for a
+# fixed timeout. This node calls small-matrix BLAS/LAPACK at ~1 kHz -- every
+# robot_state message runs pose_to_xyz_euler -> scipy Rotation.from_quat/
+# as_euler (see _on_state), far faster than the spin timeout -- so the pool
+# never idles and its threads burn ~1 core EACH (profiled: 3 native threads at
+# ~95% = ~285%, invisible to py-spy as they hold no Python state), REGARDLESS of
+# whether teleop is engaged. Every matrix this node touches is tiny (<=7 DOF /
+# 4x4), for which multi-threaded BLAS is pure overhead -- single-threaded is
+# equal-or-FASTER, so this cannot slow the pose->IK->publish path or change any
+# numerical result (identical BLAS routines, one thread). Must be set BEFORE
+# numpy/scipy import so OpenBLAS reads it at threadpool init; setdefault so an
+# explicit external OPENBLAS_NUM_THREADS/OMP_NUM_THREADS override still wins.
+# This changes NOTHING about the control contract: tick rate, engage/disengage,
+# HOLD, watchdog, and QoS are all untouched.
+for _blas_env in (
+    "OPENBLAS_NUM_THREADS",   # numpy.libs + scipy.libs OpenBLAS
+    "OMP_NUM_THREADS",        # OpenMP-threaded builds
+    "MKL_NUM_THREADS",        # MKL (if ever swapped in)
+    "NUMEXPR_NUM_THREADS",
+    "VECLIB_MAXIMUM_THREADS",
+):
+    os.environ.setdefault(_blas_env, "1")
+
 import subprocess
 import threading
+import time
 import numpy as np
 import rclpy
 from rclpy.node import Node
@@ -9,12 +35,13 @@ from rclpy.executors import MultiThreadedExecutor
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
 from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy, DurabilityPolicy
 from sensor_msgs.msg import JointState
-from std_msgs.msg import Float32, String
+from std_msgs.msg import Bool, Float32, String
 from geometry_msgs.msg import PoseStamped
 from franka_msgs.msg import FrankaRobotState
 
 from droid.controllers.oculus_controller import VRPolicy
 from franka_ik import QPIKSolver, TeleopMapper, pose_to_xyz_euler, xyz_euler_to_pos_quat
+from franka_vr.ui_events import QuestUIEventRepeater
 
 # RT-appropriate QoS for the streaming control + state loop: a late/duplicate
 # joint sample is worse than a dropped one, so BEST_EFFORT (no retransmit /
@@ -67,9 +94,15 @@ class VRTeleopNode(Node):
         self.declare_parameter("control_hz", 15.0)
         self.declare_parameter("stock_mapping", True)  # DROID-dataset-faithful
         self.declare_parameter("gripper_invert", False)
+        self.declare_parameter("arm_source_topic", "/fr3/source/vr/joint_states")
+        self.declare_parameter("engaged_topic", "/fr3/source/vr/engaged")
+        self.declare_parameter("ui_navigation_enabled", True)
         ns = self.get_parameter("namespace").value
         self._ns = ns
         self._hz = float(self.get_parameter("control_hz").value)
+        self._ui_navigation_enabled = bool(
+            self.get_parameter("ui_navigation_enabled").value
+        )
 
         self._ik = QPIKSolver()  # stock-faithful constrained-QP IK (the only backend)
         self._vr = VRPolicy(stock_mapping=bool(self.get_parameter("stock_mapping").value))
@@ -99,15 +132,18 @@ class VRTeleopNode(Node):
         self.create_subscription(JointState,
                                  f"/{ns}/follower/gripper/joint_states",
                                  self._on_gripper, RT_QOS, callback_group=self._io_cbg)
-        # Control: absolute joint positions (cartesian VR delta -> mujoco IK -> q_target),
-        # published DIRECTLY to the franka_ros2 follower controller's input topic
-        # (config_franka_robot.yml target_topic_name = follower/vr/joint_states). BEST_EFFORT
-        # depth-1: the 1 kHz follower only ever wants the latest target.
-        self._pub_control = self.create_publisher(JointState, f"/{ns}/follower/vr/joint_states", RT_QOS)
-        # Action + gripper: published to LEADER topics. The labs teleop bridge mirrors them to the
-        # follower topics (recorded as the dataset action; gripper consumed by the robotiq
-        # container), and the device monitor keys liveness on the leader topic. dq goes in
-        # .position because the dataset-builder's JointState action reader extracts .position.
+        # Absolute joint targets are source-only. The control-source mux is the
+        # sole publisher to the franka_ros2 follower controller.
+        self._pub_control = self.create_publisher(
+            JointState, self.get_parameter("arm_source_topic").value, RT_QOS
+        )
+        self._pub_engaged = self.create_publisher(
+            Bool, self.get_parameter("engaged_topic").value, RT_QOS
+        )
+        # Action + gripper stay on LEADER topics for recording. The mux subscribes
+        # to the leader gripper and alone publishes the Robotiq follower command.
+        # dq goes in .position because the dataset-builder's JointState action
+        # reader extracts .position.
         # Kept RELIABLE (default) on purpose: this is the RECORDED dataset action path — we
         # do not want best-effort drops in the captured trajectory. (Only the live CONTROL
         # path above is best-effort.)
@@ -118,6 +154,8 @@ class VRTeleopNode(Node):
         self._pub_grip = self.create_publisher(Float32,
                                                f"/{ns}/leader/gripper/gripper_client/target_gripper_width_percent", 10)
         self._pub_review = self.create_publisher(String, f"/{ns}/leader/vr/review_event", 10)
+        self._pub_ui_event = self.create_publisher(String, f"/{ns}/leader/vr/ui_event", 10)
+        self._ui_events = QuestUIEventRepeater()
         self._last_success_button = False
         self._last_failure_button = False
         self.create_timer(1.0 / self._hz, self._on_tick, callback_group=self._tick_cbg)
@@ -147,6 +185,13 @@ class VRTeleopNode(Node):
         # Read grip state ONCE per tick, reused below to avoid a second get_info() call.
         vr_info = self._vr.get_info()
         movement_enabled = vr_info["movement_enabled"]
+        # Publish every control tick, including before robot feedback is ready,
+        # so the mux can safely require a fresh disengaged state before selecting VR.
+        self._pub_engaged.publish(Bool(data=bool(movement_enabled)))
+        if self._ui_navigation_enabled:
+            self._publish_ui_events(vr_info)
+        else:
+            self._publish_review_event(vr_info)
 
         with self._lock:
             if not self._have_state:
@@ -158,15 +203,10 @@ class VRTeleopNode(Node):
                 "gripper_position": self._gripper_pct,
             }
         info_obs = {"robot_state": robot_state}
-        self._publish_review_event(vr_info)
         if not movement_enabled:
-            # Engage-gate: not commanding VR motion while the grip is released.
-            # BUT the franka_follower_controller runs a 1 kHz watchdog that calls
-            # rclcpp::shutdown() the instant the target stream goes stale (see
-            # joint_follower_controller.cpp). So we must NOT stop publishing --
-            # instead hold position by republishing the current measured joint
-            # position as the target. The arm stays put, the stream stays alive,
-            # and gripping again resumes VR motion smoothly.
+            # Keep the VR source fresh while disengaged so the mux can validate a
+            # safe handoff. The mux remains the sole follower-target publisher and
+            # emits its own measured HOLD when VR does not own control.
             hold = JointState()
             hold.header.stamp = self.get_clock().now().to_msg()
             hold.position = robot_state["joint_positions"].tolist()
@@ -195,6 +235,15 @@ class VRTeleopNode(Node):
         self._pub_cart_action.publish(pose)
 
         self._pub_grip.publish(Float32(data=float(out["gripper_width_pct"])))
+
+    def _publish_ui_events(self, vr_info):
+        # get_info() supplies neutral joystick defaults when Quest input is missing.
+        # The repeat state transition is deliberately small and in-memory for the
+        # 15 Hz control/hold timer.
+        for event in self._ui_events.update(
+            vr_info["rightJS"], bool(vr_info.get("success")), time.monotonic()
+        ):
+            self._pub_ui_event.publish(String(data=event))
 
     def _publish_review_event(self, vr_info):
         success_pressed = bool(vr_info.get("success"))

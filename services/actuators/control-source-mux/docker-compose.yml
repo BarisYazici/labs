@@ -1,0 +1,16 @@
+services:
+  control-source-mux:
+    build:
+      context: ../..
+      dockerfile: actuators/control-source-mux/control-source-mux.dockerfile
+      target: ${BUILD_TARGET:-dev}
+    image: ${DOCKER_REGISTRY:-registry.localhost}/labs/control-source-mux:${DOCKER_TAG:-latest}
+    network_mode: host
+    ipc: host
+    pid: host
+    stop_signal: SIGINT
+    environment:
+      ROS_DOMAIN_ID: ${ROS_DOMAIN_ID:-58}
+      RMW_IMPLEMENTATION: ${RMW_IMPLEMENTATION:-rmw_cyclonedds_cpp}
+    volumes:
+      - ./config_control_source_mux.yml:/workspace/config_control_source_mux.yml:ro

@@ -8,7 +8,8 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Query
 from loguru import logger
 
-from dependencies import get_recording_service
+from dependencies import get_control_mode_service, get_recording_service
+from models.control_mode import ControlMode
 from models.episode import EpisodeLabel
 from models.recording import (
     DiscardRecordingResponse,
@@ -16,23 +17,30 @@ from models.recording import (
     StartRecordingResponse,
     StopRecordingResponse,
 )
+from services.control_mode import ControlModeConflict, ControlModeService
 from services.recording import RecordingService
 
 router: APIRouter = APIRouter()
 
 
-@router.post("/api/v1/recording/start", response_model=StartRecordingResponse)
+@router.post(
+    "/api/v1/recording/start",
+    response_model=StartRecordingResponse,
+    responses={409: {"description": "TELEOP mode is required"}},
+)
 def start_recording(
     task_id: UUID = Query(
         ..., example="b06d85e1-c053-49db-acbb-685fc64ddf8a", description="Unique identifier for the task."
     ),
     recording_service: RecordingService = Depends(get_recording_service),
+    control_mode_service: ControlModeService = Depends(get_control_mode_service),
 ) -> StartRecordingResponse:
     """Start a new recording for a given episode and task.
 
     Args:
         task_id: Unique identifier for the task.
         recording_service: Injected RecordingService dependency.
+        control_mode_service: Runtime mode guard.
 
     Returns:
         StartRecordingResponse: Result of the start recording operation.
@@ -42,7 +50,11 @@ def start_recording(
     """
     logger.info(f"[POST] /api/v1/recording/start | {task_id=}")
     try:
-        return recording_service.start_recording(task_id)
+        return control_mode_service.run_guarded(
+            ControlMode.TELEOP, "Start recording", lambda: recording_service.start_recording(task_id)
+        )
+    except ControlModeConflict as e:
+        raise HTTPException(status_code=409, detail=str(e)) from e
     except Exception as e:
         logger.error(f"Failed to start recording: {e}")
         raise HTTPException(status_code=500, detail=f"Failed to start recording: {e}") from e
@@ -51,11 +63,13 @@ def start_recording(
 @router.post("/api/v1/recording/stop", response_model=StopRecordingResponse)
 def stop_recording(
     recording_service: RecordingService = Depends(get_recording_service),
+    control_mode_service: ControlModeService = Depends(get_control_mode_service),
 ) -> StopRecordingResponse:
     """Stop the current recording.
 
     Args:
         recording_service: Injected RecordingService dependency.
+        control_mode_service: Runtime mode guard.
 
     Returns:
         StopRecordingResponse: Result of the stop recording operation.
@@ -65,7 +79,7 @@ def stop_recording(
     """
     logger.info("[POST] /api/v1/recording/stop")
     try:
-        return recording_service.stop_recording()
+        return control_mode_service.run_serialized(recording_service.stop_recording)
     except Exception as e:
         logger.error(f"Failed to stop recording: {e}")
         raise HTTPException(status_code=500, detail=f"Failed to stop recording: {e}") from e
@@ -76,6 +90,7 @@ def save_recording(
     label: EpisodeLabel = Query(..., description="Label for the episode"),
     tags: list[str] | None = Query(None, description="Tags for the save operation"),
     recording_service: RecordingService = Depends(get_recording_service),
+    control_mode_service: ControlModeService = Depends(get_control_mode_service),
 ) -> SaveRecordingResponse:
     """Save the current recording, with tags indicating success or failure.
 
@@ -83,6 +98,7 @@ def save_recording(
         tags: Optional tags for the save operation (must be 'successful' or 'failed').
         label: Label for the episode (REVIEW_SUCCESS or REVIEW_FAILED).
         recording_service: Injected RecordingService dependency.
+        control_mode_service: Runtime mode guard.
 
     Returns:
         SaveRecordingResponse: Result of the save operation.
@@ -92,7 +108,9 @@ def save_recording(
     """
     logger.info(f"[POST] /api/v1/recording/save | {label=}, {tags=}")
     try:
-        response: SaveRecordingResponse = recording_service.save_episode(tags=tags or [], label=label)
+        response: SaveRecordingResponse = control_mode_service.run_serialized(
+            lambda: recording_service.save_episode(tags=tags or [], label=label),
+        )
         return response
     except Exception as e:
         logger.error(f"Failed to save episode: {e}")
@@ -102,11 +120,13 @@ def save_recording(
 @router.post("/api/v1/recording/discard", response_model=DiscardRecordingResponse)
 def discard_recording(
     recording_service: RecordingService = Depends(get_recording_service),
+    control_mode_service: ControlModeService = Depends(get_control_mode_service),
 ) -> DiscardRecordingResponse:
     """Discard the current recording.
 
     Args:
         recording_service: Injected RecordingService dependency.
+        control_mode_service: Runtime mode guard.
 
     Returns:
         DiscardRecordingResponse: Result of the discard operation.
@@ -116,7 +136,7 @@ def discard_recording(
     """
     logger.info("[POST] /api/v1/recording/discard")
     try:
-        return recording_service.discard_episode()
+        return control_mode_service.run_serialized(recording_service.discard_episode)
     except Exception as e:
         logger.error(f"Failed to discard episode: {e}")
         raise HTTPException(status_code=500, detail=f"Failed to discard episode: {e}") from e

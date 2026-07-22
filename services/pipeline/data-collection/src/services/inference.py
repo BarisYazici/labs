@@ -104,7 +104,10 @@ class InferenceService:
                 endpoint=resolved.endpoint, task=task, namespace=self.config.namespace
             )
         except Exception as e:
-            self._fail(f"Failed to set policy parameters: {e}")
+            self._fail(
+                "Policy service unavailable — start the stack with the inference "
+                f"profile (task start-droid-inference): {e}"
+            )
         if not results.get("task", False):
             self._fail("Policy node rejected the 'task' parameter")
         if not results.get("endpoint", False):
@@ -144,6 +147,12 @@ class InferenceService:
             RuntimeError: If the underlying ``stop_policy`` call fails.
         """
         logger.info("Stopping inference")
+        with self._lock:
+            tracked_active = self._is_active
+        if not tracked_active and not self.robot_service.is_policy_service_ready(self.config.namespace):
+            with self._lock:
+                self._last_message = "Inference already stopped"
+            return InferenceResponse(status="success", message="Inference already stopped")
         try:
             self.robot_service.trigger_policy_inference("stop", namespace=self.config.namespace)
         except Exception as e:
@@ -173,7 +182,12 @@ class InferenceService:
         """
         target_name = self._current_target or self.config.default_target
         resolved = self.config.get_target(target_name)
-        endpoint = resolved.endpoint if resolved is not None else "fake"
+        if resolved is None:
+            self._fail(
+                f"Inference target {target_name!r} is unavailable; "
+                "refusing to substitute a fake endpoint"
+            )
+        endpoint = resolved.endpoint
 
         logger.info(f"Setting inference task to {task!r}")
         try:
@@ -190,6 +204,16 @@ class InferenceService:
             self._last_message = f"Task set to '{task}'"
 
         return InferenceResponse(status="success", message=f"Task set to '{task}'")
+
+    def is_active(self) -> bool:
+        """Return the tracked active flag with no ROS round-trip.
+
+        Cheap reconcile hook for callers (e.g. the control-mode teardown path)
+        that must know whether a policy is running without paying for a service
+        readiness probe.
+        """
+        with self._lock:
+            return self._is_active
 
     def status(self) -> InferenceStatusResponse:
         """Return the tracked inference state plus a reachability probe.

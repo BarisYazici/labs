@@ -50,9 +50,15 @@ class TeleopRobotConfig(BaseModel):
     ros_message_type: ROSMessageType
     leader_topic: str
     leader_device: str
+    #: Authoritative liveness topic; when omitted, monitoring falls back to ``leader_topic``.
+    monitor_topic: str | None = None
     transformations: list[Noop | Identity] | None = None
     follower_topic: str
     follower_device: str
+    #: Whether TeleopService should create a leader→follower bridge for this entry.
+    #: Keep metadata entries with this disabled when another component (for example
+    #: control-source-mux) is the authoritative follower-topic publisher.
+    bridge_enabled: bool = True
     observer_topics: list[str] | None = None
 
     def resolve_topic(self, topic: str) -> str:
@@ -170,6 +176,8 @@ class ObserverDevice(BaseModel):
 class Embodiment(BaseModel):
     """Configuration for the embodiment."""
 
+    #: Whether to derive a synthetic VR headset device from ``franka_vr`` teleop metadata.
+    register_vr_headset: bool = True
     teleop_robots: list[TeleopRobot] | None = None
     observer_devices: list[ObserverDevice] | None = None
 

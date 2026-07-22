@@ -1,0 +1,14 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>control_source_mux</name>
+  <version>0.1.0</version>
+  <description>Watchdog-safe FR3 control-source multiplexer.</description>
+  <maintainer email="baris.yazici@franka.de">Baris Yazici</maintainer>
+  <license>MIT</license>
+  <exec_depend>rclpy</exec_depend>
+  <exec_depend>rcl_interfaces</exec_depend>
+  <exec_depend>sensor_msgs</exec_depend>
+  <exec_depend>std_msgs</exec_depend>
+  <exec_depend>franka_msgs</exec_depend>
+  <export><build_type>ament_python</build_type></export>
+</package>
