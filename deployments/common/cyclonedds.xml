@@ -17,10 +17,20 @@
       <!-- https://www.stereolabs.com/docs/ros2/dds-and-network-tuning -->
       <MaxMessageSize>65500B</MaxMessageSize>
     </General>
-    <!-- Increase participant index range to not run into problems when nodes frequently restart -->
+    <!--
+    Bounds the SPDP unicast discovery ping range: Cyclone pings port
+    7400 + 250*domain + 10 + 2*i for every i up to this cap. The cap must keep
+    that range below 32768 (the kernel ephemeral-port floor), or discovery
+    pings land on other applications' UDP sockets — this killed libfranka
+    robot-state connections on the same host ("incorrect object size", every
+    ping is a wrong-size datagram). With domain 58 the previous cap of 10000
+    sprayed ports 21910-41910. 120 covers concurrent participants (indexes are
+    freed when a process dies; only simultaneous nodes consume them) and stays
+    safe up to domain 100 (32650 < 32768).
+    -->
     <Discovery>
       <ParticipantIndex>auto</ParticipantIndex>
-      <MaxAutoParticipantIndex>10000</MaxAutoParticipantIndex>
+      <MaxAutoParticipantIndex>120</MaxAutoParticipantIndex>
     </Discovery>
     <Internal>
       <!-- https://www.stereolabs.com/docs/ros2/dds-and-network-tuning -->
