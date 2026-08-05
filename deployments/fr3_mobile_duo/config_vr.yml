@@ -7,6 +7,8 @@ franka_vr:
     # The right stick drives the base on this platform, so Quest UI navigation
     # must be off (spec section 3.3).
     ui_navigation_enabled: false
+    # No data-collection service on this stack -- nothing consumes A/B review events.
+    review_events_enabled: false
 
     arms: ["left", "right"]
     arm:
