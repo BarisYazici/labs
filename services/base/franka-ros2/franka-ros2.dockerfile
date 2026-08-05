@@ -31,12 +31,17 @@ WORKDIR /workspace
 SHELL ["/bin/bash", "-c"]
 
 # Clone franka_ros2 at the pinned ref + vcs-import its blessed dependency set, then init submodules.
-# Note: "commit" mode resolves FRANKA_ROS2_VERSION (may be an abbreviated SHA) to a full 40-char
-# SHA via the GitHub API first -- GitHub's smart-HTTP upload-pack rejects abbreviated "want" SHAs
-# even though it will fetch any full, reachable (non-tip) commit SHA.
+# Note: "commit" mode needs a full 40-char SHA to fetch (GitHub's smart-HTTP upload-pack rejects
+# abbreviated "want" SHAs, even though it will fetch any full, reachable non-tip commit SHA). If
+# FRANKA_ROS2_VERSION is already a full SHA, use it as-is -- no network round trip. Only an
+# abbreviated ref falls back to resolving via the GitHub API.
 RUN mkdir -p /workspace/src && cd /workspace/src && \
     if [ "${FRANKA_ROS2_REF_KIND}" = "commit" ]; then \
-      FULL_SHA=$(python3 -c "import json,urllib.request; print(json.load(urllib.request.urlopen('https://api.github.com/repos/frankarobotics/franka_ros2/commits/${FRANKA_ROS2_VERSION}'))['sha'])") && \
+      if [[ "${FRANKA_ROS2_VERSION}" =~ ^[0-9a-f]{40}$ ]]; then \
+        FULL_SHA="${FRANKA_ROS2_VERSION}"; \
+      else \
+        FULL_SHA=$(python3 -c "import json,urllib.request; print(json.load(urllib.request.urlopen('https://api.github.com/repos/frankarobotics/franka_ros2/commits/${FRANKA_ROS2_VERSION}'))['sha'])"); \
+      fi && \
       mkdir franka_ros2 && cd franka_ros2 && \
       git init -q && \
       git remote add origin https://github.com/frankarobotics/franka_ros2.git && \
