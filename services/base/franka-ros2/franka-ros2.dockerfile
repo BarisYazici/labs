@@ -18,11 +18,17 @@ ARG FRANKA_ROS2_VERSION=v3.4.0
 ARG FRANKA_ROS2_REF_KIND=tag
 # Empty => use the libfranka pinned by franka_ros2's dependency.repos (0.20.5).
 ARG LIBFRANKA_VERSION=
+# CROSS-PLAN CONTRACT: the fr3_mobile_duo stack and the libfranka-sim Genesis scene must load
+# the SAME franka_description. dependency.repos resolves tag 2.8.1; the mobile stack overrides
+# to commit 72baf5b (jazzy branch), which has franka_spine_vertical_joint, the spine meshes, and
+# a robot_types default of fr3v2 rather than fr3v2_1. Empty (default) = leave vcs import alone,
+# so the v3.4.0 image fr3_droid consumes is byte-identical.
+ARG FRANKA_DESCRIPTION_REF=
 
 # Both RMWs installed; selected at runtime via RMW_IMPLEMENTATION.
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     ros-${ROS_DISTRIBUTION}-rmw-zenoh-cpp ros-${ROS_DISTRIBUTION}-rmw-cyclonedds-cpp \
-    python3-rosdep python3-vcstool git wget \
+    python3-rosdep python3-vcstool python3-requests git wget \
     build-essential cmake \
     && rosdep init || true \
     && apt-get clean && rm -rf /var/lib/apt/lists/*
@@ -52,6 +58,17 @@ RUN mkdir -p /workspace/src && cd /workspace/src && \
       git clone --branch ${FRANKA_ROS2_VERSION} --depth 1 https://github.com/frankarobotics/franka_ros2.git; \
     fi && \
     vcs import . < franka_ros2/dependency.repos && \
+    if [ -n "${FRANKA_DESCRIPTION_REF}" ]; then \
+      cd franka_description && \
+      if [[ "${FRANKA_DESCRIPTION_REF}" =~ ^[0-9a-f]{40}$ ]]; then \
+        DESC_FULL_SHA="${FRANKA_DESCRIPTION_REF}"; \
+      else \
+        DESC_FULL_SHA=$(python3 -c "import json,urllib.request; print(json.load(urllib.request.urlopen('https://api.github.com/repos/frankarobotics/franka_description/commits/${FRANKA_DESCRIPTION_REF}'))['sha'])"); \
+      fi && \
+      git fetch --depth 1 origin "${DESC_FULL_SHA}" && \
+      git checkout -q FETCH_HEAD && \
+      cd ..; \
+    fi && \
     if [ -n "${LIBFRANKA_VERSION}" ]; then \
       cd libfranka && git fetch --tags origin && git checkout "${LIBFRANKA_VERSION}" && cd ..; \
     fi && \
