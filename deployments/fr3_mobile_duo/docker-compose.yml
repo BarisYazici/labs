@@ -45,3 +45,21 @@ services:
       rtprio: 99
       rttime: -1
       memlock: 8428281856
+
+  franka-vr:
+    image: registry.localhost/labs/franka-vr:mobile
+    container_name: franka-vr-mobile
+    profiles: ["teleop"]
+    <<: *host-service
+    shm_size: '1gb'
+    volumes:
+      - /dev:/dev
+      - *localtime-mount
+      - *cyclonedds-mount
+      - ./config_vr.yml:/workspace/config_vr.yml
+      - ${HOME}/.android/adbkey:/root/.android/adbkey:ro
+      - ${HOME}/.android/adbkey.pub:/root/.android/adbkey.pub:ro
+    environment:
+      <<: [*common-ros-env, *common-app-env]
+      OCULUS_READER_IP: ${OCULUS_READER_IP:-}
+    cpuset: "${FR3_NON_RT_CPUSET:-}"

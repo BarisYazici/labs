@@ -27,3 +27,17 @@ docker_build(
 )
 
 dc_resource("franka-robot", labels=["actuators"])
+
+docker_build(
+    "registry.localhost/labs/franka-vr:mobile",
+    "../../services",
+    dockerfile="../../services/input/franka-vr/franka-vr.dockerfile",
+    # Short SHAs are not fetchable via `git fetch origin <sha>` (GitHub only allows
+    # fetching arbitrary commits by their full 40-char form) -- see the matching note
+    # in docker-compose.yml. Pinned full even though it currently equals jazzy's tip.
+    build_args=dict(args, FRANKA_ROS2_VERSION="73a1501d76efa2bc4bf09cb2af9c2b72c2c642da",
+                    FRANKA_ROS2_REF_KIND="commit",
+                    FRANKA_MSG_PACKAGES="franka_msgs franka_spine_msgs"),
+    target="dev",
+)
+dc_resource("franka-vr", labels=["input"])

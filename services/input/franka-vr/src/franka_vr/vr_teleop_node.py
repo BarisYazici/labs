@@ -36,12 +36,14 @@ from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
 from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy, DurabilityPolicy
 from sensor_msgs.msg import JointState
 from std_msgs.msg import Bool, Float32, String
-from geometry_msgs.msg import PoseStamped
+from geometry_msgs.msg import PoseStamped, TwistStamped
+from rcl_interfaces.msg import ParameterDescriptor, ParameterType
 from franka_msgs.msg import FrankaRobotState
 
 from droid.controllers.oculus_controller import VRPolicy
 from franka_ik import QPIKSolver, TeleopMapper, pose_to_xyz_euler, xyz_euler_to_pos_quat
 from franka_vr.ui_events import QuestUIEventRepeater
+from franka_vr.base_twist import BaseTwistMapper, gate_open, worst_stick_age_s
 
 # RT-appropriate QoS for the streaming control + state loop: a late/duplicate
 # joint sample is worse than a dropped one, so BEST_EFFORT (no retransmit /
@@ -54,6 +56,25 @@ RT_QOS = QoSProfile(
     history=HistoryPolicy.KEEP_LAST,
     depth=1,
     durability=DurabilityPolicy.VOLATILE,
+)
+
+#  Base command stream. NOT on the 1 kHz arm-target path, and the zero twist on
+#  disengage must not be the packet that gets dropped -> RELIABLE. Still depth 1 +
+#  VOLATILE: only the newest command matters.
+BASE_CMD_QOS = QoSProfile(
+    reliability=ReliabilityPolicy.RELIABLE,
+    history=HistoryPolicy.KEEP_LAST,
+    depth=1,
+    durability=DurabilityPolicy.VOLATILE,
+)
+#  controller_coordinator ~/state is latched (transient_local) at 10 Hz.
+#  BECAUSE it is latched, a dead coordinator's last message stays readable forever --
+#  which is exactly why gate_open() ages entries out (see base_twist.GATE_MAX_AGE_S).
+GATE_QOS = QoSProfile(
+    reliability=ReliabilityPolicy.RELIABLE,
+    history=HistoryPolicy.KEEP_LAST,
+    depth=1,
+    durability=DurabilityPolicy.TRANSIENT_LOCAL,
 )
 
 
@@ -97,6 +118,31 @@ class VRTeleopNode(Node):
         self.declare_parameter("arm_source_topic", "/fr3/source/vr/joint_states")
         self.declare_parameter("engaged_topic", "/fr3/source/vr/engaged")
         self.declare_parameter("ui_navigation_enabled", True)
+        # --- TMR base (fr3_mobile_duo). Disabled by default: fr3_droid's
+        # --- config_vr.yml sets none of these and must keep behaving identically.
+        self.declare_parameter("base.enabled", False)
+        self.declare_parameter("base.cmd_vel_topic", "/swerve_drive_controller/cmd_vel")
+        self.declare_parameter("base.frame_id", "base_link")
+        # [""] is the declarable empty default for a string array in rclpy; empty
+        # entries are filtered out below. No gate topic => explicitly ungated
+        # (phase-1 base-only bring-up, where no coordinator exists yet).
+        self.declare_parameter(
+            "base.gate_state_topics",
+            [""],
+            ParameterDescriptor(type=ParameterType.PARAMETER_STRING_ARRAY),
+        )
+        self.declare_parameter("base.deadzone", 0.3)
+        self.declare_parameter("base.max_vx", 0.3)
+        self.declare_parameter("base.max_vy", 0.3)
+        self.declare_parameter("base.max_wz", 0.5)
+        self.declare_parameter("base.accel_limit_linear", 0.5)
+        self.declare_parameter("base.accel_limit_angular", 1.0)
+        self.declare_parameter("base.input_timeout_s", 0.3)
+
+        # A/B "save/discard" review events exist for the data-collection workflow.
+        # fr3_droid keeps them (default True); fr3_mobile_duo has no recording
+        # pipeline, so publishing them there would be dead traffic.
+        self.declare_parameter("review_events_enabled", True)
         ns = self.get_parameter("namespace").value
         self._ns = ns
         self._hz = float(self.get_parameter("control_hz").value)
@@ -158,6 +204,44 @@ class VRTeleopNode(Node):
         self._ui_events = QuestUIEventRepeater()
         self._last_success_button = False
         self._last_failure_button = False
+        self._review_events_enabled = bool(self.get_parameter("review_events_enabled").value)
+        self._gate_lock = threading.Lock()
+        self._base_gate_states = {}
+        self._base = None
+        if bool(self.get_parameter("base.enabled").value):
+            self._base = BaseTwistMapper(
+                deadzone=float(self.get_parameter("base.deadzone").value),
+                max_vx=float(self.get_parameter("base.max_vx").value),
+                max_vy=float(self.get_parameter("base.max_vy").value),
+                max_wz=float(self.get_parameter("base.max_wz").value),
+                accel_limit_linear=float(self.get_parameter("base.accel_limit_linear").value),
+                accel_limit_angular=float(self.get_parameter("base.accel_limit_angular").value),
+                input_timeout_s=float(self.get_parameter("base.input_timeout_s").value),
+            )
+            self._base_frame_id = str(self.get_parameter("base.frame_id").value)
+            self._pub_base = self.create_publisher(
+                TwistStamped,
+                str(self.get_parameter("base.cmd_vel_topic").value),
+                BASE_CMD_QOS,
+            )
+            gate_topics = [
+                t for t in self.get_parameter("base.gate_state_topics").value if t
+            ]
+            for topic in gate_topics:
+                # (state_string, monotonic receipt time). -inf => never received, which
+                # gate_open() treats as closed.
+                self._base_gate_states[topic] = ("UNKNOWN", float("-inf"))
+                self.create_subscription(
+                    String,
+                    topic,
+                    lambda msg, t=topic: self._on_gate_state(t, msg),
+                    GATE_QOS,
+                    callback_group=self._io_cbg,
+                )
+            self.get_logger().info(
+                "base module enabled: cmd_vel=%s gate=%s"
+                % (self.get_parameter("base.cmd_vel_topic").value, gate_topics or "NONE (ungated)")
+            )
         self.create_timer(1.0 / self._hz, self._on_tick, callback_group=self._tick_cbg)
 
     def _on_state(self, msg: FrankaRobotState):
@@ -182,8 +266,10 @@ class VRTeleopNode(Node):
                 self._gripper_pct = float(msg.position[0])
 
     def _on_tick(self):
-        # Read grip state ONCE per tick, reused below to avoid a second get_info() call.
-        vr_info = self._vr.get_info()
+        now = time.monotonic()
+        vr_infos = self._collect_vr_infos()
+        vr_info = vr_infos[0]
+        self._tick_base(vr_infos, now)
         movement_enabled = vr_info["movement_enabled"]
         # Publish every control tick, including before robot feedback is ready,
         # so the mux can safely require a fresh disengaged state before selecting VR.
@@ -235,6 +321,52 @@ class VRTeleopNode(Node):
         self._pub_cart_action.publish(pose)
 
         self._pub_grip.publish(Float32(data=float(out["gripper_width_pct"])))
+
+    def _on_gate_state(self, topic, msg):
+        with self._gate_lock:
+            self._base_gate_states[topic] = (msg.data, time.monotonic())
+
+    def _base_gate_ok(self, now):
+        """True when the WHOLE stack is in the operating/teleop state.
+
+        Delegates to the unit-tested franka_vr.base_twist.gate_open: EVERY configured
+        coordinator must report FOLLOWING and its message must be fresher than
+        GATE_MAX_AGE_S (the topic is TRANSIENT_LOCAL, so a dead coordinator's last
+        FOLLOWING would otherwise keep the base drivable forever). No configured gate
+        topic => explicitly ungated, which is only used for phase-1 base-only bring-up.
+        """
+        with self._gate_lock:
+            entries = list(self._base_gate_states.values())
+        return gate_open(entries, now)
+
+    def _collect_vr_infos(self):
+        """One get_info() per Quest reader thread feeding this process.
+
+        Task 15 replaces the body with one entry per arm pipeline; the base and lift
+        watchdogs then take the WORST age across all of them.
+        """
+        return [self._vr.get_info()]
+
+    def _tick_base(self, vr_infos, now):
+        if self._base is None:
+            return
+        primary = vr_infos[0]
+        twist = self._base.update(
+            primary.get("rightJS"),
+            primary.get("leftJS"),
+            self._base_gate_ok(now),
+            worst_stick_age_s(vr_infos, now),
+            now,
+        )
+        msg = TwistStamped()
+        # SwerveDriveController computes staleness as (now - header.stamp) against
+        # cmd_vel_timeout; an unset stamp reads as infinitely stale.
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.header.frame_id = self._base_frame_id
+        msg.twist.linear.x = twist.vx
+        msg.twist.linear.y = twist.vy
+        msg.twist.angular.z = twist.wz
+        self._pub_base.publish(msg)
 
     def _publish_ui_events(self, vr_info):
         # get_info() supplies neutral joystick defaults when Quest input is missing.

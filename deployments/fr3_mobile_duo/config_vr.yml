@@ -1,0 +1,33 @@
+# fr3_mobile_duo franka_vr parameters.
+# Phase 1 (base only): the base module is on; the arm pipeline is inert because
+# no franka_robot_state_broadcaster runs in the base-only robot config, so the
+# node never reaches its arm branch. Task 15 replaces the single-arm keys below
+# with the dual-arm `arms:` form.
+franka_vr:
+  ros__parameters:
+    namespace: left
+    control_hz: 15.0
+    arm_source_topic: /left/source/vr/joint_states
+    engaged_topic: /left/source/vr/engaged
+    stock_mapping: false
+    gripper_invert: true
+    # The right stick drives the base on this platform, so Quest UI navigation
+    # must be off (spec section 3.3).
+    ui_navigation_enabled: false
+    # No data-collection service on this stack -- nothing consumes A/B review events.
+    review_events_enabled: false
+
+    base:
+      enabled: true
+      cmd_vel_topic: /swerve_drive_controller/cmd_vel
+      frame_id: base_link
+      # Phase 1 has no controller-coordinator; leave empty to run ungated.
+      # Task 17 fills this with the two coordinator state topics.
+      gate_state_topics: [""]
+      deadzone: 0.3
+      max_vx: 0.3
+      max_vy: 0.3
+      max_wz: 0.5
+      accel_limit_linear: 0.5
+      accel_limit_angular: 1.0
+      input_timeout_s: 0.3

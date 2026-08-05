@@ -13,6 +13,11 @@ FROM ros:jazzy-ros-base AS deps
 COPY --from=uv /uv /usr/local/bin/uv
 ENV PYTHONUNBUFFERED=1
 ARG FRANKA_ROS2_VERSION=v3.4.0
+# "tag" (branch/tag name) or "commit" (raw SHA). Default keeps the v3.4.0 build identical.
+ARG FRANKA_ROS2_REF_KIND=tag
+# Message packages to build from franka_ros2. The mobile image adds franka_spine_msgs
+# for the MoveAbsolute lift action.
+ARG FRANKA_MSG_PACKAGES="franka_msgs"
 
 # Both RMWs installed; selected at runtime via RMW_IMPLEMENTATION (compose env).
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
@@ -32,10 +37,18 @@ WORKDIR /workspace
 SHELL ["/bin/bash", "-c"]
 
 # Build only franka_msgs (for FrankaRobotState) from the labs franka_ros2 version.
-RUN git clone --depth 1 -b ${FRANKA_ROS2_VERSION} \
-    https://github.com/frankarobotics/franka_ros2.git /workspace/franka_ros2_src && \
+RUN if [ "${FRANKA_ROS2_REF_KIND}" = "commit" ]; then \
+      mkdir -p /workspace/franka_ros2_src && cd /workspace/franka_ros2_src && \
+      git init -q && \
+      git remote add origin https://github.com/frankarobotics/franka_ros2.git && \
+      git fetch --depth 1 origin "${FRANKA_ROS2_VERSION}" && \
+      git checkout -q FETCH_HEAD; \
+    else \
+      git clone --depth 1 -b ${FRANKA_ROS2_VERSION} \
+        https://github.com/frankarobotics/franka_ros2.git /workspace/franka_ros2_src; \
+    fi && \
     source /opt/ros/jazzy/setup.bash && \
-    cd /workspace/franka_ros2_src && colcon build --packages-select franka_msgs
+    cd /workspace/franka_ros2_src && colcon build --packages-up-to ${FRANKA_MSG_PACKAGES}
 
 ####################################################################################################
 FROM deps AS dev

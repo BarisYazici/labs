@@ -1,5 +1,6 @@
 from pathlib import Path
 import sys
+import ast
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "src"))
 
@@ -169,3 +170,67 @@ def test_a_stale_reader_zeroes_the_twist_through_the_mapper():
     _settled(m, (0.0, 1.0), (0.0, 0.0))
     age = worst_stick_age_s([_info(stamp=99.0)], now=100.0)   # 1.0 s
     assert m.update((0.0, 1.0), (0.0, 0.0), True, age, 200.0) == BaseTwist(0.0, 0.0, 0.0)
+
+
+_NODE = Path(__file__).parents[1] / "src" / "franka_vr" / "vr_teleop_node.py"
+_VRPOLICY = (
+    Path(__file__).parents[1]
+    / "src" / "third_party" / "droid" / "droid" / "controllers" / "oculus_controller.py"
+)
+
+
+def test_vrpolicy_get_info_exposes_both_thumbsticks():
+    tree = ast.parse(_VRPOLICY.read_text())
+    get_info = next(
+        n for n in ast.walk(tree)
+        if isinstance(n, ast.FunctionDef) and n.name == "get_info"
+    )
+    keys = {
+        c.value for n in ast.walk(get_info) if isinstance(n, ast.Dict)
+        for c in n.keys if isinstance(c, ast.Constant)
+    }
+    assert {"rightJS", "leftJS", "movement_enabled", "controller_on"} <= keys
+
+
+def test_node_publishes_a_stamped_twist_for_the_base():
+    source = _NODE.read_text()
+    assert "TwistStamped" in source
+    assert "base.cmd_vel_topic" in source
+    # The SwerveDriveController judges staleness from header.stamp; an unset stamp
+    # reads as infinitely stale and the base would never move.
+    assert "msg.header.stamp = self.get_clock().now().to_msg()" in source
+
+
+def test_base_module_defaults_to_disabled_so_fr3_droid_is_unaffected():
+    source = _NODE.read_text()
+    assert 'self.declare_parameter("base.enabled", False)' in source
+
+
+def test_base_twist_is_published_before_the_robot_state_guard():
+    """Phase 1 has no arm state at all -- the base must still drive."""
+    source = _NODE.read_text()
+    assert source.index("self._tick_base(") < source.index("if not self._have_state:")
+
+
+def test_base_gate_uses_the_tested_all_of_them_helper_not_an_inline_any():
+    """SAFETY: one faulted arm must close the gate (see gate_open's all())."""
+    source = _NODE.read_text()
+    assert "gate_open(" in source
+    assert "any(state ==" not in source
+
+
+def test_gate_state_is_stored_with_a_receipt_time():
+    """SAFETY: ~/state is TRANSIENT_LOCAL, so entries must age out."""
+    source = _NODE.read_text()
+    assert "(msg.data, time.monotonic())" in source
+
+
+def test_stick_staleness_is_measured_not_synthesised():
+    source = _NODE.read_text()
+    assert "worst_stick_age_s(" in source
+    assert "1e9" not in source          # no boolean-to-huge-age fake
+
+
+def test_review_events_can_be_disabled_independently():
+    source = _NODE.read_text()
+    assert 'self.declare_parameter("review_events_enabled", True)' in source

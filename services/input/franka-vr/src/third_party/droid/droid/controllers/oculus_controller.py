@@ -91,6 +91,7 @@ class VRPolicy:
             "movement_enabled": False,
             "controller_on": True,
         }
+        self._last_read_monotonic = 0.0
         self.update_sensor = True
         self.reset_origin = True
         self.robot_origin = None
@@ -130,6 +131,7 @@ class VRPolicy:
             self._state["buttons"] = buttons
             self._state["movement_enabled"] = buttons[self.controller_id.upper() + "G"]
             self._state["controller_on"] = True
+            self._last_read_monotonic = time.monotonic()
             last_read_time = time.time()
 
             # Update Definition Of "Forward" #
@@ -247,25 +249,41 @@ class VRPolicy:
         else:
             return action
 
-    def get_info(self):
-        # OculusReader can omit joystick data in individual frames (for example
-        # while a controller reacquires tracking). Keep the teleop caller's input
-        # contract stable with a neutral, finite right-stick value.
-        buttons = self._state.get("buttons", {})
-        right_js = buttons.get("rightJS", (0.0, 0.0))
-        try:
-            right_js = (float(right_js[0]), float(right_js[1]))
-        except (IndexError, TypeError, ValueError):
-            right_js = (0.0, 0.0)
-        if not np.isfinite(right_js).all():
-            right_js = (0.0, 0.0)
+    @staticmethod
+    def _sanitized_stick(buttons, key):
+        """A finite (x, y) thumbstick tuple; neutral (0.0, 0.0) on any bad frame.
 
+        OculusReader can omit joystick data in individual frames (for example while
+        a controller reacquires tracking). Keeping the neutral default here means a
+        dropped frame always reads as "centred", never as motion.
+        """
+        js = buttons.get(key, (0.0, 0.0))
+        try:
+            js = (float(js[0]), float(js[1]))
+        except (IndexError, TypeError, ValueError):
+            return (0.0, 0.0)
+        if not np.isfinite(js).all():
+            return (0.0, 0.0)
+        return js
+
+    def get_info(self):
+        buttons = self._state.get("buttons", {})
         return {
             "success": bool(buttons.get("A" if self.controller_id == 'r' else "X", False)),
             "failure": bool(buttons.get("B" if self.controller_id == 'r' else "Y", False)),
-            "rightJS": right_js,
+            # rightJS is hand-INDEPENDENT on purpose: the Quest reports both sticks
+            # in one buttons dict, so a single VRPolicy instance can serve the UI
+            # (right stick) and, on the mobile stack, the base (right stick) and the
+            # spine lift (left stick).
+            "rightJS": self._sanitized_stick(buttons, "rightJS"),
+            "leftJS": self._sanitized_stick(buttons, "leftJS"),
             "movement_enabled": bool(self._state.get("movement_enabled", False)),
             "controller_on": bool(self._state.get("controller_on", False)),
+            # time.monotonic() of this reader thread's last successful Quest read.
+            # The base and lift modules watchdog on the AGE of this, not on the
+            # controller_on boolean alone -- a reader that silently wedges keeps
+            # controller_on True for num_wait_sec while publishing nothing new.
+            "stamp": float(self._last_read_monotonic),
         }
 
     def forward(self, obs_dict, include_info=False):
