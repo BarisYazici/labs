@@ -1,0 +1,7 @@
+# Left Robotiq 2F-85 over its own FTDI adapter. The namespace makes the client
+# subscribe to /left/follower/gripper/gripper_client/target_gripper_width_percent,
+# which is exactly config_control_source_mux_left.yml's gripper_output_topic.
+# Find the port with: ls /dev/serial/by-id/
+LEFT:
+  com_port: '/dev/serial/by-id/usb-FTDI_USB_TO_RS-485_CHANGE_ME_LEFT-if00-port0'
+  namespace: 'left/follower/gripper'

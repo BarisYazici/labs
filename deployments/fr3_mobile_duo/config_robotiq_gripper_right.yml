@@ -1,0 +1,5 @@
+# Right Robotiq 2F-85 over its own FTDI adapter. See the left config for the
+# topic-matching rationale.
+RIGHT:
+  com_port: '/dev/serial/by-id/usb-FTDI_USB_TO_RS-485_CHANGE_ME_RIGHT-if00-port0'
+  namespace: 'right/follower/gripper'

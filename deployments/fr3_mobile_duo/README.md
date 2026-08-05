@@ -38,6 +38,18 @@ task mobile-duo:engage       # arms -> FOLLOWING, muxes -> vr
 task mobile-duo:fault-reset  # after a spine fault or an arm FAULT_HOLD
 ```
 
+To stand down without tearing the stack down:
+
+```bash
+docker exec -i franka-robot-mobile bash -lc \
+  'source /opt/ros/jazzy/setup.bash && source /workspace/src/install/setup.bash && \
+   for a in left right; do ros2 param set /$a/control_source_mux active_source idle; \
+                           ros2 service call /$a/controller_coordinator/stop std_srvs/srv/Trigger {}; done'
+```
+
+Both muxes keep streaming measured HOLD, so the follower controllers never see a stale
+target — the arms hold position instead of faulting.
+
 > **Never run `fr3_droid` at the same time.** Both stacks are `network_mode: host`. They use
 > different `ROS_DOMAIN_ID`s (58 vs 59) so the ROS graphs stay separate, but they would compete for
 > the same Quest adb stream, the same Robotiq serial devices and the same RT cores. Container names

@@ -58,3 +58,12 @@ docker_build(
     build_args=args, target="dev",
 )
 dc_resource("controller-coordinator", labels=["actuators"])
+
+docker_build(
+    "registry.localhost/labs/robotiq-gripper:latest",
+    "../../services/actuators/robotiq-gripper",
+    dockerfile="../../services/actuators/robotiq-gripper/robotiq-gripper.dockerfile",
+    build_args=args, target="dev",
+)
+dc_resource("robotiq-gripper-left", labels=["actuators"])
+dc_resource("robotiq-gripper-right", labels=["actuators"])

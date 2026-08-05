@@ -18,6 +18,7 @@ tasks:
       - COMPOSE_PROFILES=mobile docker compose -f ../../services/input/franka-vr/docker-compose.yml build franka-vr-mobile
       - docker compose -f ../../services/actuators/control-source-mux/docker-compose.yml build control-source-mux
       - docker compose -f ../../services/actuators/controller-coordinator/docker-compose.yml build controller-coordinator
+      - docker compose -f ../../services/actuators/robotiq-gripper/docker-compose.yml build robotiq-gripper
 
   _preflight:
     internal: true
@@ -61,3 +62,8 @@ tasks:
         msg: "SERVICE is required"
     cmds:
       - docker compose exec {{.SERVICE}} bash
+
+  engage:
+    desc: "Drive both arms to FOLLOWING and select the VR source on both muxes"
+    cmds:
+      - bash scripts/engage.sh

@@ -109,3 +109,31 @@ services:
     # Keep the coordinator's ListControllers probes OFF the RT cores -- the
     # priority-98 control thread starves them (ARCHITECTURE.md section 9.5/2.6).
     cpuset: "${FR3_NON_RT_CPUSET:-}"
+
+  robotiq-gripper-left:
+    image: registry.localhost/labs/robotiq-gripper:latest
+    container_name: robotiq-gripper-left
+    profiles: ["robot"]
+    <<: *host-service
+    volumes:
+      - /dev:/dev
+      - *cyclonedds-mount
+      - ./config_robotiq_gripper_left.yml:/workspace/config_robotiq_gripper.yml
+    environment:
+      <<: [*common-ros-env, *common-app-env]
+      FAKE_HARDWARE: ${FAKE_GRIPPERS:-false}
+    cpuset: "${FR3_NON_RT_CPUSET:-}"
+
+  robotiq-gripper-right:
+    image: registry.localhost/labs/robotiq-gripper:latest
+    container_name: robotiq-gripper-right
+    profiles: ["robot"]
+    <<: *host-service
+    volumes:
+      - /dev:/dev
+      - *cyclonedds-mount
+      - ./config_robotiq_gripper_right.yml:/workspace/config_robotiq_gripper.yml
+    environment:
+      <<: [*common-ros-env, *common-app-env]
+      FAKE_HARDWARE: ${FAKE_GRIPPERS:-false}
+    cpuset: "${FR3_NON_RT_CPUSET:-}"
