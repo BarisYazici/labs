@@ -326,25 +326,23 @@ def _launch_setup(context) -> list[LaunchDescriptionEntity]:
         ),
     ]
 
-    #  franka_hardware's parameter service server, one per arm, in that arm's ROS
-    #  namespace -- the same layout franka.launch.py produces for the single-arm
-    #  stack, so the service name below matches follower.launch.py's.
-    for key, prefix in zip(ARM_KEYS, ARM_PREFIXES):
-        if not (_section(config, key).get('controller_names') or []):
-            continue
-        entities.append(
-            Node(
-                package='franka_hardware',
-                executable='franka_param_service_server',
-                name='service_server',
-                namespace=prefix,
-                parameters=[{'robot_description': robot_description,
-                             'arm_id': str(_section(config, key).get('arm_id')
-                                           or DEFAULT_ARM_ROBOT_TYPE),
-                             'arm_prefix': prefix + '_'}],
-                output='screen',
-            )
-        )
+    #  NOTE: franka_hardware does NOT ship a standalone `franka_param_service_server`
+    #  executable -- FrankaParamServiceServer has no main() and its constructor takes
+    #  the live `std::shared_ptr<Robot>` owned by FrankaHardwareInterface, so it
+    #  cannot be instantiated out-of-process. FrankaHardwareInterface::on_configure
+    #  already spins one up internally per arm hardware component, namespaced from
+    #  the same `prefix` ros2_control param this launch file passes via
+    #  robot_prefixes_list (franka_hardware_interface.cpp:392,411) -- exactly the
+    #  "one per arm, in that arm's ROS namespace" layout the removed comment here
+    #  described, just created a layer lower than this launch file. A prior version
+    #  of this file additionally tried to launch it as a separate
+    #  `Node(package='franka_hardware', executable='franka_param_service_server')`
+    #  per arm; that executable does not exist in the built image
+    #  ("libexec directory ... does not exist"), which restart-looped
+    #  franka-robot-mobile as soon as an arm config had any controller_names
+    #  (Task 13 bring-up). Fixed by deleting the redundant/broken spawn -- the
+    #  internal one already covers it, matching follower.launch.py's single-arm
+    #  behavior (which never spawns this node either).
 
     #  Arm the FCI collision reflex before any controller is activated. Same request
     #  and same values as follower.launch.py:245-277.
