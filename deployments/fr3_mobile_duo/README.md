@@ -64,3 +64,12 @@ architectural summary lives in `docs/ARCHITECTURE.md` §2.8.
 | `/right_joint_follower_controller/state` | `std_msgs/String` | `right_joint_follower_controller` (active only) | diagnostics |
 | `/left/follower/vr/joint_states` | `sensor_msgs/JointState` | Task 16 control-source mux | `left_joint_follower_controller` hardware target |
 | `/right/follower/vr/joint_states` | `sensor_msgs/JointState` | Task 16 control-source mux | `right_joint_follower_controller` hardware target |
+
+## Known limitations (robot-day)
+
+- **Collision thresholds are unverified in sim.** `libfranka-sim`'s `SetCollisionBehavior` handler
+  (`franka_sim_server.py` ~688-712) parses and ACKs the per-arm `SetFullCollisionBehavior` call
+  the launch file makes at bring-up, but does not enforce the thresholds against anything in the
+  physics step — the sim will accept and report success for any values without actually reacting
+  to a simulated collision. Collision-threshold behavior (FCI reflex stops, error codes) remains
+  unverified until tested on real hardware.

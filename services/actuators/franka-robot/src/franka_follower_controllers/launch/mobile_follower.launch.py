@@ -329,10 +329,15 @@ def _launch_setup(context) -> list[LaunchDescriptionEntity]:
     #  NOTE: franka_hardware does NOT ship a standalone `franka_param_service_server`
     #  executable -- FrankaParamServiceServer has no main() and its constructor takes
     #  the live `std::shared_ptr<Robot>` owned by FrankaHardwareInterface, so it
-    #  cannot be instantiated out-of-process. FrankaHardwareInterface::on_configure
-    #  already spins one up internally per arm hardware component, namespaced from
-    #  the same `prefix` ros2_control param this launch file passes via
-    #  robot_prefixes_list (franka_hardware_interface.cpp:392,411) -- exactly the
+    #  cannot be instantiated out-of-process. FrankaHardwareInterface::on_init()
+    #  already spins one up internally per arm hardware component (in the
+    #  try/catch that reads the "prefix" hardware_parameter, immediately followed
+    #  by the FrankaParamServiceServer construction -- re-verified against the
+    #  currently pinned v3.4.0 image at lines 392/411; franka_ros2.dockerfile
+    #  re-clones the tag fresh on every build, so treat exact line numbers as
+    #  approximate and re-grep franka_hardware_interface.cpp if this ever needs
+    #  re-checking), namespaced from the same `prefix` ros2_control param this
+    #  launch file passes via robot_prefixes_list -- exactly the
     #  "one per arm, in that arm's ROS namespace" layout the removed comment here
     #  described, just created a layer lower than this launch file. A prior version
     #  of this file additionally tried to launch it as a separate
