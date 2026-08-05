@@ -70,6 +70,24 @@ def apply_base_rotation(action7, rot_t):
     return action
 
 
+def tick_all_arms(arms, node, log_error):
+    """Tick every arm pipeline, isolating one arm's exception from the rest.
+
+    Without this, an unhandled exception from one arm's ``tick()`` would propagate
+    out of the 15 Hz timer callback and skip every LATER arm's tick for that cycle
+    too -- a left-pipeline fault would starve the right pipeline. ``log_error`` is a
+    ``(message: str) -> None`` callable so this stays rclpy-free and unit testable;
+    the caller (VRTeleopNode) supplies the throttled ``get_logger().error`` binding.
+    """
+    for arm in arms:
+        try:
+            arm.tick(node)
+        except Exception:
+            log_error(
+                f"arm '{arm.cfg.key}' tick() raised, skipping this cycle for that arm only"
+            )
+
+
 @dataclass(frozen=True)
 class ArmPipelineConfig:
     """Everything one arm pipeline needs, fully resolved and validated."""

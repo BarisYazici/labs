@@ -49,6 +49,7 @@ from franka_vr.arm_pipeline import (
     base_rotation_matrix,
     legacy_arm_config,
     resolve_rmat_reorder,
+    tick_all_arms,
 )
 from franka_vr.ui_events import QuestUIEventRepeater
 from franka_vr.base_twist import BaseTwistMapper, gate_open, worst_stick_age_s
@@ -324,13 +325,15 @@ class VRTeleopNode(Node):
         # ONE OculusReader for the whole process: the Quest is a single adb
         # logcat stream and two readers would fight over the device.
         #
-        # ORDER MATTERS AND MUST MATCH PRODUCTION: today's node constructs VRPolicy
-        # (and with it the reader / the adb link) FIRST, and only then calls
-        # disable_quest_proximity(...) -- ARCHITECTURE.md section 9.10 documents it as
-        # running "right after VRPolicy opens the adb link", because the proximity
-        # setting is pushed over that already-open adb connection. Disabling first
-        # would have no connection to push through. Keep this order; inverting it is a
-        # silent behavioural regression for fr3_droid.
+        # ORDER MATTERS AND MUST MATCH PRODUCTION: what has to exist FIRST is the
+        # underlying OculusReader / adb link itself (previously opened as a side
+        # effect of constructing VRPolicy; now opened directly by
+        # _make_oculus_reader()) -- only THEN can disable_quest_proximity(...) run.
+        # ARCHITECTURE.md section 9.10 documents it as running "right after VRPolicy
+        # opens the adb link", because the proximity setting is pushed over that
+        # already-open adb connection. Disabling first would have no connection to
+        # push through. Keep this order; inverting it is a silent behavioural
+        # regression for fr3_droid.
         self._reader = _make_oculus_reader()
         disable_quest_proximity(self.get_logger())
 
@@ -428,8 +431,12 @@ class VRTeleopNode(Node):
             self._publish_ui_events(vr_info)
         elif self._review_events_enabled:
             self._publish_review_event(vr_info)
-        for arm in self._arms:
-            arm.tick(self)
+        # Exception isolation lives in franka_vr.arm_pipeline.tick_all_arms (ROS-free,
+        # unit tested); throttled so a persistent per-arm fault can't flood the log.
+        tick_all_arms(
+            self._arms, self,
+            lambda msg: self.get_logger().error(msg, throttle_duration_sec=5.0),
+        )
 
     def _declare_arm(self, key):
         """Declare and read one arm.<key>.* parameter block."""

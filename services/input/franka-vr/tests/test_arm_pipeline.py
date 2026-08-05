@@ -12,6 +12,7 @@ from franka_vr.arm_pipeline import (  # noqa: E402
     base_rotation_matrix,
     legacy_arm_config,
     resolve_rmat_reorder,
+    tick_all_arms,
 )
 
 
@@ -150,3 +151,36 @@ def test_legacy_config_reproduces_the_exact_fr3_droid_topic_set():
     assert cfg.rmat_reorder == (-3, -1, 2, 4)
     assert cfg.base_rotation_rpy == (0.0, 0.0, 0.0)
     assert (cfg.pos_action_gain, cfg.rot_action_gain, cfg.gripper_action_gain) == (5.0, 2.0, 3.0)
+
+
+class _FakeArm:
+    """Duck-types the ._ArmPipeline surface tick_all_arms needs: .cfg.key + .tick()."""
+
+    def __init__(self, key, raises=False):
+        self.cfg = _cfg(key=key)
+        self.raises = raises
+        self.ticks = 0
+
+    def tick(self, node):
+        self.ticks += 1
+        if self.raises:
+            raise RuntimeError(f"{self.cfg.key} arm blew up")
+
+
+def test_tick_all_arms_isolates_one_arms_exception_from_the_rest():
+    """A left-pipeline fault must not starve the right pipeline's tick.
+
+    Without exception isolation, an unhandled exception from the first arm's
+    tick() would propagate out of tick_all_arms and the second arm's tick()
+    would never run for that cycle.
+    """
+    left = _FakeArm("left", raises=True)
+    right = _FakeArm("right", raises=False)
+    errors = []
+
+    tick_all_arms([left, right], node=object(), log_error=errors.append)
+
+    assert left.ticks == 1
+    assert right.ticks == 1                 # still called despite left's exception
+    assert len(errors) == 1
+    assert "left" in errors[0]              # the failing arm's key is identifiable

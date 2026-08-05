@@ -210,13 +210,14 @@ def test_base_and_lift_run_before_any_arm_can_short_circuit_the_tick():
     """Phase 1 has no arm state at all -- the base must still drive.
 
     After the multi-arm refactor the per-arm `have_state` guard lives inside
-    _ArmPipeline.tick(), so assert the ORDER inside _on_tick instead of grepping for
-    the old node-level guard string.
+    _ArmPipeline.tick(), and the arm-ticking loop itself lives in
+    franka_vr.arm_pipeline.tick_all_arms, so assert the ORDER inside _on_tick
+    instead of grepping for the old node-level guard string.
     """
     source = _NODE.read_text()
     body = source[source.index("def _on_tick(self):"):]
     body = body[: body.index("\n    def ", 1)] if "\n    def " in body[1:] else body
-    assert body.index("self._tick_base(") < body.index("for arm in self._arms:")
+    assert body.index("self._tick_base(") < body.index("tick_all_arms(")
     assert "if not self._have_state:" not in source     # the node-level guard is gone
 
 
