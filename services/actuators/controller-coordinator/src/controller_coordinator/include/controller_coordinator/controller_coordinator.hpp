@@ -114,6 +114,12 @@ class FrankaControllerCoordinator : public rclcpp::Node {
   std::string ready_controller_name_;
   std::string operating_controller_name_;
   std::string controller_manager_namespace_;
+  //  Explicit topic for the operating controller's ~/state. Empty (default) ->
+  //  derived as <node namespace>/<operating_controller>/state, which is right when
+  //  each arm has its own namespaced controller manager (fr3_droid, example_station).
+  //  fr3_mobile_duo runs ONE root-namespace controller manager whose controllers are
+  //  named left_/right_..., so it sets this explicitly.
+  std::string controller_state_topic_;
   double monitor_rate_hz_;
   std::chrono::milliseconds service_timeout_;
 

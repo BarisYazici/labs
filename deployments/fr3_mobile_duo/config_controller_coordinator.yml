@@ -1,0 +1,23 @@
+# fr3_mobile_duo: ONE controller manager at the root namespace serves both arms,
+# so every controller name carries a left_/right_ prefix and both coordinators
+# talk to /controller_manager. The coordinator NODES keep their per-arm namespaces
+# so their own ~/state stays /left|right/controller_coordinator/state -- which is
+# what franka_vr's base and lift modules gate on.
+#
+# There is deliberately NO BASE entry: swerve_drive_controller is spawned active
+# and stays active. It has no ready/operating duality to switch between; its safety
+# comes from the franka_vr gate, the publisher watchdog, and the controller's own
+# cmd_vel_timeout + SpeedLimiter.
+LEFT:
+  namespace: "left"
+  ready_controller: "left_safe_gravity_compensation_controller"
+  operating_controller: "left_joint_follower_controller"
+  controller_manager_namespace: "/controller_manager"
+  controller_state_topic: "/left_joint_follower_controller/state"
+
+RIGHT:
+  namespace: "right"
+  ready_controller: "right_safe_gravity_compensation_controller"
+  operating_controller: "right_joint_follower_controller"
+  controller_manager_namespace: "/controller_manager"
+  controller_state_topic: "/right_joint_follower_controller/state"

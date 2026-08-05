@@ -17,6 +17,7 @@ tasks:
       - COMPOSE_PROFILES=mobile docker compose -f ../../services/actuators/franka-robot/docker-compose.yml build franka-robot-mobile
       - COMPOSE_PROFILES=mobile docker compose -f ../../services/input/franka-vr/docker-compose.yml build franka-vr-mobile
       - docker compose -f ../../services/actuators/control-source-mux/docker-compose.yml build control-source-mux
+      - docker compose -f ../../services/actuators/controller-coordinator/docker-compose.yml build controller-coordinator
 
   _preflight:
     internal: true

@@ -50,3 +50,11 @@ docker_build(
 )
 dc_resource("control-source-mux-left", labels=["actuators"])
 dc_resource("control-source-mux-right", labels=["actuators"])
+
+docker_build(
+    "registry.localhost/labs/controller-coordinator:latest",
+    "../../services/actuators/controller-coordinator",
+    dockerfile="../../services/actuators/controller-coordinator/controller-coordinator.dockerfile",
+    build_args=args, target="dev",
+)
+dc_resource("controller-coordinator", labels=["actuators"])

@@ -80,12 +80,14 @@ void FrankaControllerCoordinator::declare_parameters() {
   this->declare_parameter("ready_controller", "ready_controller");
   this->declare_parameter("operating_controller", "operating_controller");
   this->declare_parameter("controller_manager_namespace", "/controller_manager");
+  this->declare_parameter("controller_state_topic", "");
   this->declare_parameter("monitor_rate_hz", 10.0);
   this->declare_parameter("service_timeout_ms", 5000);
 
   ready_controller_name_ = this->get_parameter("ready_controller").as_string();
   operating_controller_name_ = this->get_parameter("operating_controller").as_string();
   controller_manager_namespace_ = this->get_parameter("controller_manager_namespace").as_string();
+  controller_state_topic_ = this->get_parameter("controller_state_topic").as_string();
   monitor_rate_hz_ = this->get_parameter("monitor_rate_hz").as_double();
   service_timeout_ = std::chrono::milliseconds(this->get_parameter("service_timeout_ms").as_int());
 
@@ -136,9 +138,12 @@ void FrankaControllerCoordinator::initialize_service_servers() {
 }
 
 void FrankaControllerCoordinator::initialize_controller_state_subscriber() {
-  std::string ns = this->get_namespace();
-  std::string controller_state_topic =
-      (ns == "/" ? "" : ns) + "/" + operating_controller_name_ + "/state";
+  std::string controller_state_topic = controller_state_topic_;
+  if (controller_state_topic.empty()) {
+    std::string ns = this->get_namespace();
+    controller_state_topic =
+        (ns == "/" ? "" : ns) + "/" + operating_controller_name_ + "/state";
+  }
 
   auto qos = rclcpp::QoS(rclcpp::KeepLast(1)).transient_local();
   controller_state_subscriber_ = this->create_subscription<std_msgs::msg::String>(

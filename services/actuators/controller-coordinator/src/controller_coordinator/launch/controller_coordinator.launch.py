@@ -48,9 +48,16 @@ def generate_robot_nodes(context):
                     {
                         "ready_controller": config["ready_controller"],
                         "operating_controller": config["operating_controller"],
-                        "controller_manager_namespace": f"{coordinator_namespace}/controller_manager",
-                        "monitor_rate_hz": 10.0,
-                        "service_timeout_ms": 5000,
+                        # Default: this arm has its own namespaced controller manager.
+                        # Override when one root CM serves every arm (fr3_mobile_duo).
+                        "controller_manager_namespace": config.get(
+                            "controller_manager_namespace",
+                            f"{coordinator_namespace}/controller_manager",
+                        ),
+                        # Default "" -> the node derives <ns>/<operating>/state.
+                        "controller_state_topic": config.get("controller_state_topic", ""),
+                        "monitor_rate_hz": float(config.get("monitor_rate_hz", 10.0)),
+                        "service_timeout_ms": int(config.get("service_timeout_ms", 5000)),
                     }
                 ],
                 output="screen",

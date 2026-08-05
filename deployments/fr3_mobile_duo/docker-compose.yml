@@ -93,3 +93,19 @@ services:
       <<: [*common-ros-env, *common-app-env]
       MUX_NAMESPACE: /right
     cpuset: "${FR3_NON_RT_CPUSET:-}"
+
+  controller-coordinator:
+    image: registry.localhost/labs/controller-coordinator:latest
+    container_name: controller-coordinator-mobile
+    profiles: ["robot"]
+    <<: *host-service
+    shm_size: '1gb'
+    volumes:
+      - *localtime-mount
+      - *cyclonedds-mount
+      - ./config_controller_coordinator.yml:/workspace/config_controller_coordinator.yml
+    environment:
+      <<: [*common-ros-env, *common-app-env]
+    # Keep the coordinator's ListControllers probes OFF the RT cores -- the
+    # priority-98 control thread starves them (ARCHITECTURE.md section 9.5/2.6).
+    cpuset: "${FR3_NON_RT_CPUSET:-}"

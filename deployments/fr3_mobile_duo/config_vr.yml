@@ -59,9 +59,9 @@ franka_vr:
       enabled: true
       cmd_vel_topic: /swerve_drive_controller/cmd_vel
       frame_id: base_link
-      # Phase 1 has no controller-coordinator; leave empty to run ungated.
-      # Task 17 fills this with the two coordinator state topics.
-      gate_state_topics: [""]
+      gate_state_topics:
+        - /left/controller_coordinator/state
+        - /right/controller_coordinator/state
       deadzone: 0.3
       max_vx: 0.3
       max_vy: 0.3
