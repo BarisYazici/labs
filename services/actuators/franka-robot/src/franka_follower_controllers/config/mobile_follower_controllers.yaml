@@ -1,0 +1,503 @@
+#  Copyright (c) 2026 Franka Robotics GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+# fr3_mobile_duo: ONE controller_manager over the combined mobile_fr3_duo URDF
+# (three async hardware components: TMR base + left_/right_ FR3v2 arms).
+# Controller NAMES carry the left_/right_ prefix because a single CM requires
+# globally unique names; interface prefixes come from the arm_prefix/robot_type
+# parameters below. See mobile_follower.launch.py.
+
+/**:
+  controller_manager:
+    ros__parameters:
+      update_rate: 1000
+      thread_priority: 98
+      # Same rationale as follower_controllers.yaml:20-25 -- on a non-RT kernel,
+      # keep writing a command through the occasional overrun instead of dropping
+      # the cycle (a dropped cycle trips libfranka's communication_constraints_violation).
+      overruns:
+        manage: false
+        print_warnings: false
+
+      joint_state_broadcaster:
+        type: joint_state_broadcaster/JointStateBroadcaster
+
+      # Stock franka_mobile chainable base controller. Used in NON-chained mode:
+      # it subscribes geometry_msgs/TwistStamped on its hardcoded relative
+      # ~/cmd_vel -> /swerve_drive_controller/cmd_vel and claims the six
+      # unprefixed TMR cartesian_velocity GPIOs (vx..wz).
+      swerve_drive_controller:
+        type: franka_mobile/SwerveDriveController
+
+      left_franka_robot_state_broadcaster:
+        type: franka_robot_state_broadcaster/FrankaRobotStateBroadcaster
+        state_interfaces:
+          robot_state
+      right_franka_robot_state_broadcaster:
+        type: franka_robot_state_broadcaster/FrankaRobotStateBroadcaster
+        state_interfaces:
+          robot_state
+
+      left_safe_gravity_compensation_controller:
+        type: franka_follower_controllers/SafeGravityCompensationController
+      right_safe_gravity_compensation_controller:
+        type: franka_follower_controllers/SafeGravityCompensationController
+
+      left_joint_follower_controller:
+        type: franka_follower_controllers/JointFollowerController
+      right_joint_follower_controller:
+        type: franka_follower_controllers/JointFollowerController
+
+  # ---------------------------------------------------------------- base ----
+  swerve_drive_controller:
+    ros__parameters:
+      # These two default to "wheel_1"/"wheel_2", which do NOT exist in
+      # franka_description -- on_init fails without these overrides.
+      wheel_1_link_name: argo_drive_front_link
+      wheel_2_link_name: argo_drive_rear_link
+      base_link_frame_id: base_link
+      odom_frame_id: odom
+      tf_frame_id: base
+      # YAGNI: nothing in this milestone consumes wheel odometry (no navigation, no
+      # mapping, no recording). Emitting odom->base TF would also fight anything a
+      # future localisation stack publishes. Turn both on deliberately when a
+      # consumer exists; the /swerve_drive_controller/odom topic is unaffected and
+      # is still available for the diagnostics used in Task 11 Step 9.
+      enable_odom_tf: false
+      enable_odom_nav: false
+      cmd_vel_timeout: 0.5
+      publish_rate: 50
+      publish_limited_velocity: true
+      # command_interface_prefix / state_interface_prefix intentionally unset:
+      # the TMR block declares its cartesian_velocity GPIOs UNPREFIXED (vx..wz)
+      # and the hardware exports 0/cartesian_pose_state .. 15/cartesian_pose_state.
+
+      # Conservative first-flight limits. Spec section 5 asks for "conservative
+      # velocity/accel/jerk limits in SwerveDriveController config", so all THREE
+      # tiers are enabled. Upstream's shipped example is 0.1 m/s / 0.1 rad/s; the
+      # platform can do far more.
+      #   velocity     0.3 m/s  / 0.5 rad/s
+      #   acceleration 0.5 m/s2 / 0.5 rad/s2  -> 0 -> full speed in ~0.6 s
+      #   jerk         2.0 m/s3 / 2.0 rad/s3  -> reaches full acceleration in 0.25 s,
+      #                which is ~4 controller updates at publish_rate 50 -- enough to
+      #                round the corner of a slammed stick without feeling laggy.
+      # The 15 Hz slew limiter in franka_vr shapes the ramp first; these are the
+      # independent second bound that still applies if the publisher misbehaves.
+      linear:
+        x:
+          has_velocity_limits: true
+          max_velocity: 0.3
+          min_velocity: -0.3
+          has_acceleration_limits: true
+          max_acceleration: 0.5
+          min_acceleration: -0.5
+          has_jerk_limits: true
+          max_jerk: 2.0
+          min_jerk: -2.0
+        y:
+          has_velocity_limits: true
+          max_velocity: 0.3
+          min_velocity: -0.3
+          has_acceleration_limits: true
+          max_acceleration: 0.5
+          min_acceleration: -0.5
+          has_jerk_limits: true
+          max_jerk: 2.0
+          min_jerk: -2.0
+      angular:
+        z:
+          has_velocity_limits: true
+          max_velocity: 0.5
+          min_velocity: -0.5
+          has_acceleration_limits: true
+          max_acceleration: 0.5
+          min_acceleration: -0.5
+          has_jerk_limits: true
+          max_jerk: 2.0
+          min_jerk: -2.0
+
+  # ------------------------------------------------------------ broadcasters ----
+  # Upstream's mobile launch does NOT spawn these ("not supported for multi-arm
+  # configurations"). We do, one per arm, with the explicit robot_type/arm_prefix
+  # that make each claim its own <arm_prefix><robot_type>/robot_state interface.
+  # franka_robot_state_broadcaster has NO arm_id parameter.
+  left_franka_robot_state_broadcaster:
+    ros__parameters:
+      robot_type: "fr3v2"
+      arm_prefix: "left_"
+      convenience_publish_rate: 1000
+      lock_try_count: 5
+      lock_sleep_interval: 5
+      lock_log_error: false
+      lock_update_success: false
+  right_franka_robot_state_broadcaster:
+    ros__parameters:
+      robot_type: "fr3v2"
+      arm_prefix: "right_"
+      convenience_publish_rate: 1000
+      lock_try_count: 5
+      lock_sleep_interval: 5
+      lock_log_error: false
+      lock_update_success: false
+
+  # ------------------------------------------------------------------ arms ----
+  left_joint_follower_controller:
+    ros__parameters:
+      arm_id: "fr3v2"
+      arm_prefix: "left"        # -> claims left_fr3v2_joint1..7/effort
+      k_alpha: 0.99
+      jacobian_frame: "tcp"
+      tcp_z_offset: 0.1034
+      torque_lpf_cutoff_hz: 100.0
+      enable_torque_clamp: true
+      torque_limits: [86.0, 86.0, 86.0, 86.0, 11.5, 11.5, 11.5]
+      k_gains: [40.0, 30.0, 50.0, 25.0, 35.0, 25.0, 10.0]
+      d_gains: [4.0, 6.0, 5.0, 5.0, 3.0, 2.0, 1.0]
+      cartesian_stiffness: [750.0, 750.0, 750.0, 15.0, 15.0, 15.0]
+      cartesian_damping: [37.0, 37.0, 37.0, 2.0, 2.0, 2.0]
+      safety_controller_active: true
+      cartesian_pos_upper: [1.0, 0.4, 1.0]
+      cartesian_pos_lower: [0.1, -0.4, -0.05]
+      joint_pos_upper: [2.80, 1.66, 2.80, -0.17, 2.80, 4.52, 2.80]
+      joint_pos_lower: [-2.80, -1.66, -2.80, -2.97, -2.80, 0.54, -2.80]
+      joint_vel_safety_limit: [2.075, 2.075, 2.075, 2.075, 2.51, 2.51, 2.51]
+      safety_margin_cartesian_pos: 0.05
+      safety_margin_joint_pos: 0.2
+      safety_margin_joint_vel: 0.5
+      safety_stiffness_cartesian_pos: 200.0
+      safety_stiffness_joint_pos: 50.0
+      safety_stiffness_joint_vel: 20.0
+      # target_joint_states_topic_name and sync_after_activation are supplied by
+      # mobile_follower.launch.py's generated param file (deployment-owned).
+
+  right_joint_follower_controller:
+    ros__parameters:
+      arm_id: "fr3v2"
+      arm_prefix: "right"       # -> claims right_fr3v2_joint1..7/effort
+      k_alpha: 0.99
+      jacobian_frame: "tcp"
+      tcp_z_offset: 0.1034
+      torque_lpf_cutoff_hz: 100.0
+      enable_torque_clamp: true
+      torque_limits: [86.0, 86.0, 86.0, 86.0, 11.5, 11.5, 11.5]
+      k_gains: [40.0, 30.0, 50.0, 25.0, 35.0, 25.0, 10.0]
+      d_gains: [4.0, 6.0, 5.0, 5.0, 3.0, 2.0, 1.0]
+      cartesian_stiffness: [750.0, 750.0, 750.0, 15.0, 15.0, 15.0]
+      cartesian_damping: [37.0, 37.0, 37.0, 2.0, 2.0, 2.0]
+      safety_controller_active: true
+      cartesian_pos_upper: [1.0, 0.4, 1.0]
+      cartesian_pos_lower: [0.1, -0.4, -0.05]
+      joint_pos_upper: [2.80, 1.66, 2.80, -0.17, 2.80, 4.52, 2.80]
+      joint_pos_lower: [-2.80, -1.66, -2.80, -2.97, -2.80, 0.54, -2.80]
+      joint_vel_safety_limit: [2.075, 2.075, 2.075, 2.075, 2.51, 2.51, 2.51]
+      safety_margin_cartesian_pos: 0.05
+      safety_margin_joint_pos: 0.2
+      safety_margin_joint_vel: 0.5
+      safety_stiffness_cartesian_pos: 200.0
+      safety_stiffness_joint_pos: 50.0
+      safety_stiffness_joint_vel: 20.0
+
+  left_safe_gravity_compensation_controller:
+    ros__parameters:
+      robot_type: "fr3v2"
+      arm_prefix: "left"        # -> full_prefix left_fr3v2
+
+      # Joint-position limit repeller (spring + gated joint damping).
+      # Soft limits are FR3 hard limits from franka_description
+      # (robots/fr3/joint_limits.yaml) with a conservative inset, so the spring
+      # engages (soft_limit -/+ margin_joint_pos) well before the hard stop.
+      # NOTE joint 6: previously [0.08, 3.65], which were PANDA limits -- the
+      # upper bound tripped the repeller at legal FR3 wrist poses and the lower
+      # bound sat *outside* the FR3 hard stop (0.4398), i.e. no protection at
+      # all. Corrected to FR3 [0.4398, 4.6216] inset by 0.1 rad.
+      k_joint_pos: 50.0
+      margin_joint_pos: 0.2
+      joint_pos_upper: [2.80, 1.66, 2.80, -0.17, 2.80, 4.52, 2.80]
+      joint_pos_lower: [-2.80, -1.66, -2.80, -2.97, -2.80, 0.54, -2.80]
+      kd_joint: 5.0
+
+      # Joint-velocity limit repeller (spring only, no damping -- matches the
+      # existing port's rationale in joint_follower_controller.cpp).
+      k_joint_vel: 20.0
+      margin_joint_vel: 0.5
+      joint_vel_limits: [2.075, 2.075, 2.075, 2.075, 2.51, 2.51, 2.51]
+
+      # Cartesian workspace-box repeller at the EE (saturated spring + normal
+      # damping via J^T).
+      k_cartesian: 200.0
+      margin_cartesian: 0.05
+      cartesian_pos_upper: [1.0, 0.4, 1.0]
+      cartesian_pos_lower: [0.1, -0.4, -0.05]
+      kd_cartesian: 20.0
+
+      # Self-collision repeller over capsule pairs (saturated spring + normal
+      # damping at both closest points, via point-Jacobians).
+      k_selfcol: 200.0
+      kd_selfcol: 20.0
+      d_active: 0.05
+
+      # Element-wise safety-torque clamp (~25% of the DROID torque_limits above).
+      tau_safety_max: [20.0, 20.0, 20.0, 20.0, 3.0, 3.0, 3.0]
+
+      # First-order low-pass on the commanded safety torque (same form as the
+      # follower's clampTorque_ + LPF stage).
+      lpf_cutoff_hz: 100.0
+
+      # Repeller authority. 0.0 => bit-identical to stock gravity comp.
+      # Validated on-robot 2026-07-14 (joint + cartesian repellers hand-tested):
+      # repellers are active from a cold start. Runtime-settable, 0.0-1.0 --
+      # set to 0.0 at runtime to disable (ros2 param set).
+      safety_scale: 0.2
+
+      # Hand-rolled self-collision capsules (dependency-free, no environment
+      # model). Endpoints are in the LOCAL frame of `frame` (one of
+      # joint1..joint7, flange, endeffector). Derived from the FR3 DH offsets
+      # (kinematics.yaml / franka_arm.xacro collision capsules) with generous
+      # safety-margin padding; verified pairwise at the FR3 home pose
+      # q=[0,-0.785,0,-2.356,0,1.571,0.785] to clear d_active (see the safe
+      # gravity-compensation repelling design notes, task T3, for the full
+      # gap table).
+      capsule_names:
+        - base_column
+        - shoulder
+        - upper_arm
+        - elbow
+        - forearm
+        - wrist1
+        - wrist2
+        - wrist3
+        - hand
+
+      capsules:
+        base_column:
+          frame: "joint1"
+          p_a: [0.0, 0.0, -0.333]
+          p_b: [0.0, 0.0, 0.0]
+          radius: 0.09
+        shoulder:
+          frame: "joint2"
+          p_a: [0.0, 0.0, -0.07]
+          p_b: [0.0, 0.0, 0.07]
+          radius: 0.085
+        upper_arm:
+          frame: "joint2"
+          p_a: [0.0, 0.0, 0.0]
+          p_b: [0.0, -0.316, 0.0]
+          radius: 0.08
+        elbow:
+          frame: "joint3"
+          p_a: [0.0, 0.0, 0.0]
+          p_b: [0.0825, 0.0, 0.0]
+          radius: 0.08
+        forearm:
+          frame: "joint4"
+          p_a: [0.0, 0.0, 0.0]
+          p_b: [-0.0825, 0.384, 0.0]
+          radius: 0.075
+        wrist1:
+          frame: "joint5"
+          p_a: [0.0, 0.0, -0.05]
+          p_b: [0.0, 0.0, 0.05]
+          radius: 0.06
+        wrist2:
+          frame: "joint6"
+          p_a: [0.0, 0.0, 0.0]
+          p_b: [0.088, 0.0, 0.0]
+          radius: 0.07
+        wrist3:
+          frame: "joint7"
+          p_a: [0.0, 0.0, -0.03]
+          p_b: [0.0, 0.0, 0.09]
+          radius: 0.075
+        hand:
+          frame: "flange"
+          p_a: [0.0, 0.0, 0.0]
+          p_b: [0.0, 0.0, 0.10]
+          radius: 0.09
+
+      # Pairs excluded from self-collision checking: the 8 kinematic-chain-
+      # adjacent pairs (share a physical joint) + 8 pairs that read as
+      # touching at the FR3 home pose purely because joint1/joint2 and
+      # joint5/joint6 are collocated (zero-offset kinematics) or because our
+      # generous safety-margin padding is wider than the real meshes in
+      # already-tight regions the official franka_arm.srdf.xacro disable
+      # matrix (link3-link6/7, link4-link6/7/8, link5-link7, link6-link8)
+      # already treats as non-colliding by design. "hand:wrist1" is the one
+      # exception NOT disabled in the official SRDF (link5-link8 is an
+      # actively-checked pair there) -- flagged for bring-up re-tuning (spec
+      # R6 step ③) if tighter wrist/hand coverage is wanted later.
+      capsule_pairs_excluded:
+        - "base_column:shoulder"
+        - "shoulder:upper_arm"
+        - "upper_arm:elbow"
+        - "elbow:forearm"
+        - "forearm:wrist1"
+        - "wrist1:wrist2"
+        - "wrist2:wrist3"
+        - "wrist3:hand"
+        - "base_column:upper_arm"
+        - "forearm:upper_arm"
+        - "forearm:wrist2"
+        - "forearm:wrist3"
+        - "forearm:hand"
+        - "wrist1:wrist3"
+        - "hand:wrist2"
+        - "hand:wrist1"
+
+  right_safe_gravity_compensation_controller:
+    ros__parameters:
+      robot_type: "fr3v2"
+      arm_prefix: "right"       # -> full_prefix right_fr3v2
+
+      # Joint-position limit repeller (spring + gated joint damping).
+      # Soft limits are FR3 hard limits from franka_description
+      # (robots/fr3/joint_limits.yaml) with a conservative inset, so the spring
+      # engages (soft_limit -/+ margin_joint_pos) well before the hard stop.
+      # NOTE joint 6: previously [0.08, 3.65], which were PANDA limits -- the
+      # upper bound tripped the repeller at legal FR3 wrist poses and the lower
+      # bound sat *outside* the FR3 hard stop (0.4398), i.e. no protection at
+      # all. Corrected to FR3 [0.4398, 4.6216] inset by 0.1 rad.
+      k_joint_pos: 50.0
+      margin_joint_pos: 0.2
+      joint_pos_upper: [2.80, 1.66, 2.80, -0.17, 2.80, 4.52, 2.80]
+      joint_pos_lower: [-2.80, -1.66, -2.80, -2.97, -2.80, 0.54, -2.80]
+      kd_joint: 5.0
+
+      # Joint-velocity limit repeller (spring only, no damping -- matches the
+      # existing port's rationale in joint_follower_controller.cpp).
+      k_joint_vel: 20.0
+      margin_joint_vel: 0.5
+      joint_vel_limits: [2.075, 2.075, 2.075, 2.075, 2.51, 2.51, 2.51]
+
+      # Cartesian workspace-box repeller at the EE (saturated spring + normal
+      # damping via J^T).
+      k_cartesian: 200.0
+      margin_cartesian: 0.05
+      cartesian_pos_upper: [1.0, 0.4, 1.0]
+      cartesian_pos_lower: [0.1, -0.4, -0.05]
+      kd_cartesian: 20.0
+
+      # Self-collision repeller over capsule pairs (saturated spring + normal
+      # damping at both closest points, via point-Jacobians).
+      k_selfcol: 200.0
+      kd_selfcol: 20.0
+      d_active: 0.05
+
+      # Element-wise safety-torque clamp (~25% of the DROID torque_limits above).
+      tau_safety_max: [20.0, 20.0, 20.0, 20.0, 3.0, 3.0, 3.0]
+
+      # First-order low-pass on the commanded safety torque (same form as the
+      # follower's clampTorque_ + LPF stage).
+      lpf_cutoff_hz: 100.0
+
+      # Repeller authority. 0.0 => bit-identical to stock gravity comp.
+      # Validated on-robot 2026-07-14 (joint + cartesian repellers hand-tested):
+      # repellers are active from a cold start. Runtime-settable, 0.0-1.0 --
+      # set to 0.0 at runtime to disable (ros2 param set).
+      safety_scale: 0.2
+
+      # Hand-rolled self-collision capsules (dependency-free, no environment
+      # model). Endpoints are in the LOCAL frame of `frame` (one of
+      # joint1..joint7, flange, endeffector). Derived from the FR3 DH offsets
+      # (kinematics.yaml / franka_arm.xacro collision capsules) with generous
+      # safety-margin padding; verified pairwise at the FR3 home pose
+      # q=[0,-0.785,0,-2.356,0,1.571,0.785] to clear d_active (see the safe
+      # gravity-compensation repelling design notes, task T3, for the full
+      # gap table).
+      capsule_names:
+        - base_column
+        - shoulder
+        - upper_arm
+        - elbow
+        - forearm
+        - wrist1
+        - wrist2
+        - wrist3
+        - hand
+
+      capsules:
+        base_column:
+          frame: "joint1"
+          p_a: [0.0, 0.0, -0.333]
+          p_b: [0.0, 0.0, 0.0]
+          radius: 0.09
+        shoulder:
+          frame: "joint2"
+          p_a: [0.0, 0.0, -0.07]
+          p_b: [0.0, 0.0, 0.07]
+          radius: 0.085
+        upper_arm:
+          frame: "joint2"
+          p_a: [0.0, 0.0, 0.0]
+          p_b: [0.0, -0.316, 0.0]
+          radius: 0.08
+        elbow:
+          frame: "joint3"
+          p_a: [0.0, 0.0, 0.0]
+          p_b: [0.0825, 0.0, 0.0]
+          radius: 0.08
+        forearm:
+          frame: "joint4"
+          p_a: [0.0, 0.0, 0.0]
+          p_b: [-0.0825, 0.384, 0.0]
+          radius: 0.075
+        wrist1:
+          frame: "joint5"
+          p_a: [0.0, 0.0, -0.05]
+          p_b: [0.0, 0.0, 0.05]
+          radius: 0.06
+        wrist2:
+          frame: "joint6"
+          p_a: [0.0, 0.0, 0.0]
+          p_b: [0.088, 0.0, 0.0]
+          radius: 0.07
+        wrist3:
+          frame: "joint7"
+          p_a: [0.0, 0.0, -0.03]
+          p_b: [0.0, 0.0, 0.09]
+          radius: 0.075
+        hand:
+          frame: "flange"
+          p_a: [0.0, 0.0, 0.0]
+          p_b: [0.0, 0.0, 0.10]
+          radius: 0.09
+
+      # Pairs excluded from self-collision checking: the 8 kinematic-chain-
+      # adjacent pairs (share a physical joint) + 8 pairs that read as
+      # touching at the FR3 home pose purely because joint1/joint2 and
+      # joint5/joint6 are collocated (zero-offset kinematics) or because our
+      # generous safety-margin padding is wider than the real meshes in
+      # already-tight regions the official franka_arm.srdf.xacro disable
+      # matrix (link3-link6/7, link4-link6/7/8, link5-link7, link6-link8)
+      # already treats as non-colliding by design. "hand:wrist1" is the one
+      # exception NOT disabled in the official SRDF (link5-link8 is an
+      # actively-checked pair there) -- flagged for bring-up re-tuning (spec
+      # R6 step ③) if tighter wrist/hand coverage is wanted later.
+      capsule_pairs_excluded:
+        - "base_column:shoulder"
+        - "shoulder:upper_arm"
+        - "upper_arm:elbow"
+        - "elbow:forearm"
+        - "forearm:wrist1"
+        - "wrist1:wrist2"
+        - "wrist2:wrist3"
+        - "wrist3:hand"
+        - "base_column:upper_arm"
+        - "forearm:upper_arm"
+        - "forearm:wrist2"
+        - "forearm:wrist3"
+        - "forearm:hand"
+        - "wrist1:wrist3"
+        - "hand:wrist2"
+        - "hand:wrist1"
