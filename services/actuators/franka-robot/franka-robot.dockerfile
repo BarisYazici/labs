@@ -4,7 +4,11 @@
 # franka-ros2:latest; here we only add + build the labs follower controllers against it.
 ####################################################################################################
 ARG ROS_DISTRIBUTION=jazzy
-FROM registry.localhost/labs/franka-ros2:latest AS deps
+# Which prebuilt franka_ros2 workspace to build the labs controllers against.
+# Default = the v3.4.0 image fr3_droid uses. The fr3_mobile_duo stack overrides
+# this to registry.localhost/labs/franka-ros2:jazzy-73a1501.
+ARG FRANKA_ROS2_IMAGE=registry.localhost/labs/franka-ros2:latest
+FROM ${FRANKA_ROS2_IMAGE} AS deps
 ARG ROS_DISTRIBUTION
 
 ####################################################################################################

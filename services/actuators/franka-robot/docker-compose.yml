@@ -18,3 +18,21 @@ services:
     privileged: true
     volumes:
       - /etc/localtime:/etc/localtime:ro
+
+  # fr3_mobile_duo variant: same first-party controllers, built against the
+  # jazzy-73a1501 franka_ros2 workspace (franka_mobile + franka_spine present).
+  # BUILD-ONLY: `COMPOSE_PROFILES=mobile docker compose build franka-robot-mobile`. The runtime service
+  # lives in deployments/fr3_mobile_duo/docker-compose.yml.
+  franka-robot-mobile:
+    image: ${DOCKER_REGISTRY:-registry.localhost}/labs/franka-robot:mobile
+    build:
+      context: .
+      dockerfile: franka-robot.dockerfile
+      target: ${BUILD_TARGET:-dev}
+      args:
+        FRANKA_ROS2_IMAGE: ${DOCKER_REGISTRY:-registry.localhost}/labs/franka-ros2:jazzy-73a1501
+        BUILD_TARGET: ${BUILD_TARGET:-dev}
+        BUILD_CREATED: ${BUILD_CREATED:-}
+        BUILD_VERSION: ${BUILD_VERSION:-}
+        GIT_COMMIT: ${GIT_COMMIT:-}
+    profiles: ["mobile"]
