@@ -46,9 +46,15 @@ def test_arm_prefix_spellings_match_each_controller_contract():
         assert cfg[f"{side}_joint_follower_controller"]["ros__parameters"]["arm_prefix"] == side
         assert cfg[f"{side}_joint_follower_controller"]["ros__parameters"]["arm_id"] == "fr3v2"
         assert cfg[f"{side}_safe_gravity_compensation_controller"]["ros__parameters"]["robot_type"] == "fr3v2"
-        # upstream broadcaster expects the underscore baked in
+        # franka_robot_state_broadcaster.cpp:118 always appends its own "_"
+        # separator (full_prefix = arm_prefix + "_"), so arm_prefix must NOT
+        # carry a trailing underscore here either -- a prior version of this
+        # config set arm_prefix to f"{side}_", which doubled up to
+        # "left__fr3v2/robot_state" and made the broadcaster fail to activate
+        # against the hardware's real "left_fr3v2/robot_state" interface
+        # (Task 13 runtime finding).
         bc = cfg[f"{side}_franka_robot_state_broadcaster"]["ros__parameters"]
-        assert bc["arm_prefix"] == f"{side}_"
+        assert bc["arm_prefix"] == side
         assert bc["robot_type"] == "fr3v2"
 
 
