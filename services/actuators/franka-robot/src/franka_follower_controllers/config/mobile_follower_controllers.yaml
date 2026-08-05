@@ -69,13 +69,20 @@
       base_link_frame_id: base_link
       odom_frame_id: odom
       tf_frame_id: base
-      # YAGNI: nothing in this milestone consumes wheel odometry (no navigation, no
-      # mapping, no recording). Emitting odom->base TF would also fight anything a
-      # future localisation stack publishes. Turn both on deliberately when a
-      # consumer exists; the /swerve_drive_controller/odom topic is unaffected and
-      # is still available for the diagnostics used in Task 11 Step 9.
+      # YAGNI: nothing in this milestone consumes wheel odometry as TF (no
+      # navigation, no mapping, no recording), and emitting odom->base TF would
+      # fight anything a future localisation stack publishes -- so enable_odom_tf
+      # stays false. enable_odom_nav is a MISLEADING name upstream: despite the
+      # "nav" in the name it does not gate a navigation *consumer*, it gates
+      # whether SwerveDriveController::update() ever calls try_publish() on the
+      # nav_msgs/Odometry publisher at all (franka_mobile/swerve_drive_controller.cpp
+      # ~L139, ~L235) -- the ~/odom publisher is created either way, but with this
+      # false, `ros2 topic echo`/`hz` on /swerve_drive_controller/odom hang forever
+      # (0 messages, confirmed empirically during Task 11 Step 9). It must stay
+      # true for that diagnostic topic to actually carry data; only the TF is
+      # opted out here.
       enable_odom_tf: false
-      enable_odom_nav: false
+      enable_odom_nav: true
       cmd_vel_timeout: 0.5
       publish_rate: 50
       publish_limited_velocity: true
