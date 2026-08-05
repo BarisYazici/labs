@@ -89,3 +89,138 @@ def test_odometry_tf_and_nav_are_off_until_something_consumes_them():
     p = _cfg()["swerve_drive_controller"]["ros__parameters"]
     assert p["enable_odom_tf"] is False
     assert p["enable_odom_nav"] is False
+
+
+import pytest
+
+import importlib.util
+
+_spec = importlib.util.spec_from_file_location(
+    "mobile_follower", _PKG / "launch" / "mobile_follower.launch.py"
+)
+mf = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(mf)
+
+
+def _sample_config(arms_enabled: bool = True):
+    arm = {
+        "arm_id": "fr3v2",
+        "robot_ip": "172.16.16.11",
+        "upper_torque_thresholds_acceleration": [40.0] * 7,
+        "upper_torque_thresholds_nominal": [40.0] * 7,
+        "upper_force_thresholds_acceleration": [40.0] * 6,
+        "upper_force_thresholds_nominal": [40.0] * 6,
+        "target_topic_name": "/left/follower/vr/joint_states",
+        "sync_after_activation": True,
+        "active_controller_names": ["franka_robot_state_broadcaster"] if arms_enabled else [],
+        "controller_names": (
+            ["safe_gravity_compensation_controller", "joint_follower_controller"]
+            if arms_enabled
+            else []
+        ),
+    }
+    right = dict(arm, robot_ip="172.16.16.12",
+                 target_topic_name="/right/follower/vr/joint_states")
+    return {
+        "BASE": {"robot_ip": "172.16.16.10", "mock_hardware": False, "hw_thread_priority": 50},
+        "LEFT": arm,
+        "RIGHT": right,
+    }
+
+
+def test_xacro_mappings_are_python_list_literal_strings():
+    m = mf.build_xacro_mappings(_sample_config())
+    assert m["robot_types"] == "['tmrv0_2', 'fr3v2', 'fr3v2']"
+    assert m["robot_ips"] == "['172.16.16.10', '172.16.16.11', '172.16.16.12']"
+    assert m["robot_prefixes"] == "['', 'left', 'right']"
+    assert m["hand"] == "false"          # Robotiq, not a Franka Hand
+    assert m["is_async"] == "true"
+    assert m["thread_priority"] == "50"
+    assert m["use_fake_hardware"] == "false"
+    assert m["fake_sensor_commands"] == "false"
+
+
+def test_xacro_mappings_reject_a_missing_section():
+    cfg = _sample_config()
+    del cfg["RIGHT"]
+    with pytest.raises(KeyError, match="RIGHT"):
+        mf.build_xacro_mappings(cfg)
+
+
+def test_spawn_plan_base_only():
+    plan = mf.build_spawn_plan(_sample_config(arms_enabled=False))
+    assert plan == [
+        mf.SpawnEntry("joint_state_broadcaster", True),
+        mf.SpawnEntry("swerve_drive_controller", True),
+    ]
+
+
+def test_spawn_plan_full_stack_prefixes_names_and_marks_activity():
+    plan = mf.build_spawn_plan(_sample_config())
+    assert plan == [
+        mf.SpawnEntry("joint_state_broadcaster", True),
+        mf.SpawnEntry("swerve_drive_controller", True),
+        mf.SpawnEntry("left_franka_robot_state_broadcaster", True),
+        mf.SpawnEntry("right_franka_robot_state_broadcaster", True),
+        mf.SpawnEntry("left_safe_gravity_compensation_controller", False),
+        mf.SpawnEntry("left_joint_follower_controller", False),
+        mf.SpawnEntry("right_safe_gravity_compensation_controller", False),
+        mf.SpawnEntry("right_joint_follower_controller", False),
+    ]
+
+
+def test_spawn_plan_rejects_an_unknown_controller_name():
+    cfg = _sample_config()
+    cfg["LEFT"]["controller_names"] = ["totally_made_up_controller"]
+    with pytest.raises(ValueError, match="totally_made_up_controller"):
+        mf.build_spawn_plan(cfg)
+
+
+def test_runtime_parameter_block_carries_only_deployment_owned_keys():
+    block = mf.build_runtime_parameter_block(_sample_config())["/**"]
+    assert set(block) == {"left_joint_follower_controller", "right_joint_follower_controller"}
+    left = block["left_joint_follower_controller"]["ros__parameters"]
+    assert left == {
+        "target_joint_states_topic_name": "/left/follower/vr/joint_states",
+        "sync_after_activation": True,
+    }
+
+
+def test_runtime_parameter_block_requires_an_absolute_target_topic():
+    cfg = _sample_config()
+    cfg["LEFT"]["target_topic_name"] = "follower/vr/joint_states"
+    with pytest.raises(ValueError, match="absolute"):
+        mf.build_runtime_parameter_block(cfg)
+
+
+def test_base_only_runtime_parameter_block_is_empty():
+    assert mf.build_runtime_parameter_block(_sample_config(arms_enabled=False)) == {"/**": {}}
+
+
+def test_collision_behavior_is_requested_for_every_commanded_arm():
+    calls = mf.build_collision_behavior_calls(_sample_config())
+    assert [c.namespace for c in calls] == ["left", "right"]
+    left = calls[0]
+    assert left.service == "/left/service_server/set_full_collision_behavior"
+    # upper thresholds come from the config; lower ones are the launch-file constants
+    assert left.upper_torque_acceleration == [40.0] * 7
+    assert left.upper_torque_nominal == [40.0] * 7
+    assert left.upper_force_acceleration == [40.0] * 6
+    assert left.upper_force_nominal == [40.0] * 6
+    assert left.lower_torque_acceleration == mf.LOWER_TORQUE_THRESHOLDS_ACCELERATION
+    assert left.lower_force_nominal == mf.LOWER_FORCE_THRESHOLDS_NOMINAL
+
+
+def test_collision_behavior_defaults_match_follower_launch_py():
+    cfg = _sample_config()
+    for key in ("LEFT", "RIGHT"):
+        for k in ("upper_torque_thresholds_acceleration", "upper_torque_thresholds_nominal",
+                  "upper_force_thresholds_acceleration", "upper_force_thresholds_nominal"):
+            cfg[key].pop(k, None)
+    calls = mf.build_collision_behavior_calls(cfg)
+    assert calls[0].upper_torque_nominal == [40.0] * 7
+    assert calls[0].upper_force_nominal == [40.0] * 6
+
+
+def test_no_collision_call_for_an_arm_with_no_controllers():
+    assert mf.build_collision_behavior_calls(_sample_config(arms_enabled=False)) == []
