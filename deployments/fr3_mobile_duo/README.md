@@ -57,3 +57,10 @@ architectural summary lives in `docs/ARCHITECTURE.md` §2.8.
 | `/swerve_drive_controller/cmd_vel_out` | `geometry_msgs/TwistStamped` | swerve controller (limited) | diagnostics |
 | `/swerve_drive_controller/odom` | `nav_msgs/Odometry` | swerve controller | diagnostics |
 | `/joint_states` | `sensor_msgs/JointState` | `joint_state_publisher` ← `franka/joint_states` | `robot_state_publisher` |
+| `/left_franka_robot_state_broadcaster/robot_state` | `franka_msgs/FrankaRobotState` | `left_franka_robot_state_broadcaster`, 1000 Hz | policy/inference, safety |
+| `/right_franka_robot_state_broadcaster/robot_state` | `franka_msgs/FrankaRobotState` | `right_franka_robot_state_broadcaster`, 1000 Hz | policy/inference, safety |
+| `/left_franka_robot_state_broadcaster/current_pose` | `geometry_msgs/PoseStamped` | `left_franka_robot_state_broadcaster`, 1000 Hz | diagnostics, teleop |
+| `/left_joint_follower_controller/state` | `std_msgs/String` | `left_joint_follower_controller` (active only) | diagnostics |
+| `/right_joint_follower_controller/state` | `std_msgs/String` | `right_joint_follower_controller` (active only) | diagnostics |
+| `/left/follower/vr/joint_states` | `sensor_msgs/JointState` | Task 16 control-source mux | `left_joint_follower_controller` hardware target |
+| `/right/follower/vr/joint_states` | `sensor_msgs/JointState` | Task 16 control-source mux | `right_joint_follower_controller` hardware target |
