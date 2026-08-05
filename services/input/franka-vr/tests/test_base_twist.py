@@ -206,10 +206,24 @@ def test_base_module_defaults_to_disabled_so_fr3_droid_is_unaffected():
     assert 'self.declare_parameter("base.enabled", False)' in source
 
 
-def test_base_twist_is_published_before_the_robot_state_guard():
-    """Phase 1 has no arm state at all -- the base must still drive."""
+def test_base_and_lift_run_before_any_arm_can_short_circuit_the_tick():
+    """Phase 1 has no arm state at all -- the base must still drive.
+
+    After the multi-arm refactor the per-arm `have_state` guard lives inside
+    _ArmPipeline.tick(), so assert the ORDER inside _on_tick instead of grepping for
+    the old node-level guard string.
+    """
     source = _NODE.read_text()
-    assert source.index("self._tick_base(") < source.index("if not self._have_state:")
+    body = source[source.index("def _on_tick(self):"):]
+    body = body[: body.index("\n    def ", 1)] if "\n    def " in body[1:] else body
+    assert body.index("self._tick_base(") < body.index("for arm in self._arms:")
+    assert "if not self._have_state:" not in source     # the node-level guard is gone
+
+
+def test_each_arm_pipeline_carries_its_own_state_guard():
+    source = _NODE.read_text()
+    pipeline = source[source.index("class _ArmPipeline"):source.index("class VRTeleopNode")]
+    assert "if not self.have_state:" in pipeline
 
 
 def test_base_gate_uses_the_tested_all_of_them_helper_not_an_inline_any():

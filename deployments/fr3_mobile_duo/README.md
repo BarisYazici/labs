@@ -65,6 +65,27 @@ architectural summary lives in `docs/ARCHITECTURE.md` §2.8.
 | `/left/follower/vr/joint_states` | `sensor_msgs/JointState` | Task 16 control-source mux | `left_joint_follower_controller` hardware target |
 | `/right/follower/vr/joint_states` | `sensor_msgs/JointState` | Task 16 control-source mux | `right_joint_follower_controller` hardware target |
 
+## Tuned values
+
+**Per-arm mount rotation (`arm.<key>.base_rotation_rpy` in `config_vr.yml`).** The FR3 duo mount
+holds each arm at a general angle, not an axis-aligned 90° multiple, so these are read verbatim
+from the description rather than guessed or re-derived from a xacro grep. Source: `franka_description`
+@ `72baf5b` (`git rev-parse HEAD` inside `franka-robot:mobile`), file
+`robots/fr3_duo/fr3_duo_mount/kinematics.yaml`:
+
+| arm | `rpy` (radians) |
+|---|---|
+| left | `[-0.89334809, -0.17456074, -0.46334506]` |
+| right | `[ 0.89334809, -0.17456074,  0.46334506]` |
+
+`R = Rz(yaw) @ Ry(pitch) @ Rx(roll)` (URDF `<origin rpy>` convention); `Rᵀ` is applied to the
+VRPolicy action's linear `[0:3]` and angular `[3:6]` parts, after `rmat_reorder` and before IK
+(`franka_vr.arm_pipeline.apply_base_rotation`). `rmat_reorder` stays the global VR-convention value
+`[-3, -1, 2, 4]` for both arms — the ~-10° pitch shared by both arms proves the mount rotation is a
+general rotation, which a signed permutation cannot express. Hardware validation in Task 25 Stage 4
+refines these numbers only if they prove wrong; re-read `kinematics.yaml` rather than guessing if
+the description commit ever moves.
+
 ## Known limitations (robot-day)
 
 - **Collision thresholds are unverified in sim.** `libfranka-sim`'s `SetCollisionBehavior` handler

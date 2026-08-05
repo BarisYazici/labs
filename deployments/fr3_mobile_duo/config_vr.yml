@@ -1,21 +1,57 @@
 # fr3_mobile_duo franka_vr parameters.
-# Phase 1 (base only): the base module is on; the arm pipeline is inert because
-# no franka_robot_state_broadcaster runs in the base-only robot config, so the
-# node never reaches its arm branch. Task 15 replaces the single-arm keys below
-# with the dual-arm `arms:` form.
+# Task 15: one franka_vr process now drives both arms via the dual-arm `arms:`
+# form (see franka_vr.arm_pipeline). The base module runs alongside it.
 franka_vr:
   ros__parameters:
-    namespace: left
     control_hz: 15.0
-    arm_source_topic: /left/source/vr/joint_states
-    engaged_topic: /left/source/vr/engaged
-    stock_mapping: false
-    gripper_invert: true
     # The right stick drives the base on this platform, so Quest UI navigation
     # must be off (spec section 3.3).
     ui_navigation_enabled: false
-    # No data-collection service on this stack -- nothing consumes A/B review events.
-    review_events_enabled: false
+
+    arms: ["left", "right"]
+    arm:
+      left:
+        vr_controller: "left"
+        source_topic: /left/source/vr/joint_states
+        engaged_topic: /left/source/vr/engaged
+        action_topic: /left/leader/vr/joint_velocity
+        cartesian_topic: /left/leader/vr/cartesian_pose
+        gripper_topic: /left/leader/gripper/gripper_client/target_gripper_width_percent
+        robot_state_topic: /left_franka_robot_state_broadcaster/robot_state
+        gripper_state_topic: /left/follower/gripper/joint_states
+        frame_id: left_fr3v2_link0
+        stock_mapping: false
+        gripper_invert: true
+        # GLOBAL VR convention (headset -> nominal upright base). Same for both arms.
+        rmat_reorder: [-3, -1, 2, 4]
+        # PER-ARM mount rotation, read verbatim in Task 15 Step 7 from
+        # franka_description @ 72baf5b robots/fr3_duo/fr3_duo_mount/kinematics.yaml.
+        # A general rotation -- note the ~-10 deg pitch -- so it cannot live in
+        # rmat_reorder. Validated on hardware in Task 25 Stage 4.
+        base_rotation_rpy: [-0.89334809, -0.17456074, -0.46334506]
+        # Per-arm VR feel (spec section 3.3). Defaults are VRPolicy's own values.
+        pos_action_gain: 5.0
+        rot_action_gain: 2.0
+        gripper_action_gain: 3.0
+      right:
+        vr_controller: "right"
+        source_topic: /right/source/vr/joint_states
+        engaged_topic: /right/source/vr/engaged
+        action_topic: /right/leader/vr/joint_velocity
+        cartesian_topic: /right/leader/vr/cartesian_pose
+        gripper_topic: /right/leader/gripper/gripper_client/target_gripper_width_percent
+        robot_state_topic: /right_franka_robot_state_broadcaster/robot_state
+        gripper_state_topic: /right/follower/gripper/joint_states
+        frame_id: right_fr3v2_link0
+        stock_mapping: false
+        gripper_invert: true
+        rmat_reorder: [-3, -1, 2, 4]
+        # Right mount, same source file. MUST differ from the left arm -- identical
+        # values here mean Step 7 was never run.
+        base_rotation_rpy: [0.89334809, -0.17456074, 0.46334506]
+        pos_action_gain: 5.0
+        rot_action_gain: 2.0
+        gripper_action_gain: 3.0
 
     base:
       enabled: true

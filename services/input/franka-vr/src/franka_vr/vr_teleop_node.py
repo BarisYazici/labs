@@ -39,9 +39,17 @@ from std_msgs.msg import Bool, Float32, String
 from geometry_msgs.msg import PoseStamped, TwistStamped
 from rcl_interfaces.msg import ParameterDescriptor, ParameterType
 from franka_msgs.msg import FrankaRobotState
+from oculus_reader.reader import OculusReader
 
 from droid.controllers.oculus_controller import VRPolicy
 from franka_ik import QPIKSolver, TeleopMapper, pose_to_xyz_euler, xyz_euler_to_pos_quat
+from franka_vr.arm_pipeline import (
+    ArmPipelineConfig,
+    apply_base_rotation,
+    base_rotation_matrix,
+    legacy_arm_config,
+    resolve_rmat_reorder,
+)
 from franka_vr.ui_events import QuestUIEventRepeater
 from franka_vr.base_twist import BaseTwistMapper, gate_open, worst_stick_age_s
 
@@ -108,6 +116,142 @@ def disable_quest_proximity(logger=None):
         logger.info("Quest proximity automation disabled (headset can be doffed without losing tracking).")
 
 
+def _make_oculus_reader():
+    """The process's single OculusReader (USB adb, or Wi-Fi via OCULUS_READER_IP)."""
+    ip = os.environ.get("OCULUS_READER_IP") or None
+    if ip:
+        print(f"[franka_vr] Quest transport: Wi-Fi adb @ {ip}:5555")
+        return OculusReader(ip_address=ip)
+    return OculusReader()
+
+
+class _ArmPipeline:
+    """One arm: VRPolicy -> TeleopMapper/QP-IK -> that arm's source topics.
+
+    Holds its own state buffer and lock so two arms never serialise on each other.
+    """
+
+    def __init__(self, node, cfg, oculus_reader):
+        self.cfg = cfg
+        self.vr = VRPolicy(
+            right_controller=cfg.right_controller,
+            stock_mapping=cfg.stock_mapping,
+            rmat_reorder=list(cfg.rmat_reorder),
+            pos_action_gain=cfg.pos_action_gain,
+            rot_action_gain=cfg.rot_action_gain,
+            gripper_action_gain=cfg.gripper_action_gain,
+            oculus_reader=oculus_reader,
+        )
+        #  Precomputed R^T for the mount correction. None when the rotation is the
+        #  identity, so the single-arm path does zero extra work and cannot drift.
+        rot = base_rotation_matrix(cfg.base_rotation_rpy)
+        self.rot_t = None if np.allclose(rot, np.eye(3), atol=1e-12) else rot.T
+        #  One solver + mapper per arm: QPIKSolver carries mutable MuJoCo state
+        #  (mjModel/mjData), so sharing one instance across arms would interleave
+        #  two arms' qpos into a single solve.
+        self.mapper = TeleopMapper(
+            QPIKSolver(), control_hz=int(node._hz), gripper_invert=cfg.gripper_invert
+        )
+        self.lock = threading.Lock()
+        self.cart = np.zeros(6)
+        self.q = np.zeros(7)
+        self.dq = np.zeros(7)
+        self.gripper_pct = 0.0
+        self.have_state = False
+
+        self.pub_control = node.create_publisher(JointState, cfg.source_topic, RT_QOS)
+        self.pub_engaged = node.create_publisher(Bool, cfg.engaged_topic, RT_QOS)
+        self.pub_action = node.create_publisher(JointState, cfg.action_topic, 10)
+        self.pub_cart_action = node.create_publisher(PoseStamped, cfg.cartesian_topic, 10)
+        self.pub_grip = node.create_publisher(Float32, cfg.gripper_topic, 10)
+
+        node.create_subscription(
+            FrankaRobotState, cfg.robot_state_topic, self._on_state,
+            RT_QOS, callback_group=node._io_cbg,
+        )
+        node.create_subscription(
+            JointState, cfg.gripper_state_topic, self._on_gripper,
+            RT_QOS, callback_group=node._io_cbg,
+        )
+
+    def _on_state(self, msg):
+        p = msg.o_t_ee.pose.position
+        o = msg.o_t_ee.pose.orientation
+        # Converted OUTSIDE the lock: scipy work must not block the tick thread.
+        cart = pose_to_xyz_euler([p.x, p.y, p.z], [o.x, o.y, o.z, o.w])
+        q = np.array(msg.measured_joint_state.position[:7], dtype=float)
+        dq = np.array(msg.measured_joint_state.velocity[:7], dtype=float)
+        with self.lock:
+            self.cart = cart
+            self.q = q
+            self.dq = dq
+            self.have_state = True
+
+    def _on_gripper(self, msg):
+        if msg.position:
+            with self.lock:
+                self.gripper_pct = float(msg.position[0])
+
+    def tick(self, node):
+        """One 15 Hz step for this arm. Returns the VRPolicy info dict."""
+        vr_info = self.vr.get_info()
+        movement_enabled = bool(vr_info["movement_enabled"])
+        self.pub_engaged.publish(Bool(data=movement_enabled))
+
+        with self.lock:
+            if not self.have_state:
+                return vr_info
+            robot_state = {
+                "cartesian_position": np.concatenate([self.cart[:3], self.cart[3:]]),
+                "joint_positions": self.q.copy(),
+                "joint_velocities": self.dq.copy(),
+                "gripper_position": self.gripper_pct,
+            }
+
+        stamp = node.get_clock().now().to_msg()
+        js = JointState()
+        js.header.stamp = stamp
+
+        if not movement_enabled:
+            # Disengaged: stream the measured pose as a HOLD target so the mux
+            # always sees a fresh, valid source (ARCHITECTURE.md section 4.2).
+            js.position = robot_state["joint_positions"].tolist()
+            self.pub_control.publish(js)
+            return vr_info
+
+        action7, info = self.vr.forward({"robot_state": robot_state}, include_info=True)
+        if self.rot_t is not None:
+            # Mount correction: nominal upright base frame -> this arm's base frame.
+            # Applied AFTER VRPolicy's rmat_reorder remap and BEFORE the IK.
+            action7 = apply_base_rotation(action7, self.rot_t)
+        out = self.mapper.compute(action7, info, robot_state)
+
+        js.position = out["q_target"].tolist()
+        self.pub_control.publish(js)
+
+        act = JointState()
+        act.header.stamp = stamp
+        # dq lives in .position on purpose -- dataset-builder reads only .position.
+        act.position = out["dq_action"].tolist()
+        self.pub_action.publish(act)
+
+        pose = PoseStamped()
+        pose.header.stamp = stamp
+        pose.header.frame_id = self.cfg.frame_id
+        pos, quat = xyz_euler_to_pos_quat(out["target_cartesian"])
+        pose.pose.position.x, pose.pose.position.y, pose.pose.position.z = (
+            float(pos[0]), float(pos[1]), float(pos[2])
+        )
+        (pose.pose.orientation.x, pose.pose.orientation.y,
+         pose.pose.orientation.z, pose.pose.orientation.w) = (
+            float(quat[0]), float(quat[1]), float(quat[2]), float(quat[3])
+        )
+        self.pub_cart_action.publish(pose)
+
+        self.pub_grip.publish(Float32(data=float(out["gripper_width_pct"])))
+        return vr_info
+
+
 class VRTeleopNode(Node):
     def __init__(self):
         super().__init__("franka_vr")
@@ -139,6 +283,12 @@ class VRTeleopNode(Node):
         self.declare_parameter("base.accel_limit_angular", 1.0)
         self.declare_parameter("base.input_timeout_s", 0.3)
 
+        # Multi-arm form. Empty (the default) -> the legacy single-arm path, i.e.
+        # exactly what fr3_droid's config_vr.yml produces.
+        self.declare_parameter(
+            "arms", [""], ParameterDescriptor(type=ParameterType.PARAMETER_STRING_ARRAY)
+        )
+
         # A/B "save/discard" review events exist for the data-collection workflow.
         # fr3_droid keeps them (default True); fr3_mobile_duo has no recording
         # pipeline, so publishing them there would be dead traffic.
@@ -150,55 +300,50 @@ class VRTeleopNode(Node):
             self.get_parameter("ui_navigation_enabled").value
         )
 
-        self._ik = QPIKSolver()  # stock-faithful constrained-QP IK (the only backend)
-        self._vr = VRPolicy(stock_mapping=bool(self.get_parameter("stock_mapping").value))
-        # VRPolicy/OculusReader has now opened the adb link to the Quest; pin the
-        # proximity sensor "worn" so doffing the headset doesn't pause the app and
-        # kill the pose stream. Persists until the Quest reboots (re-sent each run).
-        disable_quest_proximity(self.get_logger())
-        self._mapper = TeleopMapper(self._ik, control_hz=int(self._hz),
-                                    gripper_invert=bool(self.get_parameter("gripper_invert").value))
-
-        self._lock = threading.Lock()
-        self._cart = np.zeros(6)         # x,y,z,r,p,yaw
-        self._q = np.zeros(7)
-        self._dq = np.zeros(7)
-        self._gripper_pct = 0.0
-        self._have_state = False
-
         # Decouple state ingestion from the control tick: with a MultiThreadedExecutor
         # the timer (IK solve) and the state/gripper callbacks run on separate threads,
-        # so the IK can't starve _on_state and a state burst can't delay the tick.
+        # so the IK can't starve an arm's _on_state and a state burst can't delay the tick.
         self._tick_cbg = MutuallyExclusiveCallbackGroup()
         self._io_cbg = MutuallyExclusiveCallbackGroup()
 
-        self.create_subscription(FrankaRobotState,
-                                 f"/{ns}/franka_robot_state_broadcaster/robot_state",
-                                 self._on_state, RT_QOS, callback_group=self._io_cbg)
-        self.create_subscription(JointState,
-                                 f"/{ns}/follower/gripper/joint_states",
-                                 self._on_gripper, RT_QOS, callback_group=self._io_cbg)
-        # Absolute joint targets are source-only. The control-source mux is the
-        # sole publisher to the franka_ros2 follower controller.
-        self._pub_control = self.create_publisher(
-            JointState, self.get_parameter("arm_source_topic").value, RT_QOS
+        arm_keys = [k for k in self.get_parameter("arms").value if k]
+        arm_configs = (
+            [self._declare_arm(k) for k in arm_keys]
+            if arm_keys
+            else [
+                legacy_arm_config(
+                    namespace=self._ns,
+                    arm_source_topic=str(self.get_parameter("arm_source_topic").value),
+                    engaged_topic=str(self.get_parameter("engaged_topic").value),
+                    stock_mapping=bool(self.get_parameter("stock_mapping").value),
+                    gripper_invert=bool(self.get_parameter("gripper_invert").value),
+                )
+            ]
         )
-        self._pub_engaged = self.create_publisher(
-            Bool, self.get_parameter("engaged_topic").value, RT_QOS
+
+        # ONE OculusReader for the whole process: the Quest is a single adb
+        # logcat stream and two readers would fight over the device.
+        #
+        # ORDER MATTERS AND MUST MATCH PRODUCTION: today's node constructs VRPolicy
+        # (and with it the reader / the adb link) FIRST, and only then calls
+        # disable_quest_proximity(...) -- ARCHITECTURE.md section 9.10 documents it as
+        # running "right after VRPolicy opens the adb link", because the proximity
+        # setting is pushed over that already-open adb connection. Disabling first
+        # would have no connection to push through. Keep this order; inverting it is a
+        # silent behavioural regression for fr3_droid.
+        self._reader = _make_oculus_reader()
+        disable_quest_proximity(self.get_logger())
+
+        self._arms = [_ArmPipeline(self, cfg, self._reader) for cfg in arm_configs]
+        # Base/lift/UI read the sticks through one policy. Prefer the right-hand
+        # one so `success`/`failure` keep mapping to A/B as they do today.
+        self._primary = next(
+            (a for a in self._arms if a.cfg.right_controller), self._arms[0]
         )
-        # Action + gripper stay on LEADER topics for recording. The mux subscribes
-        # to the leader gripper and alone publishes the Robotiq follower command.
-        # dq goes in .position because the dataset-builder's JointState action
-        # reader extracts .position.
-        # Kept RELIABLE (default) on purpose: this is the RECORDED dataset action path — we
-        # do not want best-effort drops in the captured trajectory. (Only the live CONTROL
-        # path above is best-effort.)
-        self._pub_action = self.create_publisher(JointState, f"/{ns}/leader/vr/joint_velocity", 10)
-        # Commanded ABSOLUTE cartesian target, captured PRE-IK (DROID action space).
-        # RELIABLE like _pub_action: this is a recorded dataset action path.
-        self._pub_cart_action = self.create_publisher(PoseStamped, f"/{ns}/leader/vr/cartesian_pose", 10)
-        self._pub_grip = self.create_publisher(Float32,
-                                               f"/{ns}/leader/gripper/gripper_client/target_gripper_width_percent", 10)
+        self.get_logger().info(
+            "arm pipelines: %s"
+            % ", ".join(f"{a.cfg.key}({a.cfg.vr_controller})" for a in self._arms)
+        )
         self._pub_review = self.create_publisher(String, f"/{ns}/leader/vr/review_event", 10)
         self._pub_ui_event = self.create_publisher(String, f"/{ns}/leader/vr/ui_event", 10)
         self._ui_events = QuestUIEventRepeater()
@@ -244,84 +389,6 @@ class VRTeleopNode(Node):
             )
         self.create_timer(1.0 / self._hz, self._on_tick, callback_group=self._tick_cbg)
 
-    def _on_state(self, msg: FrankaRobotState):
-        # v3.4.0: o_t_ee is geometry_msgs/PoseStamped (pos + quat), not a raw 16-float matrix.
-        # Do the quaternion->euler conversion OUTSIDE the lock so the critical section is just
-        # the field assignments — keeps it from blocking a concurrent _on_tick snapshot (the
-        # executor is now multi-threaded, so _on_state and _on_tick can run in parallel).
-        p = msg.o_t_ee.pose.position
-        o = msg.o_t_ee.pose.orientation
-        cart = pose_to_xyz_euler([p.x, p.y, p.z], [o.x, o.y, o.z, o.w])
-        q = np.array(msg.measured_joint_state.position[:7])
-        dq = np.array(msg.measured_joint_state.velocity[:7])
-        with self._lock:
-            self._cart = cart
-            self._q = q
-            self._dq = dq
-            self._have_state = True
-
-    def _on_gripper(self, msg: JointState):
-        if msg.position:
-            with self._lock:
-                self._gripper_pct = float(msg.position[0])
-
-    def _on_tick(self):
-        now = time.monotonic()
-        vr_infos = self._collect_vr_infos()
-        vr_info = vr_infos[0]
-        self._tick_base(vr_infos, now)
-        movement_enabled = vr_info["movement_enabled"]
-        # Publish every control tick, including before robot feedback is ready,
-        # so the mux can safely require a fresh disengaged state before selecting VR.
-        self._pub_engaged.publish(Bool(data=bool(movement_enabled)))
-        if self._ui_navigation_enabled:
-            self._publish_ui_events(vr_info)
-        else:
-            self._publish_review_event(vr_info)
-
-        with self._lock:
-            if not self._have_state:
-                return
-            robot_state = {
-                "cartesian_position": np.concatenate([self._cart[:3], self._cart[3:]]),
-                "joint_positions": self._q.copy(),
-                "joint_velocities": self._dq.copy(),
-                "gripper_position": self._gripper_pct,
-            }
-        info_obs = {"robot_state": robot_state}
-        if not movement_enabled:
-            # Keep the VR source fresh while disengaged so the mux can validate a
-            # safe handoff. The mux remains the sole follower-target publisher and
-            # emits its own measured HOLD when VR does not own control.
-            hold = JointState()
-            hold.header.stamp = self.get_clock().now().to_msg()
-            hold.position = robot_state["joint_positions"].tolist()
-            self._pub_control.publish(hold)
-            return
-        action7, info = self._vr.forward(info_obs, include_info=True)
-        out = self._mapper.compute(action7, info, robot_state)
-
-        js = JointState()
-        js.header.stamp = self.get_clock().now().to_msg()
-        js.position = out["q_target"].tolist()
-        self._pub_control.publish(js)
-
-        act = JointState()
-        act.header.stamp = js.header.stamp
-        act.position = out["dq_action"].tolist()  # dq in .position (dataset-builder reads .position)
-        self._pub_action.publish(act)
-
-        pose = PoseStamped()
-        pose.header.stamp = js.header.stamp
-        pose.header.frame_id = f"{self._ns}_link0"
-        pos, quat = xyz_euler_to_pos_quat(out["target_cartesian"])
-        pose.pose.position.x, pose.pose.position.y, pose.pose.position.z = pos
-        (pose.pose.orientation.x, pose.pose.orientation.y,
-         pose.pose.orientation.z, pose.pose.orientation.w) = quat
-        self._pub_cart_action.publish(pose)
-
-        self._pub_grip.publish(Float32(data=float(out["gripper_width_pct"])))
-
     def _on_gate_state(self, topic, msg):
         with self._gate_lock:
             self._base_gate_states[topic] = (msg.data, time.monotonic())
@@ -340,12 +407,79 @@ class VRTeleopNode(Node):
         return gate_open(entries, now)
 
     def _collect_vr_infos(self):
-        """One get_info() per Quest reader thread feeding this process.
+        """One get_info() per arm pipeline == per Quest reader thread.
 
-        Task 15 replaces the body with one entry per arm pipeline; the base and lift
-        watchdogs then take the WORST age across all of them.
+        Replaces the single-policy version from Task 10. The base and lift watchdogs
+        take the WORST age across these, so a half-dead Quest link stops the platform.
+        The primary (right-hand) policy is first, so vr_infos[0] stays the UI/base source.
         """
-        return [self._vr.get_info()]
+        return [self._primary.vr.get_info()] + [
+            arm.vr.get_info() for arm in self._arms if arm is not self._primary
+        ]
+
+    def _on_tick(self):
+        # get_info() is a dict read off each reader thread's cached state -- cheap
+        # enough to call once here and once inside each arm's tick().
+        now = time.monotonic()
+        vr_infos = self._collect_vr_infos()
+        vr_info = vr_infos[0]
+        self._tick_base(vr_infos, now)
+        if self._ui_navigation_enabled:
+            self._publish_ui_events(vr_info)
+        elif self._review_events_enabled:
+            self._publish_review_event(vr_info)
+        for arm in self._arms:
+            arm.tick(self)
+
+    def _declare_arm(self, key):
+        """Declare and read one arm.<key>.* parameter block."""
+        def p(name, default, descriptor=None):
+            full = f"arm.{key}.{name}"
+            if descriptor is None:
+                self.declare_parameter(full, default)
+            else:
+                self.declare_parameter(full, default, descriptor)
+            return self.get_parameter(full).value
+
+        stock_mapping = bool(p("stock_mapping", False))
+        return ArmPipelineConfig(
+            key=key,
+            vr_controller=str(p("vr_controller", key)),
+            source_topic=str(p("source_topic", f"/{key}/source/vr/joint_states")),
+            engaged_topic=str(p("engaged_topic", f"/{key}/source/vr/engaged")),
+            action_topic=str(p("action_topic", f"/{key}/leader/vr/joint_velocity")),
+            cartesian_topic=str(p("cartesian_topic", f"/{key}/leader/vr/cartesian_pose")),
+            gripper_topic=str(
+                p("gripper_topic",
+                  f"/{key}/leader/gripper/gripper_client/target_gripper_width_percent")
+            ),
+            robot_state_topic=str(
+                p("robot_state_topic", f"/{key}_franka_robot_state_broadcaster/robot_state")
+            ),
+            gripper_state_topic=str(
+                p("gripper_state_topic", f"/{key}/follower/gripper/joint_states")
+            ),
+            frame_id=str(p("frame_id", f"{key}_fr3v2_link0")),
+            stock_mapping=stock_mapping,
+            gripper_invert=bool(p("gripper_invert", False)),
+            rmat_reorder=resolve_rmat_reorder(
+                # [0, 0, 0, 0] is the declarable "unset" default for an integer array in
+                # rclpy. It is a TRUTHY list, so it must be filtered to an empty list (or
+                # None) before resolve_rmat_reorder sees it -- passing it through raises
+                # "magnitudes must be a permutation of 1..4".
+                [v for v in p(
+                    "rmat_reorder", [0, 0, 0, 0],
+                    ParameterDescriptor(type=ParameterType.PARAMETER_INTEGER_ARRAY),
+                ) if v] or None,
+                stock_mapping,
+            ),
+            base_rotation_rpy=tuple(
+                float(v) for v in p("base_rotation_rpy", [0.0, 0.0, 0.0])
+            ),
+            pos_action_gain=float(p("pos_action_gain", 5.0)),
+            rot_action_gain=float(p("rot_action_gain", 2.0)),
+            gripper_action_gain=float(p("gripper_action_gain", 3.0)),
+        )
 
     def _tick_base(self, vr_infos, now):
         if self._base is None:
