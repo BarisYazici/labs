@@ -58,16 +58,27 @@ class VRPolicy:
         # plugged in. Wi-Fi adds latency/jitter vs USB, so USB is preferred for
         # real-robot teleop.
         oculus_ip: str = None,
+        # Share ONE OculusReader across policies. The Quest is read through a single
+        # adb logcat stream, so a second reader would fight the first for the device.
+        # The fr3_mobile_duo node builds one reader and injects it into both the
+        # left-hand and right-hand policy. None (default) = construct our own, which
+        # is what every single-arm caller does.
+        oculus_reader=None,
     ):
         if rmat_reorder is None:
             rmat_reorder = [-2, -1, -3, 4] if stock_mapping else [-3, -1, 2, 4]
         self.stock_mapping = stock_mapping
-        oculus_ip = oculus_ip or os.environ.get("OCULUS_READER_IP") or None
-        if oculus_ip:
-            print(f"[VRPolicy] Quest transport: Wi-Fi adb @ {oculus_ip}:5555")
-            self.oculus_reader = OculusReader(ip_address=oculus_ip)
+        if oculus_reader is not None:
+            print(f"[VRPolicy] reusing an injected OculusReader (controller "
+                  f"{'right' if right_controller else 'left'})")
+            self.oculus_reader = oculus_reader
         else:
-            self.oculus_reader = OculusReader()
+            oculus_ip = oculus_ip or os.environ.get("OCULUS_READER_IP") or None
+            if oculus_ip:
+                print(f"[VRPolicy] Quest transport: Wi-Fi adb @ {oculus_ip}:5555")
+                self.oculus_reader = OculusReader(ip_address=oculus_ip)
+            else:
+                self.oculus_reader = OculusReader()
         self.vr_to_global_mat = np.eye(4)
         self.max_lin_vel = max_lin_vel
         self.max_rot_vel = max_rot_vel
