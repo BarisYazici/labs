@@ -50,3 +50,10 @@ task mobile-duo:fault-reset  # after a spine fault or an arm FAULT_HOLD
 Completed incrementally during sim validation: base rows in Task 11 Step 12, arm rows in Task 13
 Step 9, mux/gripper/coordinator rows in Task 20 Step 12, lift rows in Task 24 Step 13. The
 architectural summary lives in `docs/ARCHITECTURE.md` §2.8.
+
+| Topic | Type | Publisher | Consumer |
+|---|---|---|---|
+| `/swerve_drive_controller/cmd_vel` | `geometry_msgs/TwistStamped` | `franka-vr` base module, 15 Hz | `franka_mobile::SwerveDriveController` |
+| `/swerve_drive_controller/cmd_vel_out` | `geometry_msgs/TwistStamped` | swerve controller (limited) | diagnostics |
+| `/swerve_drive_controller/odom` | `nav_msgs/Odometry` | swerve controller | diagnostics |
+| `/joint_states` | `sensor_msgs/JointState` | `joint_state_publisher` ← `franka/joint_states` | `robot_state_publisher` |
