@@ -253,6 +253,11 @@ CallbackReturn JointFollowerController::on_init()
 {
   try {
     auto_declare<std::string>("arm_id", "");
+    //  Interface prefix. "" -> derive from the node namespace (single-CM-per-arm
+    //  deployments like fr3_droid). Non-empty -> use it verbatim, which is what the
+    //  fr3_mobile_duo stack needs because ONE controller manager at the root
+    //  namespace hosts both arms' controllers.
+    auto_declare<std::string>("arm_prefix", "");
     auto_declare<std::string>("target_joint_states_topic_name", "");
     auto_declare<bool>("sync_after_activation", false);
     auto_declare<double>("k_alpha", 0.99);
@@ -310,13 +315,22 @@ CallbackReturn JointFollowerController::on_configure(
   const rclcpp_lifecycle::State & /*previous_state*/)
 {
   arm_id_ = get_node()->get_parameter("arm_id").as_string();
-  namespace_prefix_ = get_node()->get_namespace();
-  if (namespace_prefix_ == "/" || namespace_prefix_.empty()) {
-    namespace_prefix_.clear();
+  arm_prefix_ = get_node()->get_parameter("arm_prefix").as_string();
+  if (!arm_prefix_.empty()) {
+    namespace_prefix_ = arm_prefix_ + "_";
   } else {
-    // Remove leading slash and add trailing underscore
-    namespace_prefix_ = namespace_prefix_.substr(1) + "_";
+    namespace_prefix_ = get_node()->get_namespace();
+    if (namespace_prefix_ == "/" || namespace_prefix_.empty()) {
+      namespace_prefix_.clear();
+    } else {
+      // Remove leading slash and add trailing underscore
+      namespace_prefix_ = namespace_prefix_.substr(1) + "_";
+    }
   }
+  RCLCPP_INFO(get_node()->get_logger(),
+              "interface prefix: '%s' (arm_prefix='%s', arm_id='%s') -> %sjoint1/effort",
+              namespace_prefix_.c_str(), arm_prefix_.c_str(), arm_id_.c_str(),
+              (namespace_prefix_ + arm_id_ + "_").c_str());
 
   // Robot model for Coriolis feedforward. Interface names must match what the
   // hardware exports: <namespace_prefix><arm_id>/robot_model and /robot_state

@@ -85,10 +85,14 @@ def test_swerve_limits_are_conservative_and_symmetric():
     assert ang["max_jerk"] == 2.0
 
 
-def test_odometry_tf_and_nav_are_off_until_something_consumes_them():
+def test_odom_tf_stays_off_but_the_diagnostic_message_is_on():
     p = _cfg()["swerve_drive_controller"]["ros__parameters"]
     assert p["enable_odom_tf"] is False
-    assert p["enable_odom_nav"] is False
+    # enable_odom_nav is a misleadingly named flag: despite the "nav" in the
+    # name it gates whether the /swerve_drive_controller/odom nav_msgs/Odometry
+    # message is ever published at all (not just TF/navigation consumers) --
+    # false left the diagnostic topic silently dead (Task 11 Step 9 finding).
+    assert p["enable_odom_nav"] is True
 
 
 import pytest
@@ -224,3 +228,23 @@ def test_collision_behavior_defaults_match_follower_launch_py():
 
 def test_no_collision_call_for_an_arm_with_no_controllers():
     assert mf.build_collision_behavior_calls(_sample_config(arms_enabled=False)) == []
+
+
+_SRC = _PKG / "src" / "joint_follower_controller.cpp"
+_HDR = _PKG / "include" / "franka_follower_controllers" / "joint_follower_controller.hpp"
+
+
+def test_joint_follower_declares_an_arm_prefix_parameter():
+    src = _SRC.read_text()
+    assert 'auto_declare<std::string>("arm_prefix", "")' in src
+
+
+def test_joint_follower_prefers_arm_prefix_over_the_namespace():
+    src = _SRC.read_text()
+    # the parameter must be READ before the namespace fallback runs
+    assert src.index('get_parameter("arm_prefix")') < src.index('get_node()->get_namespace()')
+    assert 'arm_prefix_ + "_"' in src
+
+
+def test_joint_follower_header_declares_the_member():
+    assert "std::string arm_prefix_;" in _HDR.read_text()

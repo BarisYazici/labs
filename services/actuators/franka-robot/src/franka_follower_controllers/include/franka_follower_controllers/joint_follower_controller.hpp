@@ -61,6 +61,11 @@ public:
 
 protected:
   std::string arm_id_;
+  //  Explicit interface prefix, e.g. "left" -> left_fr3v2_joint1/effort. Empty
+  //  (the default) falls back to the node namespace, which is how the single-arm
+  //  fr3_droid stack has always resolved it. Same semantics as
+  //  SafeGravityCompensationController::arm_prefix_: the "_" is appended here.
+  std::string arm_prefix_;
   std::string namespace_prefix_;
   std::string robot_description_;
   std::string robot_state_interface_name_;
