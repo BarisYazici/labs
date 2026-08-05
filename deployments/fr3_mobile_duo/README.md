@@ -1,0 +1,52 @@
+# fr3_mobile_duo
+
+Quest 3 teleop of the Franka mobile platform: TMR omnidirectional base, spine lift, two FR3v2
+arms with Robotiq grippers. **One** `controller_manager` drives all three `ros2_control`
+hardware components over the upstream combined `mobile_fr3_duo` URDF.
+
+`fr3_droid` is a separate stack on `ROS_DOMAIN_ID=58` with its own images; this one uses **59**.
+Never run both at once on the same host.
+
+## Images
+
+| image | base | built by |
+|---|---|---|
+| `franka-ros2:jazzy-73a1501` | `ros:jazzy-ros-base` | `services/base/franka-ros2` (`franka-ros2-jazzy` target) |
+| `franka-robot:mobile` | `franka-ros2:jazzy-73a1501` | `services/actuators/franka-robot` (`franka-robot-mobile`) |
+| `franka-vr:mobile` | `ros:jazzy-ros-base` | `services/input/franka-vr` (`franka-vr-mobile`) |
+| `franka-spine:latest` | `franka-ros2:jazzy-73a1501` | `services/actuators/franka-spine` |
+
+## Control mapping (drone style)
+
+| Input | Effect |
+|---|---|
+| Left grip | engage left arm |
+| Right grip | engage right arm |
+| Left trigger / right trigger | left / right Robotiq width |
+| Right stick Y | base `vx` (forward / back) |
+| Right stick X | base `vy` (strafe; stick right ⇒ base right) |
+| Left stick X | base `wz` (yaw; stick right ⇒ turn right) |
+| Left stick Y | spine lift jog (stick up ⇒ spine up) |
+
+## Bring-up
+
+```bash
+cp .env.example .env    # set the three robot IPs + SPINE_IP
+task mobile-duo:build
+task mobile-duo:start        # or: task mobile-duo:start-base for phase 1
+task mobile-duo:engage       # arms -> FOLLOWING, muxes -> vr
+task mobile-duo:fault-reset  # after a spine fault or an arm FAULT_HOLD
+```
+
+> **Never run `fr3_droid` at the same time.** Both stacks are `network_mode: host`. They use
+> different `ROS_DOMAIN_ID`s (58 vs 59) so the ROS graphs stay separate, but they would compete for
+> the same Quest adb stream, the same Robotiq serial devices and the same RT cores. Container names
+> are deliberately distinct (`franka-robot-mobile`, `franka-vr-mobile`,
+> `controller-coordinator-mobile`) so a stale container from one stack cannot be mistaken for the
+> other, and `scripts/verify_fr3_droid_unchanged.sh` asserts that no name is shared.
+
+## Topic map
+
+Completed incrementally during sim validation: base rows in Task 11 Step 12, arm rows in Task 13
+Step 9, mux/gripper/coordinator rows in Task 20 Step 12, lift rows in Task 24 Step 13. The
+architectural summary lives in `docs/ARCHITECTURE.md` §2.8.

@@ -9,6 +9,9 @@ includes:
   droid:
     dir: deployments/fr3_droid
     taskfile: deployments/fr3_droid/Taskfile.yml
+  mobile-duo:
+    dir: deployments/fr3_mobile_duo
+    taskfile: deployments/fr3_mobile_duo/Taskfile.yml
 
 vars:
   PRETTIER_VERSION: 3.6.2
@@ -87,6 +90,17 @@ tasks:
     aliases: [droid-inference]
     cmds:
       - task: droid:start-prod-inference
+
+  start-mobile-duo:
+    desc: "Start the fr3_mobile_duo stack (TMR base + spine + two FR3v2 arms, Quest teleop)"
+    aliases: [mobile-duo]
+    cmds:
+      - task: mobile-duo:start
+
+  start-mobile-duo-base:
+    desc: "Phase 1: start fr3_mobile_duo base-only (no arm controller loaded)"
+    cmds:
+      - task: mobile-duo:start-base
 
   stop:
     desc: "Stop a service (SERVICE=name) or the unified fr3_droid project"

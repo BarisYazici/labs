@@ -1,0 +1,28 @@
+# Phase 1 (base-only) bring-up. The three hardware components still connect --
+# the upstream combined URDF has no base-only variant -- but NO controller is
+# loaded for either arm, so no arm interface is claimed and no arm can move.
+# Select with FRANKA_ROBOT_CONFIG=config_franka_robot_base_only.yml in .env,
+# or run `task mobile-duo:start-base`.
+
+BASE:
+  robot_ip: "172.16.16.10"
+  mock_hardware: false
+  swerve_enabled: true
+  hw_thread_priority: 50
+  joint_state_rate: 30
+
+LEFT:
+  arm_id: "fr3v2"
+  robot_ip: "172.16.16.11"
+  active_controller_names: []
+  controller_names: []
+  target_topic_name: "/left/follower/vr/joint_states"
+  sync_after_activation: true
+
+RIGHT:
+  arm_id: "fr3v2"
+  robot_ip: "172.16.16.12"
+  active_controller_names: []
+  controller_names: []
+  target_topic_name: "/right/follower/vr/joint_states"
+  sync_after_activation: true

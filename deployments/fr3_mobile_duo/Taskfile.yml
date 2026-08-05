@@ -1,0 +1,60 @@
+version: '3'
+
+vars:
+  PROFILES: robot,teleop,spine
+  BASE_PROFILES: robot,teleop
+
+tasks:
+  # Each later task APPENDS its own image to this list as it creates it, so this
+  # file never references an artifact that does not exist yet:
+  #   Task 10 -> franka-vr-mobile     Task 16 -> control-source-mux
+  #   Task 17 -> controller-coordinator  Task 18 -> robotiq-gripper
+  #   Task 21 -> franka-spine
+  build:
+    desc: "Build every fr3_mobile_duo image (jazzy-73a1501 base + mobile variants)"
+    cmds:
+      - COMPOSE_PROFILES=mobile docker compose -f ../../services/base/franka-ros2/docker-compose.yml build franka-ros2-jazzy
+      - COMPOSE_PROFILES=mobile docker compose -f ../../services/actuators/franka-robot/docker-compose.yml build franka-robot-mobile
+
+  _preflight:
+    internal: true
+    preconditions:
+      - sh: '[ "$(sysctl -n kernel.sched_rt_runtime_us)" = "-1" ]'
+        msg: "RT throttling enabled. Apply host tuning: sudo ../common/host_rt_tune.sh"
+      - sh: 'grep -q performance /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor'
+        msg: "cpufreq governor is not performance. Apply host tuning: sudo ../common/host_rt_tune.sh"
+
+  start:
+    desc: "Start the full mobile duo stack (base + both arms + spine)"
+    deps: [_preflight]
+    cmds:
+      # Pin the arm-carrying config explicitly so a previous `start-base` run in the
+      # same shell (or a stale FRANKA_ROBOT_CONFIG in .env) cannot silently bring the
+      # stack up with no arm controllers loaded.
+      - FRANKA_ROBOT_CONFIG=${FRANKA_ROBOT_CONFIG:-config_franka_robot.yml} COMPOSE_PROFILES={{.PROFILES}} docker compose up -d
+
+  start-base:
+    desc: "Phase 1: base-only bring-up (no arm controller is loaded)"
+    deps: [_preflight]
+    cmds:
+      - FRANKA_ROBOT_CONFIG=config_franka_robot_base_only.yml COMPOSE_PROFILES={{.BASE_PROFILES}} docker compose up -d
+
+  stop:
+    cmds:
+      - docker compose down --remove-orphans
+
+  logs:
+    cmds:
+      - |
+        if [[ -n "{{.SERVICE}}" ]]; then
+          docker compose logs -f {{.SERVICE}}
+        else
+          docker compose logs -f
+        fi
+
+  exec:
+    preconditions:
+      - sh: '[ -n "{{.SERVICE}}" ]'
+        msg: "SERVICE is required"
+    cmds:
+      - docker compose exec {{.SERVICE}} bash

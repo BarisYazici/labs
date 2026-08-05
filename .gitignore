@@ -229,6 +229,7 @@ data/*
 deployments/*
 !deployments/example_station
 !deployments/fr3_droid
+!deployments/fr3_mobile_duo
 !deployments/common
 
 # Custom

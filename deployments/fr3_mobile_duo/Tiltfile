@@ -1,0 +1,29 @@
+# pyright: reportUndefinedVariable=false
+# ruff: noqa:E501,F821
+analytics_settings(enable=False)
+ci_settings(timeout="30m")
+docker_prune_settings(disable=True)
+update_settings(max_parallel_updates=10)
+version_settings(check_updates=False)
+
+profiles = read_yaml("Taskfile.yml")["vars"]["PROFILES"].split(",")
+docker_compose("docker-compose.yml", profiles=profiles)
+
+git_commit = str(local("git -C ../../ rev-parse HEAD")).strip()
+args = {"BUILD_TARGET": "dev", "BUILD_VERSION": git_commit, "GIT_COMMIT": git_commit}
+
+docker_build(
+    "registry.localhost/labs/franka-ros2:jazzy-73a1501",
+    "../../services/base/franka-ros2",
+    dockerfile="../../services/base/franka-ros2/franka-ros2.dockerfile",
+    build_args={"ROS_DISTRIBUTION": "jazzy", "FRANKA_ROS2_VERSION": "73a1501", "FRANKA_ROS2_REF_KIND": "commit"},
+)
+docker_build(
+    "registry.localhost/labs/franka-robot:mobile",
+    "../../services/actuators/franka-robot",
+    dockerfile="../../services/actuators/franka-robot/franka-robot.dockerfile",
+    build_args=dict(args, FRANKA_ROS2_IMAGE="registry.localhost/labs/franka-ros2:jazzy-73a1501"),
+    target="dev",
+)
+
+dc_resource("franka-robot", labels=["actuators"])

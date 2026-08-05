@@ -1,0 +1,47 @@
+# fr3_mobile_duo: Quest teleop of the Franka mobile platform
+# (TMR base + spine lift + two FR3v2 arms with Robotiq grippers).
+# ONE controller_manager, three async ros2_control hardware components.
+# ROS_DOMAIN_ID 59 keeps this stack off fr3_droid's domain (58).
+name: fr3_mobile_duo
+
+x-ros-environment: &common-ros-env
+  ROS_DOMAIN_ID: 59
+  RMW_IMPLEMENTATION: ${RMW_IMPLEMENTATION:-rmw_cyclonedds_cpp}
+  CYCLONEDDS_URI: file:///workspace/cyclonedds.xml
+
+x-app-environment: &common-app-env
+  LOG_LEVEL: INFO
+
+x-host-service: &host-service
+  network_mode: host
+  restart: unless-stopped
+  stop_signal: SIGINT
+  privileged: true
+  ipc: host
+  pid: host
+  stdin_open: true
+  tty: true
+
+x-localtime-volume: &localtime-mount /etc/localtime:/etc/localtime:ro
+x-cyclonedds-volume: &cyclonedds-mount ../common/cyclonedds.xml:/workspace/cyclonedds.xml:ro
+
+services:
+  franka-robot:
+    image: registry.localhost/labs/franka-robot:mobile
+    container_name: franka-robot-mobile
+    profiles: ["robot"]
+    <<: *host-service
+    volumes:
+      - *cyclonedds-mount
+      # FRANKA_ROBOT_CONFIG selects the full stack or the phase-1 base-only config.
+      - ./${FRANKA_ROBOT_CONFIG:-config_franka_robot.yml}:/workspace/config_franka_robot.yml
+    environment:
+      <<: [*common-ros-env, *common-app-env]
+      LAUNCH_FILE: mobile_follower.launch.py
+    cpuset: "${FR3_RT_CPUSET:-}"
+    cap_add:
+      - SYS_NICE
+    ulimits:
+      rtprio: 99
+      rttime: -1
+      memlock: 8428281856

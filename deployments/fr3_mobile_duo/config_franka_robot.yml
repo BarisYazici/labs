@@ -1,0 +1,43 @@
+# fr3_mobile_duo: ONE controller_manager over the combined mobile_fr3_duo URDF.
+# All three sections are mandatory -- the upstream xacro asserts exactly three
+# hardware components with robot_types[0] == 'tmrv0_2'.
+#
+# IPs come from the environment so sim vs real is a pure .env change:
+#   sim  -> the three libfranka-sim bridge endpoints
+#   real -> the TMR master + the two FR3v2 arm controllers
+# The entrypoint does no substitution, so these are written by hand per station;
+# see .env.example for the values this deployment expects.
+
+BASE:
+  robot_ip: "172.16.16.10"
+  mock_hardware: false
+  swerve_enabled: true
+  # ros2_control async hardware thread priority (per component). Deliberately
+  # below the controller_manager's SCHED_FIFO 98 control thread.
+  hw_thread_priority: 50
+  joint_state_rate: 30
+
+LEFT:
+  arm_id: "fr3v2"
+  robot_ip: "172.16.16.11"
+  # Spawned ACTIVE (read-only).
+  active_controller_names:
+    - franka_robot_state_broadcaster
+  # Spawned INACTIVE; controller-coordinator activates them.
+  controller_names:
+    - safe_gravity_compensation_controller
+    - joint_follower_controller
+  # ABSOLUTE: one CM at the root namespace serves both arms.
+  target_topic_name: "/left/follower/vr/joint_states"
+  sync_after_activation: true
+
+RIGHT:
+  arm_id: "fr3v2"
+  robot_ip: "172.16.16.12"
+  active_controller_names:
+    - franka_robot_state_broadcaster
+  controller_names:
+    - safe_gravity_compensation_controller
+    - joint_follower_controller
+  target_topic_name: "/right/follower/vr/joint_states"
+  sync_after_activation: true
