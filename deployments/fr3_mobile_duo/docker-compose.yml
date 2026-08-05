@@ -63,3 +63,33 @@ services:
       <<: [*common-ros-env, *common-app-env]
       OCULUS_READER_IP: ${OCULUS_READER_IP:-}
     cpuset: "${FR3_NON_RT_CPUSET:-}"
+
+  control-source-mux-left:
+    image: registry.localhost/labs/control-source-mux:latest
+    container_name: control-source-mux-left
+    profiles: ["robot"]
+    <<: *host-service
+    shm_size: '1gb'
+    volumes:
+      - *localtime-mount
+      - *cyclonedds-mount
+      - ./config_control_source_mux_left.yml:/workspace/config_control_source_mux.yml
+    environment:
+      <<: [*common-ros-env, *common-app-env]
+      MUX_NAMESPACE: /left
+    cpuset: "${FR3_NON_RT_CPUSET:-}"
+
+  control-source-mux-right:
+    image: registry.localhost/labs/control-source-mux:latest
+    container_name: control-source-mux-right
+    profiles: ["robot"]
+    <<: *host-service
+    shm_size: '1gb'
+    volumes:
+      - *localtime-mount
+      - *cyclonedds-mount
+      - ./config_control_source_mux_right.yml:/workspace/config_control_source_mux.yml
+    environment:
+      <<: [*common-ros-env, *common-app-env]
+      MUX_NAMESPACE: /right
+    cpuset: "${FR3_NON_RT_CPUSET:-}"

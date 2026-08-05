@@ -1,0 +1,16 @@
+# Right arm arbitration. See config_control_source_mux_left.yml for the rationale.
+/**:
+  ros__parameters:
+    active_source: idle
+    control_hz: 15.0
+    max_source_age_s: 0.5
+    minimum_hold_ticks: 3
+    vr_arm_topic: /right/source/vr/joint_states
+    policy_arm_topic: /right/source/policy/joint_states
+    vr_gripper_topic: /right/leader/gripper/gripper_client/target_gripper_width_percent
+    policy_gripper_topic: /right/source/policy/gripper/gripper_client/target_gripper_width_percent
+    robot_state_topic: /right_franka_robot_state_broadcaster/robot_state
+    vr_engaged_topic: /right/source/vr/engaged
+    arm_output_topic: /right/follower/vr/joint_states
+    gripper_output_topic: /right/follower/gripper/gripper_client/target_gripper_width_percent
+    status_topic: /right/control_source_mux/status

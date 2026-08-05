@@ -41,3 +41,12 @@ docker_build(
     target="dev",
 )
 dc_resource("franka-vr", labels=["input"])
+
+docker_build(
+    "registry.localhost/labs/control-source-mux:latest",
+    "../../services",
+    dockerfile="../../services/actuators/control-source-mux/control-source-mux.dockerfile",
+    build_args=args, target="dev",
+)
+dc_resource("control-source-mux-left", labels=["actuators"])
+dc_resource("control-source-mux-right", labels=["actuators"])

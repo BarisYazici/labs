@@ -1,0 +1,20 @@
+# Left arm arbitration. control-source-mux is the SOLE publisher of
+# /left/follower/vr/joint_states -- the topic left_joint_follower_controller
+# watches with its 0.5 s FAULT_HOLD watchdog (ARCHITECTURE.md section 4.2).
+# There is no franka-policy on this stack; the policy_* topics never receive a
+# message and the mux's freshness check makes `policy` unselectable.
+/**:
+  ros__parameters:
+    active_source: idle
+    control_hz: 15.0
+    max_source_age_s: 0.5
+    minimum_hold_ticks: 3
+    vr_arm_topic: /left/source/vr/joint_states
+    policy_arm_topic: /left/source/policy/joint_states
+    vr_gripper_topic: /left/leader/gripper/gripper_client/target_gripper_width_percent
+    policy_gripper_topic: /left/source/policy/gripper/gripper_client/target_gripper_width_percent
+    robot_state_topic: /left_franka_robot_state_broadcaster/robot_state
+    vr_engaged_topic: /left/source/vr/engaged
+    arm_output_topic: /left/follower/vr/joint_states
+    gripper_output_topic: /left/follower/gripper/gripper_client/target_gripper_width_percent
+    status_topic: /left/control_source_mux/status
