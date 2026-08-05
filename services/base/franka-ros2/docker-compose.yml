@@ -1,4 +1,5 @@
 services:
+  # v3.4.0 -- the image fr3_droid consumes. Do not change.
   franka-ros2:
     image: ${DOCKER_REGISTRY:-registry.localhost}/labs/franka-ros2:latest
     build:
@@ -7,3 +8,21 @@ services:
       args:
         ROS_DISTRIBUTION: jazzy
         FRANKA_ROS2_VERSION: v3.4.0
+        FRANKA_ROS2_REF_KIND: tag
+
+  # jazzy pin 73a1501 -- the mobile FR3 duo stack (TMR base, spine, FR3v2 arms).
+  # Separate tag so the fr3_droid image above is never rebuilt by mobile work.
+  # Behind the `mobile` profile so a plain `task build SERVICE=franka-ros2`
+  # (which runs `docker compose build` with no service argument) does NOT build
+  # it -- fr3_droid builds must stay exactly as fast and as isolated as today.
+  franka-ros2-jazzy:
+    profiles: ["mobile"]
+    image: ${DOCKER_REGISTRY:-registry.localhost}/labs/franka-ros2:jazzy-73a1501
+    build:
+      context: .
+      dockerfile: franka-ros2.dockerfile
+      args:
+        ROS_DISTRIBUTION: jazzy
+        FRANKA_ROS2_VERSION: 73a1501
+        FRANKA_ROS2_REF_KIND: commit
+        FRANKA_DESCRIPTION_REF: 72baf5b

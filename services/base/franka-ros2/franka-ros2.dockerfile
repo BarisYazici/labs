@@ -12,6 +12,10 @@ ARG ROS_DISTRIBUTION
 ENV PYTHONUNBUFFERED=1
 
 ARG FRANKA_ROS2_VERSION=v3.4.0
+# How to resolve FRANKA_ROS2_VERSION: "tag" (branch or tag name, shallow clone -- the
+# v3.4.0 path fr3_droid uses) or "commit" (raw SHA; git clone --branch cannot take one,
+# so we init+fetch the single object instead). Default keeps the v3.4.0 build identical.
+ARG FRANKA_ROS2_REF_KIND=tag
 # Empty => use the libfranka pinned by franka_ros2's dependency.repos (0.20.5).
 ARG LIBFRANKA_VERSION=
 
@@ -26,9 +30,22 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
 WORKDIR /workspace
 SHELL ["/bin/bash", "-c"]
 
-# Clone franka_ros2 (v3.4.0) + vcs-import its blessed dependency set, then init submodules.
+# Clone franka_ros2 at the pinned ref + vcs-import its blessed dependency set, then init submodules.
+# Note: "commit" mode resolves FRANKA_ROS2_VERSION (may be an abbreviated SHA) to a full 40-char
+# SHA via the GitHub API first -- GitHub's smart-HTTP upload-pack rejects abbreviated "want" SHAs
+# even though it will fetch any full, reachable (non-tip) commit SHA.
 RUN mkdir -p /workspace/src && cd /workspace/src && \
-    git clone --branch ${FRANKA_ROS2_VERSION} --depth 1 https://github.com/frankarobotics/franka_ros2.git && \
+    if [ "${FRANKA_ROS2_REF_KIND}" = "commit" ]; then \
+      FULL_SHA=$(python3 -c "import json,urllib.request; print(json.load(urllib.request.urlopen('https://api.github.com/repos/frankarobotics/franka_ros2/commits/${FRANKA_ROS2_VERSION}'))['sha'])") && \
+      mkdir franka_ros2 && cd franka_ros2 && \
+      git init -q && \
+      git remote add origin https://github.com/frankarobotics/franka_ros2.git && \
+      git fetch --depth 1 origin "${FULL_SHA}" && \
+      git checkout -q FETCH_HEAD && \
+      cd ..; \
+    else \
+      git clone --branch ${FRANKA_ROS2_VERSION} --depth 1 https://github.com/frankarobotics/franka_ros2.git; \
+    fi && \
     vcs import . < franka_ros2/dependency.repos && \
     if [ -n "${LIBFRANKA_VERSION}" ]; then \
       cd libfranka && git fetch --tags origin && git checkout "${LIBFRANKA_VERSION}" && cd ..; \
