@@ -18,6 +18,13 @@ ros2_in_stack() {
     "source /opt/ros/jazzy/setup.bash && source /workspace/src/install/setup.bash && $*"
 }
 
+bounded_probe() {            # bounded_probe <ros2-command-string> <timeout_s>
+  local cmd="$1" t="$2"
+  # Same rationale as wait_for_state below: `timeout` execs a fresh process, so
+  # ros2_in_stack has to be re-declared inside the bash -c subshell it spawns.
+  timeout "${t}" bash -c "$(declare -f ros2_in_stack); CTR='${CTR}'; ros2_in_stack \"${cmd}\""
+}
+
 wait_for_state() {           # wait_for_state <arm> <expected> <timeout_s>
   local arm="$1" want="$2" timeout="$3" deadline
   deadline=$(( $(date +%s) + timeout ))
@@ -37,6 +44,22 @@ wait_for_state() {           # wait_for_state <arm> <expected> <timeout_s>
   return 1
 }
 
+probe_mux_status() {          # probe_mux_status <arm> <timeout_s>
+  local arm="$1" timeout="$2" deadline
+  deadline=$(( $(date +%s) + timeout ))
+  while [ "$(date +%s)" -lt "${deadline}" ]; do
+    # Same hard rule as wait_for_state: an idle/not-yet-up mux publishes nothing,
+    # so `ros2 topic echo --once` must never run unbounded here either -- bound
+    # every attempt and retry inside the deadline loop.
+    if bounded_probe "ros2 topic echo --once /${arm}/control_source_mux/status" 3 2>/dev/null; then
+      return 0
+    fi
+    sleep 0.5
+  done
+  echo "  ${arm}: mux status TIMED OUT (no status publisher yet)" >&2
+  return 1
+}
+
 echo "== releasing grips? make sure both Quest grips are OPEN before continuing =="
 
 for arm in "${ARMS[@]}"; do
@@ -53,10 +76,12 @@ done
 
 for arm in "${ARMS[@]}"; do
   echo "== ${arm}: select the VR source on the mux =="
-  ros2_in_stack "ros2 param set /${arm}/control_source_mux active_source vr"
+  bounded_probe "ros2 param set /${arm}/control_source_mux active_source vr" 3 \
+    || echo "  ${arm}: param set TIMED OUT" >&2
   # Read back: the mux may REJECT the selection (stale source, or VR engaged).
-  ros2_in_stack "ros2 param get /${arm}/control_source_mux active_source"
-  ros2_in_stack "ros2 topic echo --once /${arm}/control_source_mux/status"
+  bounded_probe "ros2 param get /${arm}/control_source_mux active_source" 3 \
+    || echo "  ${arm}: param get TIMED OUT" >&2
+  probe_mux_status "${arm}" 5 || true
 done
 
 echo "== done. Both arms FOLLOWING, both muxes on 'vr'. =="
