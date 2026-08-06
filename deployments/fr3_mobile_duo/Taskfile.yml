@@ -55,7 +55,7 @@ tasks:
 
   stop:
     cmds:
-      - docker compose down --remove-orphans
+      - COMPOSE_PROFILES={{.PROFILES}} docker compose down --remove-orphans
 
   logs:
     cmds:
