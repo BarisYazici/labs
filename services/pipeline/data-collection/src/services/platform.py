@@ -7,6 +7,7 @@ propagating — one broken ROS surface must never take down the rest of the payl
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Protocol
@@ -114,6 +115,10 @@ class PlatformService:
         self._spine = spine_client
         self._base = base_client
         self._base_stale_after_s = base_stale_after_s
+        # One lock per declared arm (not one global lock): concurrent engage/stop
+        # calls for the *same* arm must serialize (see engage_arm's docstring for
+        # why), but left and right must not block on each other.
+        self._arm_locks: dict[str, threading.Lock] = {arm.name: threading.Lock() for arm in registry.arms}
 
     def status(self) -> PlatformStatus:
         """Aggregate every declared unit's live state, isolating per-unit failures."""
@@ -215,52 +220,67 @@ class PlatformService:
         An arm already FOLLOWING with the mux already on ``vr`` is a no-op success.
         An arm whose coordinator state cannot be read is an error, not a guess.
 
+        Held under this arm's lock for the whole read-state -> sequence span: the
+        coordinator rejects ``get_ready`` from any non-``IDLE`` state, so a second
+        engage call that read the coordinator's state while a first call was
+        mid-sequence could read a stale/transitional state and drive the coordinator
+        through a spurious rejected step. Serializing per arm (not globally) means
+        left and right never block on each other.
+
         Raises:
             UnknownUnitError: If ``name`` is not a declared arm.
         """
         client = self._client_for(name)
-        state = self._safe_state(client)
-        source = self._safe_source(client)
-        if state == "UNKNOWN":
-            # The coordinator rejects get_ready from any non-IDLE state (success=false,
-            # no state change), so running the sequence blind reports the wrong cause.
-            detail = f"{self._registry.arm(name).state_topic} has no readable value"
-            return UnitActionResponse(
-                status="error",
-                unit=name,
-                message=(
-                    f"Arm {name!r}: coordinator state unreadable ({detail}); "
-                    "refusing to run the engage sequence blind"
-                ),
-                steps=[StepResult(step="read_state", ok=False, detail=detail)],
-            )
-        if state == "FOLLOWING" and source == "vr":
-            return UnitActionResponse(
-                status="success",
-                unit=name,
-                message=f"Arm {name!r} is already FOLLOWING with the VR source selected",
-                steps=[StepResult(step="already_engaged", ok=True)],
-            )
-        sequence: list[tuple[str, Callable[[], None]]] = []
-        if state != "FOLLOWING":
-            if state not in ("READY", "SYNCING"):
-                sequence.append(("get_ready", lambda: client.trigger("get_ready")))
-                sequence.append(("wait_ready", lambda: client.wait_for_state({"READY"}, ENGAGE_STATE_TIMEOUT_S)))
-            sequence.append(("start_operating", lambda: client.trigger("start_operating")))
-            sequence.append(
-                ("wait_following", lambda: client.wait_for_state({"FOLLOWING"}, ENGAGE_STATE_TIMEOUT_S))
-            )
-        sequence.append(("select_vr", lambda: client.set_active_source("vr")))
-        return self._run_sequence(name, sequence, success_message=f"Arm {name!r} engaged on the VR source")
+        with self._arm_locks[name]:
+            state = self._safe_state(client)
+            source = self._safe_source(client)
+            if state == "UNKNOWN":
+                # The coordinator rejects get_ready from any non-IDLE state (success=false,
+                # no state change), so running the sequence blind reports the wrong cause.
+                detail = f"{self._registry.arm(name).state_topic} has no readable value"
+                return UnitActionResponse(
+                    status="error",
+                    unit=name,
+                    message=(
+                        f"Arm {name!r}: coordinator state unreadable ({detail}); "
+                        "refusing to run the engage sequence blind"
+                    ),
+                    steps=[StepResult(step="read_state", ok=False, detail=detail)],
+                )
+            if state == "FOLLOWING" and source == "vr":
+                return UnitActionResponse(
+                    status="success",
+                    unit=name,
+                    message=f"Arm {name!r} is already FOLLOWING with the VR source selected",
+                    steps=[StepResult(step="already_engaged", ok=True)],
+                )
+            sequence: list[tuple[str, Callable[[], None]]] = []
+            if state != "FOLLOWING":
+                if state not in ("READY", "SYNCING"):
+                    sequence.append(("get_ready", lambda: client.trigger("get_ready")))
+                    sequence.append(
+                        ("wait_ready", lambda: client.wait_for_state({"READY"}, ENGAGE_STATE_TIMEOUT_S))
+                    )
+                sequence.append(("start_operating", lambda: client.trigger("start_operating")))
+                sequence.append(
+                    ("wait_following", lambda: client.wait_for_state({"FOLLOWING"}, ENGAGE_STATE_TIMEOUT_S))
+                )
+            sequence.append(("select_vr", lambda: client.set_active_source("vr")))
+            return self._run_sequence(name, sequence, success_message=f"Arm {name!r} engaged on the VR source")
 
     def stop_arm(self, name: str) -> UnitActionResponse:
-        """Call ``/<name>/controller_coordinator/stop`` for one arm."""
+        """Call ``/<name>/controller_coordinator/stop`` for one arm.
+
+        Held under the same per-arm lock as ``engage_arm`` so a stop can never
+        interleave with a concurrent engage of the same arm.
+        """
         client = self._client_for(name)
-        return self._run_sequence(
-            name,
-            [("stop", lambda: client.trigger("stop"))],
-            success_message=f"Arm {name!r} stopped",
-        )
+        with self._arm_locks[name]:
+            return self._run_sequence(
+                name,
+                [("stop", lambda: client.trigger("stop"))],
+                success_message=f"Arm {name!r} stopped",
+            )
 
     def _run_sequence(
         self, unit: str, steps: list[tuple[str, Callable[[], None]]], success_message: str

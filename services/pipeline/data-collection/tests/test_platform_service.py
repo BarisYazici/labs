@@ -1,3 +1,6 @@
+import threading
+import time
+
 import pytest
 
 from configs.station import StationConfig
@@ -209,6 +212,29 @@ def test_engage_runs_the_engage_sh_sequence_in_order():
     ]
 
 
+def test_engage_from_ready_skips_get_ready_and_wait_ready():
+    # transition_to_ready() only succeeds from IDLE; an arm already READY must
+    # enter the sequence at start_operating, not re-issue get_ready.
+    arm = FakeArm(state="READY", source="idle")
+    service = make_service(arms={"left": arm, "right": FakeArm()})
+    result = service.engage_arm("left")
+    assert result.status == "success"
+    assert [step.step for step in result.steps] == ["start_operating", "wait_following", "select_vr"]
+    assert arm.calls == ["start_operating", "wait:['FOLLOWING']", "mux:vr"]
+
+
+def test_engage_from_syncing_skips_get_ready_and_wait_ready():
+    # start_operating() no-ops (returns success, no state change) when called from
+    # SYNCING per the coordinator C++; the call list is still correct here because
+    # the sequence only cares that get_ready/wait_ready are skipped for SYNCING too.
+    arm = FakeArm(state="SYNCING", source="idle")
+    service = make_service(arms={"left": arm, "right": FakeArm()})
+    result = service.engage_arm("left")
+    assert result.status == "success"
+    assert [step.step for step in result.steps] == ["start_operating", "wait_following", "select_vr"]
+    assert arm.calls == ["start_operating", "wait:['FOLLOWING']", "mux:vr"]
+
+
 def test_engage_is_idempotent_when_already_following_on_vr():
     arm = FakeArm(state="FOLLOWING", source="vr")
     service = make_service(arms={"left": arm, "right": FakeArm()})
@@ -276,3 +302,49 @@ def test_actions_on_an_unknown_arm_raise_unknown_unit():
     service = make_service()
     with pytest.raises(UnknownUnitError):
         service.engage_arm("middle")
+
+
+def test_engage_serializes_per_arm_so_a_concurrent_call_sees_the_finished_state():
+    """Two concurrent engage_arm("left") calls must not interleave.
+
+    Without a lock held across the whole read-state -> sequence span, a second
+    call can read the coordinator's transitional (pre-FOLLOWING) state while a
+    first call is mid-sequence, then drive get_ready into a spurious rejection
+    (the coordinator only accepts get_ready from IDLE). With the per-arm lock,
+    whichever call runs second only starts after the first has fully committed
+    the arm to FOLLOWING/vr, so it always resolves as the idempotent no-op —
+    mirroring test_concurrent_transitions_are_serialized's structure in
+    test_control_mode_service.py: widen the race window with a sleep inside the
+    action under test, run both concurrently, and assert an order-independent
+    property of the outcome rather than depending on which thread wins.
+    """
+    arm = FakeArm(state="IDLE", source="idle")
+    original_trigger = arm.trigger
+
+    def slow_trigger(action):
+        if action == "get_ready":
+            time.sleep(0.05)
+        original_trigger(action)
+
+    arm.trigger = slow_trigger  # type: ignore[method-assign]
+
+    service = make_service(arms={"left": arm, "right": FakeArm()})
+    results: list = [None, None]
+
+    def run(i):
+        results[i] = service.engage_arm("left")
+
+    threads = [threading.Thread(target=run, args=(i,)) for i in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=5.0)
+
+    assert all(result is not None for result in results)
+    assert all(result.status == "success" for result in results)
+    step_lists = sorted(tuple(step.step for step in result.steps) for result in results)
+    full_sequence = ("get_ready", "wait_ready", "start_operating", "wait_following", "select_vr")
+    already_engaged = ("already_engaged",)
+    assert step_lists == sorted([full_sequence, already_engaged])
+    # The winner ran the sequence exactly once; the loser issued no ROS calls at all.
+    assert arm.calls == ["get_ready", "wait:['READY']", "start_operating", "wait:['FOLLOWING']", "mux:vr"]
