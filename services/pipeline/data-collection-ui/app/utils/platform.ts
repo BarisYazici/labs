@@ -98,8 +98,14 @@ export function armCardModel(arm: ArmStatus): {
     source: arm.mux_source,
     tone: armTone(arm),
     error: arm.error,
-    canEngage: arm.coordinator_state === 'IDLE',
-    canStop: arm.coordinator_state === 'FOLLOWING' || arm.coordinator_state === 'SYNCING' || arm.coordinator_state === 'READY',
+    // Engage truth table: IDLE/READY/SYNCING all make real progress (READY/SYNCING resume a
+    // stalled sequence); FOLLOWING is excluded because engaging an already-following arm is a
+    // no-op the button would just confuse the operator with; UNKNOWN is refused by the backend.
+    canEngage: arm.coordinator_state === 'IDLE' || arm.coordinator_state === 'READY' || arm.coordinator_state === 'SYNCING',
+    // stop_arm has NO state precondition on the backend (transition_to_idle is a no-op when
+    // already IDLE), so Stop must stay available in every state, including UNKNOWN — that is
+    // exactly when the operator most needs the control.
+    canStop: true,
   }
 }
 

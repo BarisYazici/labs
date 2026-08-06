@@ -39,6 +39,23 @@ describe('healthChips', () => {
     expect(healthChips(MOBILE)[1].value).toBe('Idle · IDLE')
   })
 
+  it('maps every known mux source to its operator label, and falls back to Unknown for anything else', () => {
+    const withSource = (mux_source: string): PlatformStatus => ({
+      ...DROID,
+      arms: { fr3: { ...DROID.arms.fr3, mux_source, coordinator_state: 'IDLE' } },
+    })
+    expect(healthChips(withSource('policy'))[0].value).toBe('Inference · IDLE')
+    expect(healthChips(withSource('mixed'))[0].value).toBe('Mixed · IDLE')
+    expect(healthChips(withSource('bogus'))[0].value).toBe('Unknown · IDLE')
+  })
+
+  it('marks READY and SYNCING arms with a warning tone', () => {
+    const ready: PlatformStatus = { ...DROID, arms: { fr3: { ...DROID.arms.fr3, coordinator_state: 'READY' } } }
+    const syncing: PlatformStatus = { ...DROID, arms: { fr3: { ...DROID.arms.fr3, coordinator_state: 'SYNCING' } } }
+    expect(healthChips(ready)[0].tone).toBe('warning')
+    expect(healthChips(syncing)[0].tone).toBe('warning')
+  })
+
   it('renders a unit error in place of the state and turns the chip negative', () => {
     const broken: PlatformStatus = {
       ...MOBILE,
@@ -55,6 +72,38 @@ describe('healthChips', () => {
     expect(healthChips(split)[2].value).toBe('ROS unreachable')
     expect(healthChips(faulted)[2].value).toBe('Fault')
     expect(healthChips(faulted)[2].tone).toBe('negative')
+  })
+
+  it('marks a SwitchedOn spine positive and any other reachable state warning', () => {
+    expect(healthChips(MOBILE)[2].tone).toBe('positive')
+    const switchingOn: PlatformStatus = { ...MOBILE, spine: { ...MOBILE.spine!, state: 'SwitchingOn' } }
+    expect(healthChips(switchingOn)[2].tone).toBe('warning')
+  })
+
+  it('mirrors base aliveness in the chip tone', () => {
+    expect(healthChips(MOBILE)[3].tone).toBe('positive')
+    const stale: PlatformStatus = { ...MOBILE, base: { ...MOBILE.base!, alive: false } }
+    expect(healthChips(stale)[3].tone).toBe('negative')
+  })
+
+  it('carries ok independently of tone, and surfaces per-unit diagnostic detail in title', () => {
+    const chips = healthChips(MOBILE)
+    // right is IDLE with no error: ok is true even though tone is neutral (not positive).
+    expect(chips[1].ok).toBe(true)
+    expect(chips[1].tone).toBe('neutral')
+    expect(chips[1].title).toBe('active_source=idle state=idle')
+
+    const erroredArm: PlatformStatus = {
+      ...MOBILE,
+      arms: { ...MOBILE.arms, right: { ...MOBILE.arms.right, error: 'boom' } },
+    }
+    expect(healthChips(erroredArm)[1].ok).toBe(false)
+
+    // spine reachable and Fault: ok is still true (error field unset) even though tone is negative.
+    const faulted: PlatformStatus = { ...MOBILE, spine: { ...MOBILE.spine!, state: 'Fault' } }
+    const faultedChip = healthChips(faulted)[2]
+    expect(faultedChip.ok).toBe(true)
+    expect(faultedChip.tone).toBe('negative')
   })
 
   it('returns no chips for an empty registry', () => {
@@ -87,6 +136,24 @@ describe('card models', () => {
     expect(armCardModel(MOBILE.arms.left).canStop).toBe(true)
   })
 
+  it('gates engage on the full coordinator_state truth table', () => {
+    const withState = (coordinator_state: string) => armCardModel({ ...MOBILE.arms.right, coordinator_state })
+    expect(withState('IDLE').canEngage).toBe(true)
+    expect(withState('READY').canEngage).toBe(true)
+    expect(withState('SYNCING').canEngage).toBe(true)
+    expect(withState('FOLLOWING').canEngage).toBe(false)
+    expect(withState('UNKNOWN').canEngage).toBe(false)
+  })
+
+  it('keeps stop available in every coordinator_state, including UNKNOWN, since stop_arm has no state precondition', () => {
+    const withState = (coordinator_state: string) => armCardModel({ ...MOBILE.arms.right, coordinator_state })
+    expect(withState('IDLE').canStop).toBe(true)
+    expect(withState('READY').canStop).toBe(true)
+    expect(withState('SYNCING').canStop).toBe(true)
+    expect(withState('FOLLOWING').canStop).toBe(true)
+    expect(withState('UNKNOWN').canStop).toBe(true)
+  })
+
   it('formats the spine height in mm and never exposes a jog control', () => {
     expect(spineCardModel(MOBILE.spine!).heightMm).toBe('250.0 mm')
     expect(spineCardModel({ ...MOBILE.spine!, position_mm: null }).heightMm).toBe('—')
@@ -95,5 +162,10 @@ describe('card models', () => {
   it('labels base freshness from the newest of the two topics', () => {
     expect(baseCardModel(MOBILE.base!).ageLabel).toBe('0.02 s')
     expect(baseCardModel({ ...MOBILE.base!, alive: false, last_twist_age_s: null, last_odom_age_s: null }).ageLabel).toBe('no data')
+  })
+
+  it('mirrors base aliveness in the card tone', () => {
+    expect(baseCardModel(MOBILE.base!).tone).toBe('positive')
+    expect(baseCardModel({ ...MOBILE.base!, alive: false }).tone).toBe('negative')
   })
 })
