@@ -15,6 +15,15 @@ echo "echo CYCLONEDDS_URI: \$CYCLONEDDS_URI" >>~/.bashrc
 source /opt/ros/jazzy/setup.bash
 echo "source /opt/ros/jazzy/setup.bash" >>~/.bashrc
 
+# franka_spine_msgs (mobile-duo lift spine, colcon-built in data-collection.dockerfile's
+# deps stage). fr3_droid deployments never call spine services, but the workspace is
+# always built into this shared image, so always source it. RosSpineClient.__init__
+# imports franka_spine_msgs.srv lazily and build_platform_service tolerates it being
+# missing, so this is defense in depth, not the only thing standing between a missing
+# module and a crash-looping container.
+source /workspace/franka_ros2_src/install/setup.bash
+echo "source /workspace/franka_ros2_src/install/setup.bash" >>~/.bashrc
+
 # For debugging
 # sleep infinity
 

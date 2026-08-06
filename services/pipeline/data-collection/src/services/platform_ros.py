@@ -28,6 +28,7 @@ import rclpy.client  # type: ignore
 import rclpy.node  # type: ignore
 import rclpy.qos  # type: ignore
 from geometry_msgs.msg import TwistStamped  # type: ignore
+from loguru import logger
 from nav_msgs.msg import Odometry  # type: ignore
 from rcl_interfaces.msg import Parameter, ParameterType, ParameterValue  # type: ignore
 from rcl_interfaces.srv import GetParameters, SetParametersAtomically  # type: ignore
@@ -339,6 +340,15 @@ class RosBaseClient:
 def build_platform_service(registry: PlatformRegistry, robot_service: FrankaRobotService) -> PlatformService:
     """Build a ``PlatformService`` wired to real ROS clients for ``registry``'s units.
 
+    A declared spine whose ``franka_spine_msgs`` package is missing from this image
+    (data-collection.dockerfile's ``deps`` stage colcon-builds it unconditionally so
+    fr3_droid and fr3_mobile_duo share one image, but an image built before that
+    stage existed, or a partial/rolled-back deploy, can still hit this) must not
+    take the whole app down: the spine client is left unconstructed and the
+    registry's declaration plus the failure reason travel into ``PlatformService``
+    so ``/api/v1/platform`` can still surface a per-unit spine error instead of a
+    missing/absent spine block.
+
     Raises:
         RuntimeError: If the robot service's ROS node is unavailable.
     """
@@ -347,12 +357,22 @@ def build_platform_service(registry: PlatformRegistry, robot_service: FrankaRobo
     node = robot_service.node
 
     arm_clients: dict[str, ArmClient] = {unit.name: RosArmClient(node, unit) for unit in registry.arms}
-    spine_client: SpineClient | None = RosSpineClient(node) if registry.has_spine else None
+
+    spine_client: SpineClient | None = None
+    spine_error: str | None = None
+    if registry.has_spine:
+        try:
+            spine_client = RosSpineClient(node)
+        except ModuleNotFoundError as exc:
+            spine_error = f"franka_spine_msgs not installed in this image ({exc})"
+            logger.error(f"Spine declared but unavailable: {spine_error}")
+
     base_client: BaseClient | None = RosBaseClient(node) if registry.has_base else None
 
     return PlatformService(
         registry=registry,
         arm_clients=arm_clients,
         spine_client=spine_client,
+        spine_error=spine_error,
         base_client=base_client,
     )

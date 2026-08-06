@@ -19,8 +19,40 @@ RUN apt-get update \
     ros-jazzy-cv-bridge \
     ros-jazzy-ros2-control \
     ros-jazzy-ros2-controllers \
+    git build-essential cmake python3-colcon-common-extensions \
+    ros-jazzy-ament-cmake ros-jazzy-rosidl-default-generators \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /workspace
+
+# --- franka_spine_msgs (mobile-duo lift spine) --------------------------------------
+# Interfaces-only package from the labs franka_ros2 jazzy pin. This image is shared
+# between fr3_droid (no spine) and fr3_mobile_duo (spine); building it unconditionally
+# keeps the two deployments on one image instead of forking data-collection the way
+# franka-vr/franka-vr-mobile do. Same pin as services/actuators/franka-spine's base
+# image (registry.localhost/labs/franka-ros2:jazzy-73a1501) and franka-vr-mobile's
+# FRANKA_ROS2_VERSION build arg, so all three stay on the same franka_ros2 revision.
+# See services/pipeline/data-collection/src/services/platform_ros.py's RosSpineClient,
+# which imports franka_spine_msgs.srv lazily (not at module scope) precisely because
+# it's absent from the vanilla-ROS layer above and only exists once this stage runs.
+ARG FRANKA_ROS2_VERSION=73a1501d76efa2bc4bf09cb2af9c2b72c2c642da
+# "tag" (branch/tag name) or "commit" (raw SHA); mirrors franka-vr.dockerfile.
+ARG FRANKA_ROS2_REF_KIND=commit
+ARG FRANKA_MSG_PACKAGES=franka_spine_msgs
+SHELL ["/bin/bash", "-c"]
+RUN if [ "${FRANKA_ROS2_REF_KIND}" = "commit" ]; then \
+      mkdir -p /workspace/franka_ros2_src && cd /workspace/franka_ros2_src && \
+      git init -q && \
+      git remote add origin https://github.com/frankarobotics/franka_ros2.git && \
+      git fetch --depth 1 origin "${FRANKA_ROS2_VERSION}" && \
+      git checkout -q FETCH_HEAD; \
+    else \
+      git clone --depth 1 -b ${FRANKA_ROS2_VERSION} \
+        https://github.com/frankarobotics/franka_ros2.git /workspace/franka_ros2_src; \
+    fi && \
+    source /opt/ros/jazzy/setup.bash && \
+    cd /workspace/franka_ros2_src && colcon build --packages-up-to ${FRANKA_MSG_PACKAGES}
 
 WORKDIR /workspace
 

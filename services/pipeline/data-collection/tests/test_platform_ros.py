@@ -17,6 +17,7 @@ M10 (Task 4 fix-round-1): regression coverage for
 
 from __future__ import annotations
 
+import sys
 import time
 from collections.abc import Callable
 from typing import Any
@@ -24,8 +25,8 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from services.platform_registry import BASE_ODOM_TOPIC, ArmUnit
-from services.platform_ros import RosArmClient, RosBaseClient
+from services.platform_registry import BASE_ODOM_TOPIC, ArmUnit, PlatformRegistry
+from services.platform_ros import RosArmClient, RosBaseClient, build_platform_service
 
 
 def make_unit(name: str = "left") -> ArmUnit:
@@ -116,3 +117,37 @@ def test_base_client_odom_age_accounting_fresh_vs_stale() -> None:
     stale_age = client.last_odom_age_s()
     assert stale_age is not None
     assert stale_age > fresh_age
+
+
+def test_build_platform_service_degrades_gracefully_when_franka_spine_msgs_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Escaped-defect regression: the vanilla-ROS-jazzy data-collection image (no
+    colcon-built franka_spine_msgs layer) crash-looped on startup because
+    RosSpineClient's lazy import raised ModuleNotFoundError straight out of
+    build_platform_service, and only RuntimeError is tolerated at the lifespan
+    call site (see main.py's _init_platform_service_or_warn). Hiding the module
+    via sys.modules (set to None, which forces the import machinery to raise
+    ModuleNotFoundError regardless of whether this test runs on a real-ROS or a
+    conftest-stubbed machine) reproduces exactly that missing-package condition.
+
+    build_platform_service must swallow it, build the service with no spine
+    client, and let PlatformService.status() surface a per-unit spine error
+    instead of leaving the whole app dead.
+    """
+    monkeypatch.setitem(sys.modules, "franka_spine_msgs", None)
+    monkeypatch.setitem(sys.modules, "franka_spine_msgs.srv", None)
+
+    registry = PlatformRegistry(
+        arms=(make_unit(),), has_spine=True, has_base=False, inference_enabled=True
+    )
+    robot_service = MagicMock()
+    robot_service.node = make_node()
+
+    service = build_platform_service(registry, robot_service)
+    status = service.status()
+
+    assert status.spine is not None
+    assert status.spine.ros_reachable is False
+    assert status.spine.error is not None
+    assert "franka_spine_msgs not installed" in status.spine.error

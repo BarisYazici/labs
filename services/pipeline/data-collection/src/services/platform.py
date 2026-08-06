@@ -111,18 +111,28 @@ class BaseClient(Protocol):
 class PlatformService:
     """Aggregates live state for every unit a deployment's registry declares."""
 
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         registry: PlatformRegistry,
         arm_clients: dict[str, ArmClient],
         spine_client: SpineClient | None = None,
+        spine_error: str | None = None,
         base_client: BaseClient | None = None,
         base_stale_after_s: float = BASE_STALE_AFTER_S,
     ) -> None:
-        """Store the registry and per-unit clients used to build ``status()``."""
+        """Store the registry and per-unit clients used to build ``status()``.
+
+        ``spine_error`` covers a spine that the registry declares but whose ROS
+        client could not be constructed (e.g. ``franka_spine_msgs`` missing from
+        this image) -- distinct from ``registry.has_spine`` being ``False``, which
+        means no spine was ever declared. When both a client and this error are
+        absent, a declared-but-unreachable spine falls back to a generic message
+        rather than silently reporting a healthy-looking status.
+        """
         self._registry = registry
         self._arm_clients = arm_clients
         self._spine = spine_client
+        self._spine_error = spine_error
         self._base = base_client
         self._base_stale_after_s = base_stale_after_s
         # One lock per declared arm (not one global lock): concurrent engage/stop
@@ -143,7 +153,10 @@ class PlatformService:
             arms[unit.name] = self._arm_status(unit.name)
         return PlatformStatus(
             arms=arms,
-            spine=self._spine_status() if self._spine is not None else None,
+            # A declared spine always reports a status block, even with no client
+            # (see the constructor's ``spine_error`` docstring) -- only an
+            # undeclared spine omits the block entirely.
+            spine=self._spine_status() if self._registry.has_spine else None,
             base=self._base_status() if self._base is not None else None,
             inference_enabled=self._registry.inference_enabled,
         )
@@ -178,7 +191,16 @@ class PlatformService:
 
     def _spine_status(self) -> SpineStatus:
         client = self._spine
-        assert client is not None  # noqa: S101 - guarded by the caller
+        if client is None:
+            # Declared (registry.has_spine, or _spine_status wouldn't have been
+            # called) but no client -- e.g. franka_spine_msgs missing from this
+            # image (see build_platform_service). Surface it as a per-unit error,
+            # not a crash and not a silently-omitted spine block.
+            return SpineStatus(
+                state="UNKNOWN",
+                ros_reachable=False,
+                error=self._spine_error or "spine client unavailable",
+            )
         try:
             reading = client.get_state()
         except Exception as exc:
@@ -328,6 +350,10 @@ class PlatformService:
 
     def _require_spine(self) -> SpineClient:
         if self._spine is None:
+            if self._registry.has_spine:
+                raise SpineNotDeclaredError(
+                    f"Spine is declared but unavailable: {self._spine_error or 'no client'}"
+                )
             raise SpineNotDeclaredError("This deployment declares no spine unit")
         return self._spine
 
