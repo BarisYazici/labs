@@ -208,6 +208,17 @@ observed motion. This is a **PENDING-HUMAN** item for Task 25 Stage 4.
   of, the slowdown. Budget substantially more than "a few minutes" for a *second* cold compile in
   the same session, especially right after a long first one on a laptop-class CPU.
 
+- **`migrate-mobile` never exits 0; it stays `Up` and watches for file changes.** The `migrate`
+  image runs under `air` (Go live-reload), which keeps the process alive after a successful
+  migration instead of exiting. `docker ps` will show it `Up`, not `Exited (0)`; confirm success
+  via its logs (`docker logs migrate-mobile`, look for `Migrations applied successfully!`) instead
+  of exit status.
+
+- **`fault_reset_arm`'s `get_ready` step can crash the shared `ros2_control_node` (`SIGPIPE`,
+  exit `-13`) after a target-watchdog `FAULT_HOLD`, taking down both arms and the base.** See the
+  2026-08-06 gate entry below for the full repro and evidence. Not fixed as part of that
+  (verification-only) task; needs its own root-cause investigation.
+
 ## Verified in simulation
 
 - **Phase 1 (base only), 2026-08-05 — PASSED** (Task 11). Six-direction swerve base drive
@@ -251,3 +262,92 @@ observed motion. This is a **PENDING-HUMAN** item for Task 25 Stage 4.
   small rclpy harness mirroring `vr_teleop_node.py`'s `_tick_lift`/`_send_lift_goal` exactly) is not
   part of this repo; it lived only in the gate implementer's scratch directory and would need to be
   recreated (or a physical Quest used instead) to continue Steps 6-10.
+
+- **Live-sim end-to-end operator-UI gate, 2026-08-06 — PARTIAL: all steps PASSED
+  except the induced-arm-fault-and-recovery step, which FAILED on a real defect**
+  (Task 17). The sim was already up in `--mobile-duo --spine` mode with the full
+  stack running (`data-collection-mobile`, `data-collection-ui-mobile`,
+  `data-recorder-mobile`, `postgres-mobile` all `Up`, `migrate-mobile` applied its
+  migrations successfully — see Known limitations note below on why it stays `Up`
+  instead of exiting) and a physical Quest connected (a live operator was
+  headset-testing throughout this gate; `franka-vr-mobile` ran normally the whole
+  time, `base module enabled` / `lift module enabled` both logged, not
+  restart-looping — the PENDING-HUMAN precedent from Tasks 11/13/20/23 did not apply
+  this run). Detail per step:
+  - **Registry + aggregation** — PASSED. `GET /api/v1/platform` returned
+    `arms: {left, right}`, non-null `spine`/`base`, `inference_enabled: false`.
+  - **Type contract** — PASSED. Regenerated `types.d.ts` via
+    `docker exec data-collection-ui-mobile npx openapi-typescript
+    http://localhost:3011/openapi.json -o /workspace/app/api/data-collection/types.d.ts`
+    and diffed against `app/api/data-collection/platform.ts`: every field name and
+    every `| null` union matches for `ArmStatus`, `SpineStatus`, `BaseStatus`,
+    `PlatformStatus`. The generator additionally marks fields backed by a Pydantic
+    default (e.g. `mux_status`, `error`, `position_mm`) as TS-optional (`?`); this is
+    a cosmetic artifact of the generator reading "has a default" as "may be
+    omitted," not a real wire difference — the live `/api/v1/platform` payload
+    always includes every field. The prior checked-in `types.d.ts` was stale (built
+    against an inference-focused backend); the regenerated one correctly has no
+    `Inference*` schemas or `/api/v1/inference/*` paths, corroborating the negative
+    check below.
+  - **Engage all** — PASSED. Both arms reached `FOLLOWING` with `mux_source: vr`;
+    `ros2 topic echo --once /left/controller_coordinator/state` independently
+    confirmed `data: FOLLOWING`. A repeat `Engage All` returned `already_engaged` for
+    both arms with zero `Trigger`/state-change log lines after the two `[POST]
+    .../engage` lines (confirmed via `docker logs --since`).
+  - **Induced arm fault + recovery — FAILED (real defect, not fixed per this task's
+    verification-only scope).** Stopping `control-source-mux-left` while the left
+    arm was `FOLLOWING` correctly latched a `FAULT_HOLD` in the underlying
+    `left_joint_follower_controller` (`Target watchdog fault (target joint states
+    stale)`), which the coordinator surfaces as an automatic `FOLLOWING -> READY`
+    (by design — `FAULT_HOLD` is not itself a coordinator state, per
+    `controller_coordinator.hpp`). Calling `POST /api/v1/arms/left/fault-reset`
+    then crashed the whole `ros2_control_node` process inside `franka-robot-mobile`
+    (`exit code -13`, i.e. `SIGPIPE`) during the `get_ready` step's controller
+    switch, with no auto-respawn — killing **both** arms' control and the base
+    (`TmrHardware` shares the same node), not just the left arm being reset. This
+    violates the gate's explicit "the other arm's card must be unaffected
+    throughout" requirement and the "steps must list ... all `ok: true`" requirement
+    (`get_ready` reported `ok: false`, `"Failed to transition to READY state"`).
+    Recovery required restarting the `franka-robot-mobile` container (the one
+    restart this gate run's operating constraints permitted); both arms were then
+    re-engaged cleanly with the full 5-step sequence. **This is a FINDING for
+    follow-up, not addressed here**: `fault_reset_arm`'s `get_ready` step is not
+    safe to call while the shared `ros2_control_node` is mid-recovery from a
+    watchdog `FAULT_HOLD` on this rig; needs its own root-cause task before this gate
+    item can re-run clean.
+  - **Spine** — PASSED (outcome 1, ROS reachable). `curl -sk
+    https://127.0.0.10:8443/spine/api/state` → `"SwitchedOn"`; `.../position-mm` →
+    `{"position": 277}`; `GET /api/v1/platform`'s `spine` block matched exactly
+    (`state: SwitchedOn`, `position_mm: 277.0`, `ros_reachable: true`) — the
+    2026-08-06 split-brain outcome (`ROS unreachable`) did not occur this run.
+  - **Zero-camera COLLECT cycle** — PASSED. Two episodes were recorded via the
+    backend API directly (`POST /api/v1/recording/start|stop|save`) in `TELEOP`
+    mode: both reached `status: SAVED`, `processed: DEFAULT`, `shipped: DEFAULT`
+    (no forever-`PROCESSING` hang, confirming the no-data-processor path is
+    camera-less-safe) with non-empty MCAPs under
+    `${DATA_ROOT}/raw_episodes/<date>/<id>/mcap/`. `ros2 bag info` on the second
+    episode (chosen because it also exercises the gripper channel — see below) shows
+    both arms' `measured_joint_states` (27488 / 27484 msgs),
+    `/swerve_drive_controller/odom` (1374 msgs), and both grippers'
+    `target_gripper_width_percent` (1 / 401 msgs) all `> 0`; the spine action-status
+    topic had 1 message (no lift jog happened during the window, per the brief's
+    explicit allowance). `GET /api/v1/devices` returned zero `CAMERA`-type devices,
+    so the UI's camera-pane render loop is structurally empty — no broken tiles is a
+    code-path guarantee here, not just an observation. Note: the first episode's
+    left-gripper channel recorded 0 messages (nobody squeezed that controller's
+    trigger in that 15 s window — it is an event-driven command topic, not a
+    periodic state topic); the second episode's synthetic `ros2 topic pub --once`
+    to both grippers' target-width topics confirmed the channel itself records
+    correctly once a grip event fires.
+  - **Negative checks** — PASSED. `GET /api/v1/inference/status` on
+    `data-collection-mobile` → `404`. No `episode-viz-mobile` container and nothing
+    listening on `4110` (Replay is a known-unavailable affordance on this rig, per
+    Task 14/15 — not a defect). The *fr3_droid* backend on port `3001` was not
+    running during this gate, so its `spine/switch-on` 404 check is **not
+    applicable** this run (brief allows this: "if it is running").
+  - UI reachable at `http://localhost:4001` (`302` to `/collect`, final `200`).
+  Re-run recipe: with the sim and stack already up, re-run only the fault-reset
+  step (engage both arms, stop `control-source-mux-left` while `FOLLOWING`, restart
+  it, call `POST /api/v1/arms/left/fault-reset`) after the underlying
+  `ros2_control_node` SIGPIPE is root-caused and fixed; every other step in this
+  entry does not need repeating unless the sim itself changed.

@@ -118,10 +118,12 @@ export interface paths {
          * Stop Teleop
          * @description Stop teleoperation mode.
          *
-         *     Stops teleoperation and transitions the system back to IDLE state.
+         *     Returns the mux to IDLE, which tears down the teleop ROS nodes and
+         *     transitions the system back to IDLE state (fail-closed: hardware ownership
+         *     is revoked before teardown).
          *
          *     Args:
-         *         teleop_service: Injected TeleopService dependency.
+         *         control_mode_service: Runtime mode guard that owns the safe teardown.
          *
          *     Returns:
          *         TeleopResponse: Result of the stop teleoperation operation.
@@ -218,7 +220,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/v1/inference/config": {
+    "/api/v1/platform": {
         parameters: {
             query?: never;
             header?: never;
@@ -226,10 +228,14 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * Inference Config
-         * @description Get the inference target registry (default target and available targets).
+         * Get Platform
+         * @description Return live state for every declared unit.
+         *
+         *     Never fails because one unit is unreachable: that unit reports its own error.
+         *     A 503 here means the ROS node itself isn't connected, so no per-unit clients
+         *     exist yet at all (see ``get_platform_service_or_503``).
          */
-        get: operations["inference_config_api_v1_inference_config_get"];
+        get: operations["get_platform_api_v1_platform_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -238,27 +244,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/v1/inference/status": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Inference Status
-         * @description Get the current inference status and target reachability.
-         */
-        get: operations["inference_status_api_v1_inference_status_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/inference/start": {
+    "/api/v1/arms/{name}/engage": {
         parameters: {
             query?: never;
             header?: never;
@@ -268,17 +254,17 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Start Inference
-         * @description Start policy inference against ``target`` with the given ``task``.
+         * Engage Arm
+         * @description Drive one arm to FOLLOWING and select the VR source (idempotent).
          */
-        post: operations["start_inference_api_v1_inference_start_post"];
+        post: operations["engage_arm_api_v1_arms__name__engage_post"];
         delete?: never;
         options?: never;
         head?: never;
         patch?: never;
         trace?: never;
     };
-    "/api/v1/inference/stop": {
+    "/api/v1/arms/{name}/stop": {
         parameters: {
             query?: never;
             header?: never;
@@ -288,17 +274,17 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Stop Inference
-         * @description Stop policy inference and mark the node inactive.
+         * Stop Arm
+         * @description Call the coordinator's stop service for one arm.
          */
-        post: operations["stop_inference_api_v1_inference_stop_post"];
+        post: operations["stop_arm_api_v1_arms__name__stop_post"];
         delete?: never;
         options?: never;
         head?: never;
         patch?: never;
         trace?: never;
     };
-    "/api/v1/inference/set-task": {
+    "/api/v1/arms/{name}/fault-reset": {
         parameters: {
             query?: never;
             header?: never;
@@ -308,10 +294,50 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Set Inference Task
-         * @description Set the policy task without restarting inference.
+         * Fault Reset Arm
+         * @description Stop, then re-run the engage sequence for one arm, clearing a latched FAULT_HOLD.
          */
-        post: operations["set_inference_task_api_v1_inference_set_task_post"];
+        post: operations["fault_reset_arm_api_v1_arms__name__fault_reset_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/spine/switch-on": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Spine Switch On
+         * @description Call the spine's switch_on service.
+         */
+        post: operations["spine_switch_on_api_v1_spine_switch_on_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/spine/fault-reset": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Spine Fault Reset
+         * @description Clear a spine fault: fault_reset -> switch_on -> get_state confirmation.
+         */
+        post: operations["spine_fault_reset_api_v1_spine_fault_reset_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -329,11 +355,14 @@ export interface paths {
         put?: never;
         /**
          * Recover Robot
-         * @description Recover the FR3 after a reflex / hardware deactivation.
+         * @description Recover one arm after a reflex / hardware deactivation.
          *
          *     Re-activates the hardware component (clears the latched reflex via libfranka
          *     automaticErrorRecovery on reconnect) and the state broadcasters. Cannot clear
          *     a Desk user-stop or a dropped FCI connection — those return ``partial``.
+         *
+         *     ``?arm=`` names the arm to recover; it is optional on a single-arm deployment
+         *     and mandatory once more than one arm is declared.
          */
         post: operations["recover_robot_api_v1_robot_recover_post"];
         delete?: never;
@@ -353,10 +382,13 @@ export interface paths {
         put?: never;
         /**
          * Gravity Comp
-         * @description Recover the arm, then put it in gravity-compensation (compliant) mode.
+         * @description Recover one arm, then put it in gravity-compensation (compliant) mode.
          *
          *     The arm becomes hand-guidable. Recovers first so the controller can start
          *     even right after a reflex.
+         *
+         *     ``?arm=`` names the arm to make compliant; it is optional on a single-arm
+         *     deployment and mandatory once more than one arm is declared.
          */
         post: operations["gravity_comp_api_v1_robot_gravity_comp_post"];
         delete?: never;
@@ -669,7 +701,7 @@ export interface paths {
         };
         /**
          * Get Ui Events
-         * @description Return retained UI events with a sequence greater than ``after``.
+         * @description Return newer UI events, waiting briefly when the backlog is empty.
          */
         get: operations["get_ui_events_api_v1_vr_ui_events_get"];
         put?: never;
@@ -717,6 +749,51 @@ export interface components {
             started_on?: string | null;
             /** Task Id */
             task_id?: string | null;
+        };
+        /**
+         * ArmStatus
+         * @description Live state of a single arm unit, as read from its ROS surfaces.
+         *
+         *     A field keeps its default (``"UNKNOWN"``/``"unknown"``/``None``) when the surface
+         *     that would populate it could not be reached; ``error`` then explains why.
+         */
+        ArmStatus: {
+            /** Name */
+            name: string;
+            /**
+             * Coordinator State
+             * @default UNKNOWN
+             */
+            coordinator_state: string;
+            /**
+             * Mux Source
+             * @default unknown
+             */
+            mux_source: string;
+            /** Mux Status */
+            mux_status?: string | null;
+            /** Error */
+            error?: string | null;
+        };
+        /**
+         * BaseStatus
+         * @description Live state of the mobile base's drive controller.
+         *
+         *     ``alive`` is derived from how recently the controller published a twist or
+         *     odometry message, not from a direct health check.
+         */
+        BaseStatus: {
+            /**
+             * Alive
+             * @default false
+             */
+            alive: boolean;
+            /** Last Twist Age S */
+            last_twist_age_s?: number | null;
+            /** Last Odom Age S */
+            last_odom_age_s?: number | null;
+            /** Error */
+            error?: string | null;
         };
         /**
          * ControlMode
@@ -912,61 +989,24 @@ export interface components {
             status: string;
         };
         /**
-         * InferenceConfigResponse
-         * @description Response model for the inference config endpoint.
-         */
-        InferenceConfigResponse: {
-            /** Default Target */
-            default_target: string;
-            /** Targets */
-            targets: components["schemas"]["InferenceTarget"][];
-        };
-        /**
-         * InferenceResponse
-         * @description Response model for inference start/stop/set-task endpoints.
-         */
-        InferenceResponse: {
-            /** Status */
-            status: string;
-            /** Message */
-            message: string;
-        };
-        /**
-         * InferenceStatusResponse
-         * @description Response model for the inference status endpoint.
-         */
-        InferenceStatusResponse: {
-            /** Is Active */
-            is_active: boolean;
-            /** Current Target */
-            current_target?: string | null;
-            /** Current Task */
-            current_task?: string | null;
-            /** Server Reachable */
-            server_reachable: boolean;
-            /** Last Message */
-            last_message?: string | null;
-        };
-        /**
-         * InferenceTarget
-         * @description A single inference-server target the policy node can connect to.
+         * PlatformStatus
+         * @description Live state of every unit this deployment declares.
          *
-         *     Represents the multi-infrastructure abstraction: a ``remote`` target points
-         *     at a GPU inference server (e.g. ``ws://policy.example.com:8765``) while a
-         *     ``local`` target (e.g. ``fake``) runs without a real server.
+         *     A unit that cannot be read reports its own ``error`` string; the response as a
+         *     whole never fails because one unit is unreachable.
          */
-        InferenceTarget: {
-            /** Name */
-            name: string;
-            /** Endpoint */
-            endpoint: string;
+        PlatformStatus: {
+            /** Arms */
+            arms: {
+                [key: string]: components["schemas"]["ArmStatus"];
+            };
+            spine?: components["schemas"]["SpineStatus"] | null;
+            base?: components["schemas"]["BaseStatus"] | null;
             /**
-             * Type
-             * @enum {string}
+             * Inference Enabled
+             * @default true
              */
-            type: "remote" | "local";
-            /** Reachable */
-            reachable?: boolean | null;
+            inference_enabled: boolean;
         };
         /**
          * RobotActionResponse
@@ -998,6 +1038,34 @@ export interface components {
             message: string;
         };
         /**
+         * SpineStatus
+         * @description Live state of the lift spine, as read from its ROS surfaces.
+         *
+         *     ``ros_reachable`` distinguishes "the ROS services timed out" (``False``, spine
+         *     may still be reachable over its REST API) from "ROS answered and the spine is
+         *     faulted" (``True`` with ``error_code``/``error_description`` set).
+         */
+        SpineStatus: {
+            /**
+             * State
+             * @default UNKNOWN
+             */
+            state: string;
+            /** Position Mm */
+            position_mm?: number | null;
+            /** Error Code */
+            error_code?: string | null;
+            /** Error Description */
+            error_description?: string | null;
+            /**
+             * Ros Reachable
+             * @default false
+             */
+            ros_reachable: boolean;
+            /** Error */
+            error?: string | null;
+        };
+        /**
          * StartRecordingResponse
          * @description Response model for starting a recording.
          */
@@ -1011,6 +1079,18 @@ export interface components {
             status: string;
             /** Message */
             message: string;
+        };
+        /**
+         * StepResult
+         * @description One step of a multi-step unit action, such as an engage or fault-reset sequence.
+         */
+        StepResult: {
+            /** Step */
+            step: string;
+            /** Ok */
+            ok: boolean;
+            /** Detail */
+            detail?: string | null;
         };
         /**
          * StopRecordingResponse
@@ -1110,6 +1190,23 @@ export interface components {
         UiEventResponse: {
             /** Events */
             events: components["schemas"]["UiEvent"][];
+        };
+        /**
+         * UnitActionResponse
+         * @description Result of a multi-step action (engage, fault-reset, ...) performed on one unit.
+         */
+        UnitActionResponse: {
+            /** Status */
+            status: string;
+            /** Unit */
+            unit: string;
+            /** Message */
+            message: string;
+            /**
+             * Steps
+             * @default []
+             */
+            steps: components["schemas"]["StepResult"][];
         };
         /** ValidationError */
         ValidationError: {
@@ -1343,7 +1440,7 @@ export interface operations {
             };
         };
     };
-    inference_config_api_v1_inference_config_get: {
+    get_platform_api_v1_platform_get: {
         parameters: {
             query?: never;
             header?: never;
@@ -1358,16 +1455,18 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["InferenceConfigResponse"];
+                    "application/json": components["schemas"]["PlatformStatus"];
                 };
             };
         };
     };
-    inference_status_api_v1_inference_status_get: {
+    engage_arm_api_v1_arms__name__engage_post: {
         parameters: {
             query?: never;
             header?: never;
-            path?: never;
+            path: {
+                name: string;
+            };
             cookie?: never;
         };
         requestBody?: never;
@@ -1378,36 +1477,11 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["InferenceStatusResponse"];
+                    "application/json": components["schemas"]["UnitActionResponse"];
                 };
             };
-        };
-    };
-    start_inference_api_v1_inference_start_post: {
-        parameters: {
-            query: {
-                /** @description Name of a registered inference target. */
-                target: string;
-                /** @description Language instruction / task to run. */
-                task: string;
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["InferenceResponse"];
-                };
-            };
-            /** @description INFERENCE mode is required */
-            409: {
+            /** @description Unknown arm */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -1424,7 +1498,83 @@ export interface operations {
             };
         };
     };
-    stop_inference_api_v1_inference_stop_post: {
+    stop_arm_api_v1_arms__name__stop_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UnitActionResponse"];
+                };
+            };
+            /** @description Unknown arm */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    fault_reset_arm_api_v1_arms__name__fault_reset_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UnitActionResponse"];
+                };
+            };
+            /** @description Unknown arm */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    spine_switch_on_api_v1_spine_switch_on_post: {
         parameters: {
             query?: never;
             header?: never;
@@ -1439,16 +1589,49 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["InferenceResponse"];
+                    "application/json": components["schemas"]["UnitActionResponse"];
                 };
+            };
+            /** @description No spine declared */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
-    set_inference_task_api_v1_inference_set_task_post: {
+    spine_fault_reset_api_v1_spine_fault_reset_post: {
         parameters: {
-            query: {
-                /** @description New language instruction / task. */
-                task: string;
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UnitActionResponse"];
+                };
+            };
+            /** @description No spine declared */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    recover_robot_api_v1_robot_recover_post: {
+        parameters: {
+            query?: {
+                arm?: string | null;
             };
             header?: never;
             path?: never;
@@ -1462,7 +1645,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["InferenceResponse"];
+                    "application/json": components["schemas"]["RobotActionResponse"];
                 };
             };
             /** @description Validation Error */
@@ -1476,9 +1659,11 @@ export interface operations {
             };
         };
     };
-    recover_robot_api_v1_robot_recover_post: {
+    gravity_comp_api_v1_robot_gravity_comp_post: {
         parameters: {
-            query?: never;
+            query?: {
+                arm?: string | null;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -1494,24 +1679,13 @@ export interface operations {
                     "application/json": components["schemas"]["RobotActionResponse"];
                 };
             };
-        };
-    };
-    gravity_comp_api_v1_robot_gravity_comp_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
+            /** @description Validation Error */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["RobotActionResponse"];
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
