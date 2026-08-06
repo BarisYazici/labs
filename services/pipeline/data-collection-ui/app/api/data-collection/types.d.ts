@@ -344,6 +344,109 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/inference/config": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Inference Config
+         * @description Get the inference target registry (default target and available targets).
+         */
+        get: operations["inference_config_api_v1_inference_config_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/inference/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Inference Status
+         * @description Get the current inference status and target reachability.
+         */
+        get: operations["inference_status_api_v1_inference_status_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/inference/start": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Start Inference
+         * @description Start policy inference against ``target`` with the given ``task``.
+         */
+        post: operations["start_inference_api_v1_inference_start_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/inference/stop": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Stop Inference
+         * @description Stop policy inference and return the mux to IDLE.
+         *
+         *     Routing through set_mode(IDLE) stops the policy (fail-closed: hardware
+         *     ownership is revoked before teardown) and leaves the mux in IDLE.
+         */
+        post: operations["stop_inference_api_v1_inference_stop_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/inference/set-task": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Set Inference Task
+         * @description Set the policy task without restarting inference.
+         */
+        post: operations["set_inference_task_api_v1_inference_set_task_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/robot/recover": {
         parameters: {
             query?: never;
@@ -989,6 +1092,63 @@ export interface components {
             status: string;
         };
         /**
+         * InferenceConfigResponse
+         * @description Response model for the inference config endpoint.
+         */
+        InferenceConfigResponse: {
+            /** Default Target */
+            default_target: string;
+            /** Targets */
+            targets: components["schemas"]["InferenceTarget"][];
+        };
+        /**
+         * InferenceResponse
+         * @description Response model for inference start/stop/set-task endpoints.
+         */
+        InferenceResponse: {
+            /** Status */
+            status: string;
+            /** Message */
+            message: string;
+        };
+        /**
+         * InferenceStatusResponse
+         * @description Response model for the inference status endpoint.
+         */
+        InferenceStatusResponse: {
+            /** Is Active */
+            is_active: boolean;
+            /** Current Target */
+            current_target?: string | null;
+            /** Current Task */
+            current_task?: string | null;
+            /** Server Reachable */
+            server_reachable: boolean;
+            /** Last Message */
+            last_message?: string | null;
+        };
+        /**
+         * InferenceTarget
+         * @description A single inference-server target the policy node can connect to.
+         *
+         *     Represents the multi-infrastructure abstraction: a ``remote`` target points
+         *     at a GPU inference server (e.g. ``ws://policy.example.com:8765``) while a
+         *     ``local`` target (e.g. ``fake``) runs without a real server.
+         */
+        InferenceTarget: {
+            /** Name */
+            name: string;
+            /** Endpoint */
+            endpoint: string;
+            /**
+             * Type
+             * @enum {string}
+             */
+            type: "remote" | "local";
+            /** Reachable */
+            reachable?: boolean | null;
+        };
+        /**
          * PlatformStatus
          * @description Live state of every unit this deployment declares.
          *
@@ -1116,6 +1276,8 @@ export interface components {
             control_mode_available: boolean;
             /** Control Mode Message */
             control_mode_message?: string | null;
+            /** Workflow Stop Reason */
+            workflow_stop_reason?: string | null;
             /** System Status */
             system_status: string;
             /** Station Id */
@@ -1625,6 +1787,139 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    inference_config_api_v1_inference_config_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InferenceConfigResponse"];
+                };
+            };
+        };
+    };
+    inference_status_api_v1_inference_status_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InferenceStatusResponse"];
+                };
+            };
+        };
+    };
+    start_inference_api_v1_inference_start_post: {
+        parameters: {
+            query: {
+                /** @description Name of a registered inference target. */
+                target: string;
+                /** @description Language instruction / task to run. */
+                task: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InferenceResponse"];
+                };
+            };
+            /** @description INFERENCE mode is required */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    stop_inference_api_v1_inference_stop_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InferenceResponse"];
+                };
+            };
+        };
+    };
+    set_inference_task_api_v1_inference_set_task_post: {
+        parameters: {
+            query: {
+                /** @description New language instruction / task. */
+                task: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InferenceResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
             };
         };
     };
