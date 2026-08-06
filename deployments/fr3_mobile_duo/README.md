@@ -70,8 +70,9 @@ call only when you are about to tear the stack down anyway.
 ## Topic map
 
 Completed incrementally during sim validation: base rows in Task 11 Step 12, arm rows in Task 13
-Step 9, mux/gripper/coordinator rows in Task 20 Step 12, lift rows in Task 24 Step 13. The
-architectural summary lives in `docs/ARCHITECTURE.md` §2.8.
+Step 9, mux/gripper/coordinator rows in Task 20 Step 12, lift rows in Task 24 Step 13 (partial —
+see "Verified in simulation" below). The architectural summary lives in `docs/ARCHITECTURE.md`
+§2.8.
 
 | Topic | Type | Publisher | Consumer |
 |---|---|---|---|
@@ -95,6 +96,9 @@ architectural summary lives in `docs/ARCHITECTURE.md` §2.8.
 | `/<arm>/follower/gripper/joint_states` | `sensor_msgs/JointState` | `robotiq-gripper-<arm>` | diagnostics |
 | `/<arm>/control_source_mux/status` | `std_msgs/String` | that arm's mux, 15 Hz | operator / diagnostics. `active_source=<idle\|vr\|policy> state=<idle\|switching\|active\|degraded> [reason=...]` |
 | `/<arm>/controller_coordinator/state` | `std_msgs/String` | `controller-coordinator-mobile` (one node per arm) | `franka-vr` base gate, operator. `IDLE`/`READY`/`SYNCING`/`FOLLOWING` |
+| `/franka_spine_node/move_absolute` | `franka_spine_msgs/action/MoveAbsolute` | `franka-vr` lift module (Task 24: substitute driver, see below) | `franka-spine` action server |
+| `/franka_spine_node/move_absolute/_action/feedback` | action feedback, `feedback.current_position` (m) | `franka-spine` | operator / lift module |
+| `/franka_spine_node/get_position` | `franka_spine_msgs/srv/GetPosition` | lift module (poll, 2 Hz) + operator probes | `franka-spine` |
 
 Services (one set per arm, all `std_srvs/srv/Trigger`):
 `/<arm>/controller_coordinator/get_ready`, `/<arm>/controller_coordinator/start_operating`,
@@ -173,3 +177,77 @@ observed motion. This is a **PENDING-HUMAN** item for Task 25 Stage 4.
   own prints nothing and leaves the whole stack running, which looks exactly like a successful
   teardown. Always tear down with the profiles set:
   `COMPOSE_PROFILES=robot,teleop,spine docker compose down --remove-orphans`.
+
+- **A dropped UDP cycle on one arm can leave `libfranka-sim`'s physics state permanently
+  corrupted for that bridge, surviving a `docker restart franka-robot-mobile`.** Observed during
+  the Task 24 phase-3 gate: with the sim freshly up (no faults yet), `engage.sh`'s
+  `start_operating` sequence hit a `libfranka: UDP receive: Timeout` on the left arm's
+  `FrankaHardwareInterface` (a >1 s scheduling stall on the async read cycle —
+  `controller_manager` logged "Overrun detected! ... missed cycles: 1015" immediately before it).
+  `controller_manager` deactivated `left_FrankaHardwareInterface` and its dependent controllers, as
+  designed. Unlike the `stop`-vs-`get_ready` case above, `docker restart franka-robot-mobile` did
+  **not** recover it: the sim log showed a burst of tens of thousands of
+  `Error in UDP transmission: float too large to pack with f format` errors (a value in that
+  bridge's `franka_sim_server.RobotState` had gone non-finite/out-of-range for `struct.pack`'s
+  `f` format), and every subsequent reconnect attempt failed hardware init with either
+  `libfranka: UDP receive: Timeout` or `libfranka: incorrect object size`. The corruption lives in
+  the shared Genesis scene state (or that bridge's per-connection framing), not in the ros2_control
+  side, so only a **full sim process restart** (not a client-side reconnect) cleared it. This is a
+  sim-fidelity gap, not a stack defect — nothing in `franka-robot`, the coordinator, or the mux
+  needed a code change — but it means "the sim froze/stalled once" is not always self-healing the
+  way "arm parked with `stop`" is. Recovery recipe: kill the `run-franka-sim-server` process, redo
+  the DNAT rule if using it for the spine, and restart the sim (expect a full cold Genesis
+  recompile, not just a reconnect).
+
+- **Genesis cold-compile time is not a fixed constant and can vary by 3x+ under host thermal
+  throttling.** The Task 24 gate's first cold compile of the combined mobile-duo scene took ~24
+  minutes; after the corruption above forced a second cold compile, that one had not finished
+  after ~85 minutes. `/sys/class/thermal/thermal_zone*/temp` showed core temperatures up to 99°C
+  and `scaling_cur_freq` as low as 800 MHz (max 4.8 GHz) during the second compile despite the
+  `performance` governor being active — consistent with, though not proven to be the sole cause
+  of, the slowdown. Budget substantially more than "a few minutes" for a *second* cold compile in
+  the same session, especially right after a long first one on a laptop-class CPU.
+
+## Verified in simulation
+
+- **Phase 1 (base only), 2026-08-05 — PASSED** (Task 11). Six-direction swerve base drive
+  verified end-to-end against `libfranka-sim` in `--mobile-duo` mode with `config_franka_robot_base_only.yml`.
+  Quest-dependent live-stick steps PENDING-HUMAN.
+
+- **Phase 2 (base + both arms), 2026-08-05 — PASSED (sans-Quest scope)** (Task 20). Both arms
+  independently reach `FOLLOWING` under one `controller_manager`; per-arm `robot_state` isolation
+  proven after fixing the upstream `FrankaRobotState` OOB read (patch 0003); synthetic source
+  injection drove each arm through its own mux to the sim with no cross-talk; the HOLD-stream
+  safety property (mux degrades to measured-HOLD on source loss without faulting the controller)
+  verified live. Per-arm grip engage, motion direction, single-arm parity, base gate and
+  drive-while-engaged all need a physical Quest and are PENDING-HUMAN.
+
+- **Phase 3 (base + both arms + spine lift), 2026-08-06 — PARTIAL: Steps 1-5 PASSED, Steps 6-13
+  BLOCKED** (Task 24). The sim was brought up in `--mobile-duo --spine` mode (self-signed cert,
+  `--spine-port 8443` DNAT'd to the client-mandated `443`); all 8 containers reached their expected
+  states except `franka-vr-mobile`, which cannot start without a physical Quest (`Device not found`,
+  restart-loops before it can log its `arm pipelines` / `base module enabled` / `lift module
+  enabled` announcements — same PENDING-HUMAN precedent as Tasks 11/13/20/23). The spine stub
+  served real HTTPS (`curl -k https://$SPINE_IP/spine/api/state` / `/position-mm`) and
+  `/franka_spine_node/get_position` returned a seeded value with no `get_position failed` warnings.
+  With both coordinators `IDLE`, a substitute lift driver (the real `LiftJogController` from
+  `franka_vr.lift_jog`, run standalone against the live `move_absolute` action and `get_position`
+  service — the same "stand in for franka-vr" technique Task 20 used for the arms) held axis
+  `+1.0` (stick "up") for 3 s and confirmed **zero** goals sent and the position unchanged at
+  `0.0`, proving the operating-state gate holds even without a live `franka-vr` process to read a
+  real stick. Immediately after `engage.sh`'s `start_operating` call, the left arm's
+  `FrankaHardwareInterface` hit a `libfranka: UDP receive: Timeout` (see Known limitations) that a
+  container restart could not clear because the sim's own physics/socket state for that bridge had
+  corrupted; the ensuing full sim-process restart's cold Genesis compile did not finish within the
+  session (~85 minutes, see Known limitations). Steps 6-13 (jog cadence/direction, cancel on
+  release/reversal, soft limits, spine fault surfacing + `fault-reset` recovery, the 60 s combined
+  manoeuvre, clean stop, the `fr3_droid` regression, and finalising this section) are **BLOCKED**,
+  not failed — no code defect was found in `franka-vr`, `franka-robot`, `franka-spine`, or the
+  coordinator/mux stack. Re-run recipe: bring the sim up fresh (budget up to ~90 minutes for a cold
+  compile per the Known limitations note above, ideally after the host has cooled down), then
+  resume at brief Step 6 (`./scripts/engage.sh` then jog the lift) — Steps 1-5 do not need
+  repeating unless the sim itself changed. The substitute lift driver used for Step 5
+  (`lift_jog.py` copied verbatim from `services/input/franka-vr/src/franka_vr/lift_jog.py` plus a
+  small rclpy harness mirroring `vr_teleop_node.py`'s `_tick_lift`/`_send_lift_goal` exactly) is not
+  part of this repo; it lived only in the gate implementer's scratch directory and would need to be
+  recreated (or a physical Quest used instead) to continue Steps 6-10.
