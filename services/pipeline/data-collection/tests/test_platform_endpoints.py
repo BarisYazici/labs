@@ -80,3 +80,30 @@ def test_get_platform_is_503_not_an_unhandled_500_when_the_ros_node_is_unavailab
 
     assert response.status_code == 503
     assert "unavailable" in response.json()["detail"].lower()
+
+
+def test_engage_endpoint_returns_the_step_list():
+    registry = make_registry()
+    service = PlatformService(
+        registry=registry,
+        arm_clients={"left": FakeArm(), "right": FakeArm()},
+        spine_client=FakeSpine(),
+        base_client=FakeBase(),
+    )
+    response = build_app(service).post("/api/v1/arms/left/engage")
+    assert response.status_code == 200
+    assert response.json()["status"] == "success"
+    assert response.json()["steps"][-1]["step"] == "select_vr"
+
+
+def test_engage_endpoint_404s_on_an_undeclared_arm():
+    registry = make_registry()
+    service = PlatformService(
+        registry=registry,
+        arm_clients={"left": FakeArm(), "right": FakeArm()},
+        spine_client=FakeSpine(),
+        base_client=FakeBase(),
+    )
+    response = build_app(service).post("/api/v1/arms/middle/engage")
+    assert response.status_code == 404
+    assert "middle" in response.json()["detail"]

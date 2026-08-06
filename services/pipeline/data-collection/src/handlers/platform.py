@@ -1,10 +1,12 @@
 """Platform bring-up endpoints: aggregate state plus per-unit actions."""
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
+from loguru import logger
 
 from dependencies import get_platform_service_or_503
-from models.platform import PlatformStatus
+from models.platform import PlatformStatus, UnitActionResponse
 from services.platform import PlatformService
+from services.platform_registry import UnknownUnitError
 
 router: APIRouter = APIRouter()
 
@@ -18,3 +20,35 @@ def get_platform(service: PlatformService = Depends(get_platform_service_or_503)
     exist yet at all (see ``get_platform_service_or_503``).
     """
     return service.status()
+
+
+@router.post(
+    "/api/v1/arms/{name}/engage",
+    response_model=UnitActionResponse,
+    responses={404: {"description": "Unknown arm"}},
+)
+def engage_arm(
+    name: str, service: PlatformService = Depends(get_platform_service_or_503)
+) -> UnitActionResponse:
+    """Drive one arm to FOLLOWING and select the VR source (idempotent)."""
+    logger.info(f"[POST] /api/v1/arms/{name}/engage")
+    try:
+        return service.engage_arm(name)
+    except UnknownUnitError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.post(
+    "/api/v1/arms/{name}/stop",
+    response_model=UnitActionResponse,
+    responses={404: {"description": "Unknown arm"}},
+)
+def stop_arm(
+    name: str, service: PlatformService = Depends(get_platform_service_or_503)
+) -> UnitActionResponse:
+    """Call the coordinator's stop service for one arm."""
+    logger.info(f"[POST] /api/v1/arms/{name}/stop")
+    try:
+        return service.stop_arm(name)
+    except UnknownUnitError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc

@@ -192,3 +192,87 @@ def test_base_client_failure_is_reported_per_unit():
     assert status.base.alive is False
     assert "swerve_drive_controller" in status.base.error
     assert list(service.status().arms) == ["left", "right"]  # other units unaffected
+
+
+def test_engage_runs_the_engage_sh_sequence_in_order():
+    arm = FakeArm(state="IDLE", source="idle")
+    service = make_service(arms={"left": arm, "right": FakeArm()})
+    result = service.engage_arm("left")
+    assert result.status == "success"
+    assert [step.step for step in result.steps] == [
+        "get_ready", "wait_ready", "start_operating", "wait_following", "select_vr",
+    ]
+    assert all(step.ok for step in result.steps)
+    assert arm.calls == [
+        "get_ready", "wait:['READY']", "start_operating",
+        "wait:['FOLLOWING']", "mux:vr",
+    ]
+
+
+def test_engage_is_idempotent_when_already_following_on_vr():
+    arm = FakeArm(state="FOLLOWING", source="vr")
+    service = make_service(arms={"left": arm, "right": FakeArm()})
+    result = service.engage_arm("left")
+    assert result.status == "success"
+    assert [step.step for step in result.steps] == ["already_engaged"]
+    assert arm.calls == []  # no Trigger calls re-issued
+
+
+def test_engage_following_but_idle_mux_only_reselects_vr():
+    arm = FakeArm(state="FOLLOWING", source="idle")
+    service = make_service(arms={"left": arm, "right": FakeArm()})
+    result = service.engage_arm("left")
+    assert result.status == "success"
+    assert [step.step for step in result.steps] == ["select_vr"]
+    assert arm.calls == ["mux:vr"]
+
+
+def test_engage_refuses_to_run_blind_when_the_coordinator_state_is_unreadable():
+    # The coordinator rejects get_ready from every non-IDLE state (success=false, no
+    # state change), so guessing from an unseeded /state latch produces a misleading
+    # "get_ready failed". Report the real cause and touch nothing.
+    arm = FakeArm(state="IDLE", raises="state")
+    service = make_service(arms={"left": arm, "right": FakeArm()})
+    result = service.engage_arm("left")
+    assert result.status == "error"
+    assert [step.step for step in result.steps] == ["read_state"]
+    assert "coordinator state unreadable" in result.message
+    assert arm.calls == []  # no trigger, no wait, no mux write
+
+
+def test_engage_reports_which_step_failed():
+    arm = FakeArm(state="IDLE", raises="start_operating")
+    service = make_service(arms={"left": arm, "right": FakeArm()})
+    result = service.engage_arm("left")
+    assert result.status == "error"
+    failed = [step for step in result.steps if not step.ok]
+    assert len(failed) == 1
+    assert failed[0].step == "start_operating"
+    assert "timed out" in failed[0].detail
+    assert "start_operating" in result.message
+
+
+def test_engage_reports_a_mux_rejection_distinctly():
+    arm = FakeArm(state="IDLE", raises="mux_set")
+    service = make_service(arms={"left": arm, "right": FakeArm()})
+    result = service.engage_arm("left")
+    assert result.status == "error"
+    assert result.steps[-1].step == "select_vr"
+    assert "VR engaged" in result.steps[-1].detail
+
+
+def test_stop_calls_the_coordinator_stop_service():
+    arm = FakeArm(state="FOLLOWING", source="vr")
+    service = make_service(arms={"left": arm, "right": FakeArm()})
+    result = service.stop_arm("left")
+    assert result.status == "success"
+    assert [step.step for step in result.steps] == ["stop"]
+    assert arm.calls == ["stop"]
+
+
+def test_actions_on_an_unknown_arm_raise_unknown_unit():
+    from services.platform_registry import UnknownUnitError
+
+    service = make_service()
+    with pytest.raises(UnknownUnitError):
+        service.engage_arm("middle")

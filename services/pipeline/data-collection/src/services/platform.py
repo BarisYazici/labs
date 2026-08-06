@@ -7,11 +7,12 @@ propagating — one broken ROS surface must never take down the rest of the payl
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Protocol
 
-from models.platform import ArmStatus, BaseStatus, PlatformStatus, SpineStatus
-from services.platform_registry import PlatformRegistry
+from models.platform import ArmStatus, BaseStatus, PlatformStatus, SpineStatus, StepResult, UnitActionResponse
+from services.platform_registry import PlatformRegistry, UnknownUnitError
 
 BASE_STALE_AFTER_S: float = 2.0
 ENGAGE_STATE_TIMEOUT_S: float = 20.0
@@ -206,3 +207,95 @@ class PlatformService:
             last_odom_age_s=odom_age,
             error="; ".join(errors) or None,
         )
+
+    def engage_arm(self, name: str) -> UnitActionResponse:
+        """Run engage.sh's sequence for one arm, short-circuiting when already engaged.
+
+        Steps: get_ready -> wait READY -> start_operating -> wait FOLLOWING -> mux=vr.
+        An arm already FOLLOWING with the mux already on ``vr`` is a no-op success.
+        An arm whose coordinator state cannot be read is an error, not a guess.
+
+        Raises:
+            UnknownUnitError: If ``name`` is not a declared arm.
+        """
+        client = self._client_for(name)
+        state = self._safe_state(client)
+        source = self._safe_source(client)
+        if state == "UNKNOWN":
+            # The coordinator rejects get_ready from any non-IDLE state (success=false,
+            # no state change), so running the sequence blind reports the wrong cause.
+            detail = f"{self._registry.arm(name).state_topic} has no readable value"
+            return UnitActionResponse(
+                status="error",
+                unit=name,
+                message=(
+                    f"Arm {name!r}: coordinator state unreadable ({detail}); "
+                    "refusing to run the engage sequence blind"
+                ),
+                steps=[StepResult(step="read_state", ok=False, detail=detail)],
+            )
+        if state == "FOLLOWING" and source == "vr":
+            return UnitActionResponse(
+                status="success",
+                unit=name,
+                message=f"Arm {name!r} is already FOLLOWING with the VR source selected",
+                steps=[StepResult(step="already_engaged", ok=True)],
+            )
+        sequence: list[tuple[str, Callable[[], None]]] = []
+        if state != "FOLLOWING":
+            if state not in ("READY", "SYNCING"):
+                sequence.append(("get_ready", lambda: client.trigger("get_ready")))
+                sequence.append(("wait_ready", lambda: client.wait_for_state({"READY"}, ENGAGE_STATE_TIMEOUT_S)))
+            sequence.append(("start_operating", lambda: client.trigger("start_operating")))
+            sequence.append(
+                ("wait_following", lambda: client.wait_for_state({"FOLLOWING"}, ENGAGE_STATE_TIMEOUT_S))
+            )
+        sequence.append(("select_vr", lambda: client.set_active_source("vr")))
+        return self._run_sequence(name, sequence, success_message=f"Arm {name!r} engaged on the VR source")
+
+    def stop_arm(self, name: str) -> UnitActionResponse:
+        """Call ``/<name>/controller_coordinator/stop`` for one arm."""
+        client = self._client_for(name)
+        return self._run_sequence(
+            name,
+            [("stop", lambda: client.trigger("stop"))],
+            success_message=f"Arm {name!r} stopped",
+        )
+
+    def _run_sequence(
+        self, unit: str, steps: list[tuple[str, Callable[[], None]]], success_message: str
+    ) -> UnitActionResponse:
+        """Run steps in order, stopping at the first failure and naming it."""
+        results: list[StepResult] = []
+        for step_name, action in steps:
+            try:
+                action()
+            except Exception as exc:
+                results.append(StepResult(step=step_name, ok=False, detail=str(exc)))
+                return UnitActionResponse(
+                    status="error",
+                    unit=unit,
+                    message=f"{unit}: step {step_name!r} failed: {exc}",
+                    steps=results,
+                )
+            results.append(StepResult(step=step_name, ok=True))
+        return UnitActionResponse(status="success", unit=unit, message=success_message, steps=results)
+
+    def _client_for(self, name: str) -> ArmClient:
+        self._registry.arm(name)  # raises UnknownUnitError for undeclared arms
+        client = self._arm_clients.get(name)
+        if client is None:
+            raise UnknownUnitError(f"No ROS client for arm {name!r}")
+        return client
+
+    def _safe_state(self, client: ArmClient) -> str:
+        try:
+            return client.coordinator_state()
+        except Exception:
+            return "UNKNOWN"
+
+    def _safe_source(self, client: ArmClient) -> str:
+        try:
+            return client.get_active_source()
+        except Exception:
+            return "unknown"
