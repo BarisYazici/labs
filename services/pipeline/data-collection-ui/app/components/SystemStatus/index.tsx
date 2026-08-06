@@ -2,6 +2,7 @@ import { CircleQuestionMark } from 'lucide-react'
 
 import Container from '@/components/Container'
 import mapKnownDeviceToIcon from '@/utils/mapKnownDeviceToIcon'
+import { visibleDeviceSections } from '@/utils/shapeDevices'
 import snakeCaseToTitleCase from '@/utils/snakeCaseToTitleCase'
 
 import Device from './Device'
@@ -65,13 +66,11 @@ export default function SystemStatus({
         </div>
       )}
       <div className='screen:gap-9 flex flex-row gap-5'>
-        {(
-          [
-            [labels.teleop, teleop],
-            [labels.cameras, cameras],
-            [labels.robots, robots],
-          ] as const
-        ).map(([title, devices]) => (
+        {visibleDeviceSections([
+          [labels.teleop, teleop],
+          [labels.cameras, cameras],
+          [labels.robots, robots],
+        ] as Array<[string, StatusDevices[AcceptedKeys][number][]]>).map(([title, devices]) => (
           <div key={title} className='screen:gap-3 flex h-full w-full flex-col gap-2'>
             <span className='text font-bold'>{title}</span>
             <div className='grid h-full w-full grid-flow-row grid-cols-2 gap-2'>

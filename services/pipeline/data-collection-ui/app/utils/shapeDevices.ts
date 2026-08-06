@@ -65,6 +65,18 @@ export function shapeDevices(devices: ApiDevice[], options?: ShapeDevicesOptions
   return { cameras, teleop, robots }
 }
 
+/**
+ * Drop device sections that have no devices at all.
+ *
+ * A section heading over an empty grid reads as "these devices are missing"; on a
+ * rig that declares none (fr3_mobile_duo has no cameras) the honest render is no
+ * section. A rig that declares devices which are merely OFFLINE still shows them,
+ * because those entries are present in the list.
+ */
+export function visibleDeviceSections<T>(sections: Array<[string, T[]]>): Array<[string, T[]]> {
+  return sections.filter(([, devices]) => devices.length > 0)
+}
+
 function shapeDevice(device: ApiDevice): ShapedDevice {
   return {
     name: mapKnownDeviceName(device.id) ?? snakeCaseToTitleCase(device.id),
