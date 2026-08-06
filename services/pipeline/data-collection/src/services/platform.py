@@ -282,6 +282,34 @@ class PlatformService:
                 success_message=f"Arm {name!r} stopped",
             )
 
+    def fault_reset_arm(self, name: str) -> UnitActionResponse:
+        """Per-arm equivalent of fault_reset.sh's arm block, folding in engage.
+
+        ``stop`` -> ``get_ready`` -> ``start_operating`` re-activates the joint
+        follower controller and clears its latched FAULT_HOLD; the mux is then put
+        back on ``vr``. Never short-circuits on state: a latched FAULT_HOLD is not
+        visible in the coordinator state, so the cycle always runs.
+
+        Held under the same per-arm lock as ``engage_arm``/``stop_arm`` for the
+        whole sequence span, for the same reason: the coordinator rejects actions
+        from unexpected states, so a concurrent call for the same arm must not
+        interleave with this one.
+
+        Raises:
+            UnknownUnitError: If ``name`` is not a declared arm.
+        """
+        client = self._client_for(name)
+        with self._arm_locks[name]:
+            steps: list[tuple[str, Callable[[], None]]] = [
+                ("stop", lambda: client.trigger("stop")),
+                ("get_ready", lambda: client.trigger("get_ready")),
+                ("wait_ready", lambda: client.wait_for_state({"READY"}, ENGAGE_STATE_TIMEOUT_S)),
+                ("start_operating", lambda: client.trigger("start_operating")),
+                ("wait_following", lambda: client.wait_for_state({"FOLLOWING"}, ENGAGE_STATE_TIMEOUT_S)),
+                ("select_vr", lambda: client.set_active_source("vr")),
+            ]
+            return self._run_sequence(name, steps, success_message=f"Arm {name!r} fault-reset and re-engaged")
+
     def _run_sequence(
         self, unit: str, steps: list[tuple[str, Callable[[], None]]], success_message: str
     ) -> UnitActionResponse:

@@ -52,3 +52,19 @@ def stop_arm(
         return service.stop_arm(name)
     except UnknownUnitError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.post(
+    "/api/v1/arms/{name}/fault-reset",
+    response_model=UnitActionResponse,
+    responses={404: {"description": "Unknown arm"}},
+)
+def fault_reset_arm(
+    name: str, service: PlatformService = Depends(get_platform_service_or_503)
+) -> UnitActionResponse:
+    """Stop, then re-run the engage sequence for one arm, clearing a latched FAULT_HOLD."""
+    logger.info(f"[POST] /api/v1/arms/{name}/fault-reset")
+    try:
+        return service.fault_reset_arm(name)
+    except UnknownUnitError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc

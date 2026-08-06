@@ -348,3 +348,36 @@ def test_engage_serializes_per_arm_so_a_concurrent_call_sees_the_finished_state(
     assert step_lists == sorted([full_sequence, already_engaged])
     # The winner ran the sequence exactly once; the loser issued no ROS calls at all.
     assert arm.calls == ["get_ready", "wait:['READY']", "start_operating", "wait:['FOLLOWING']", "mux:vr"]
+
+
+def test_fault_reset_runs_stop_then_the_full_engage_sequence():
+    arm = FakeArm(state="FOLLOWING", source="idle")
+    service = make_service(arms={"left": arm, "right": FakeArm()})
+    result = service.fault_reset_arm("left")
+    assert result.status == "success"
+    assert [step.step for step in result.steps] == [
+        "stop", "get_ready", "wait_ready", "start_operating", "wait_following", "select_vr",
+    ]
+    assert arm.calls == [
+        "stop", "get_ready", "wait:['READY']", "start_operating",
+        "wait:['FOLLOWING']", "mux:vr",
+    ]
+
+
+def test_fault_reset_is_not_short_circuited_by_a_following_arm():
+    # A latched FAULT_HOLD can coexist with a FOLLOWING coordinator state, so
+    # fault-reset must always re-cycle the controller — unlike engage.
+    arm = FakeArm(state="FOLLOWING", source="vr")
+    service = make_service(arms={"left": arm, "right": FakeArm()})
+    result = service.fault_reset_arm("left")
+    assert [step.step for step in result.steps][0] == "stop"
+    assert "already_engaged" not in [step.step for step in result.steps]
+
+
+def test_fault_reset_names_the_failing_step():
+    arm = FakeArm(state="FOLLOWING", raises="get_ready")
+    service = make_service(arms={"left": arm, "right": FakeArm()})
+    result = service.fault_reset_arm("left")
+    assert result.status == "error"
+    assert [step.step for step in result.steps] == ["stop", "get_ready"]
+    assert result.steps[-1].ok is False
