@@ -1,7 +1,7 @@
 version: '3'
 
 vars:
-  PROFILES: robot,teleop,spine
+  PROFILES: robot,teleop,spine,ui
   BASE_PROFILES: robot,teleop
 
 tasks:
@@ -20,6 +20,10 @@ tasks:
       - docker compose -f ../../services/actuators/controller-coordinator/docker-compose.yml build controller-coordinator
       - docker compose -f ../../services/actuators/robotiq-gripper/docker-compose.yml build robotiq-gripper
       - docker compose -f ../../services/actuators/franka-spine/docker-compose.yml build franka-spine
+      - docker compose -f ../../services/pipeline/data-collection/docker-compose.yml build data-collection
+      - docker compose -f ../../services/pipeline/data-recorder/docker-compose.yml build data-recorder
+      - docker compose -f ../../services/pipeline/data-collection-ui/docker-compose.yml build data-collection-ui
+      - docker compose -f ../../services/pipeline/migrate/docker-compose.yml build migrate
 
   _preflight:
     internal: true
@@ -43,6 +47,11 @@ tasks:
     deps: [_preflight]
     cmds:
       - FRANKA_ROBOT_CONFIG=config_franka_robot_base_only.yml COMPOSE_PROFILES={{.BASE_PROFILES}} docker compose up -d
+
+  start-ui:
+    desc: "Start only the operator UI stack (postgres + migrate + data-collection + UI + recorder)"
+    cmds:
+      - COMPOSE_PROFILES=ui docker compose up -d
 
   stop:
     cmds:

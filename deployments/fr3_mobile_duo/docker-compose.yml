@@ -151,3 +151,87 @@ services:
       SPINE_IP: ${SPINE_IP:?SPINE_IP must be set in .env (sim stub or the base IP)}
       SPINE_NAMESPACE: ${SPINE_NAMESPACE:-}
     cpuset: "${FR3_NON_RT_CPUSET:-}"
+
+  data-collection:
+    image: registry.localhost/labs/data-collection:latest
+    container_name: data-collection-mobile
+    profiles: ["ui"]
+    <<: *host-service
+    volumes:
+      - /dev:/dev
+      - *localtime-mount
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - ./config_station.yml:/workspace/config_station.yml
+      - ./config_tasks.yml:/workspace/config_tasks.yml
+      - ./config_data_collection.yml:/workspace/config_data_collection.yml
+      - *cyclonedds-mount
+      - ${DATA_ROOT:-../../data-mobile}:/workspace/data
+    environment:
+      <<: [*common-ros-env, *common-app-env]
+    cpuset: "${FR3_NON_RT_CPUSET:-}"
+
+  data-recorder:
+    image: registry.localhost/labs/data-recorder:latest
+    container_name: data-recorder-mobile
+    profiles: ["ui"]
+    <<: *host-service
+    shm_size: '1gb'
+    volumes:
+      - *localtime-mount
+      - *cyclonedds-mount
+      - ${DATA_ROOT:-../../data-mobile}:/workspace/data
+      - ./config_data_recorder.yml:/workspace/config_data_recorder.yml
+    environment:
+      <<: [*common-ros-env, *common-app-env]
+    cpuset: "${FR3_NON_RT_CPUSET:-}"
+
+  # No *host-service anchor below this line: the UI/db containers need neither
+  # privileged, nor pid:host, nor ipc:host. This mirrors fr3_droid's own
+  # data-collection-ui / migrate / postgres stanzas exactly.
+  data-collection-ui:
+    image: registry.localhost/labs/data-collection-ui:latest
+    container_name: data-collection-ui-mobile
+    profiles: ["ui"]
+    restart: unless-stopped
+    network_mode: host
+    volumes:
+      - ./config_data_collection.yml:/workspace/config_data_collection.yml
+    environment:
+      PORT: ${UI_PORT:-4001}
+
+  migrate:
+    image: registry.localhost/labs/migrate:latest
+    container_name: migrate-mobile
+    profiles: ["ui"]
+    network_mode: host
+    depends_on:
+      - postgres
+    stdin_open: true
+    tty: true
+    environment:
+      DATABASE_URL: 'postgres://postgres:postgres@localhost:5434/labs?sslmode=disable'
+    volumes:
+      - *localtime-mount
+
+  postgres:
+    image: postgres:18rc1
+    container_name: postgres-mobile
+    profiles: ["ui"]
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_DB: ${POSTGRES_DB:-labs}
+    ports:
+      - '5434:5432'
+    volumes:
+      - labs_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U $${POSTGRES_USER:-postgres}']
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  labs_postgres_data:
+    name: fr3_mobile_duo_labs_postgres_data

@@ -75,3 +75,36 @@ docker_build(
     build_args=args, target="dev",
 )
 dc_resource("franka-spine", labels=["actuators"])
+
+docker_build(
+    "registry.localhost/labs/data-collection:latest",
+    "../../services/pipeline/data-collection",
+    dockerfile="../../services/pipeline/data-collection/data-collection.dockerfile",
+    build_args=args, target="dev",
+)
+dc_resource("data-collection", labels=["pipeline"])
+
+docker_build(
+    "registry.localhost/labs/data-recorder:latest",
+    "../../services/pipeline/data-recorder",
+    dockerfile="../../services/pipeline/data-recorder/data-recorder.dockerfile",
+    build_args=args, target="dev",
+)
+dc_resource("data-recorder", labels=["pipeline"])
+
+docker_build(
+    "registry.localhost/labs/data-collection-ui:latest",
+    "../../services/pipeline/data-collection-ui",
+    dockerfile="../../services/pipeline/data-collection-ui/data-collection-ui.dockerfile",
+    build_args=args, target="dev",
+)
+dc_resource("data-collection-ui", labels=["pipeline"])
+
+docker_build(
+    "registry.localhost/labs/migrate:latest",
+    "../../services/pipeline/migrate",
+    dockerfile="../../services/pipeline/migrate/migrate.dockerfile",
+    build_args=args, target="dev",
+)
+dc_resource("postgres", labels=["db"])
+dc_resource("migrate", labels=["db"])
