@@ -19,6 +19,7 @@ tasks:
       - docker compose -f ../../services/actuators/control-source-mux/docker-compose.yml build control-source-mux
       - docker compose -f ../../services/actuators/controller-coordinator/docker-compose.yml build controller-coordinator
       - docker compose -f ../../services/actuators/robotiq-gripper/docker-compose.yml build robotiq-gripper
+      - docker compose -f ../../services/actuators/franka-spine/docker-compose.yml build franka-spine
 
   _preflight:
     internal: true
@@ -67,3 +68,8 @@ tasks:
     desc: "Drive both arms to FOLLOWING and select the VR source on both muxes"
     cmds:
       - bash scripts/engage.sh
+
+  fault-reset:
+    desc: "Operator recovery: clear a spine fault and/or re-arm an arm that latched FAULT_HOLD"
+    cmds:
+      - bash scripts/fault_reset.sh

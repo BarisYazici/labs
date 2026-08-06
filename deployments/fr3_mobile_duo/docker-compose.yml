@@ -137,3 +137,17 @@ services:
       <<: [*common-ros-env, *common-app-env]
       FAKE_HARDWARE: ${FAKE_GRIPPERS:-false}
     cpuset: "${FR3_NON_RT_CPUSET:-}"
+
+  franka-spine:
+    image: registry.localhost/labs/franka-spine:latest
+    container_name: franka-spine
+    profiles: ["spine"]
+    <<: *host-service
+    volumes:
+      - *localtime-mount
+      - *cyclonedds-mount
+    environment:
+      <<: [*common-ros-env, *common-app-env]
+      SPINE_IP: ${SPINE_IP:?SPINE_IP must be set in .env (sim stub or the base IP)}
+      SPINE_NAMESPACE: ${SPINE_NAMESPACE:-}
+    cpuset: "${FR3_NON_RT_CPUSET:-}"

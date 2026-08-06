@@ -67,3 +67,11 @@ docker_build(
 )
 dc_resource("robotiq-gripper-left", labels=["actuators"])
 dc_resource("robotiq-gripper-right", labels=["actuators"])
+
+docker_build(
+    "registry.localhost/labs/franka-spine:latest",
+    "../../services/actuators/franka-spine",
+    dockerfile="../../services/actuators/franka-spine/franka-spine.dockerfile",
+    build_args=args, target="dev",
+)
+dc_resource("franka-spine", labels=["actuators"])

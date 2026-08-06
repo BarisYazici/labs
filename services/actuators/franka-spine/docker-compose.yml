@@ -1,0 +1,23 @@
+services:
+  franka-spine:
+    image: ${DOCKER_REGISTRY:-registry.localhost}/labs/franka-spine:${DOCKER_TAG:-latest}
+    build:
+      context: .
+      dockerfile: franka-spine.dockerfile
+      target: ${BUILD_TARGET:-dev}
+      args:
+        FRANKA_ROS2_IMAGE: ${DOCKER_REGISTRY:-registry.localhost}/labs/franka-ros2:jazzy-73a1501
+        BUILD_TARGET: ${BUILD_TARGET:-dev}
+        BUILD_CREATED: ${BUILD_CREATED:-}
+        BUILD_VERSION: ${BUILD_VERSION:-}
+        GIT_COMMIT: ${GIT_COMMIT:-}
+    container_name: franka-spine
+    network_mode: host
+    restart: unless-stopped
+    stop_signal: SIGINT
+    stdin_open: true
+    tty: true
+    environment:
+      SPINE_IP: ${SPINE_IP:-}
+    volumes:
+      - /etc/localtime:/etc/localtime:ro
