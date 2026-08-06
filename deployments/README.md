@@ -52,13 +52,14 @@ The following services are available for deployment. Core services are always re
 | `data-collection`        | ✅       | Core orchestrator — always required                              |
 | `data-recorder`          | ✅       | ROS 2 topic recording — always required                          |
 | `data-collection-ui`     | ✅       | Web UI — always required                                         |
-| `data-processor`         | ✅       | Post-processing and video encoding — always required             |
+| `data-processor`         | ⚙️       | Post-processing and video encoding — required only when the station has cameras (nothing to transcode otherwise; see `fr3_mobile_duo`, which omits it entirely) |
 | `franka-robot`           | ⚙️       | Required if using Franka FR3 arms                                |
 | `controller-coordinator` | ⚙️       | Required if using Franka robots (manages ros2_control lifecycle) |
 | `robotiq-gripper`        | ⚙️       | Required if using Robotiq grippers                               |
 | `franka-gello`           | ⚙️       | Required if using GELLO as teleoperation device                  |
 | `realsense-camera-wrist` | ⚙️       | Required if using Intel RealSense cameras                        |
 | `zed-camera-head`        | ⚙️       | Required if using a ZED stereo camera; needs NVIDIA GPU          |
+| `episode-viz`            | ⚙️       | `fr3_droid` only — hardcodes `/fr3/...` topic names and the `fr3_link*` URDF, degrades silently to an empty scene on any other namespace |
 
 ## Available Deployments
 
@@ -74,6 +75,38 @@ recording, while episode replay remains available.
 Shared files (`cyclonedds.xml`, `host_rt_tune.sh`) live in
 `deployments/common/`. From the repository root use `task start-droid` (alias
 `task droid`) and `task stop`.
+
+### fr3_mobile_duo
+
+[`fr3_mobile_duo`](fr3_mobile_duo/README.md) is the mobile Franka platform: a
+TMR omnidirectional base, a spine lift, and two FR3v2 arms with Robotiq
+grippers, teleoperated with a Quest 3 (drone-style mapping — see its README).
+One `controller_manager` drives all three `ros2_control` hardware components
+over the combined `mobile_fr3_duo` URDF. It runs on `ROS_DOMAIN_ID=59` (vs
+`fr3_droid`'s `58`) and never at the same time as `fr3_droid` on the same
+host — both stacks use `network_mode: host` and would collide on the Quest
+adb stream, the Robotiq serial devices and the RT cores.
+
+Arms are declared through `embodiment.teleop_robots` like any other station;
+the spine and base are declared separately under the optional
+`embodiment.platform` block (`spine: true`, `base: true`,
+`inference: false` — there is no `franka-policy` container on this rig).
+
+The operator-UI stack (`data-collection` / `data-recorder` / `data-collection-ui` /
+`postgres`) runs on its own ports — `3011` / `3012` / `4001` / `5434` instead of
+`fr3_droid`'s `3001` / `3002` / `4000` / `5433` — and its own `DATA_ROOT=../../data-mobile`,
+kept deliberately separate from `fr3_droid`'s `../../data` so `fr3_droid`'s
+`delete_raw_episode: true` data-processor can never delete this rig's raw episodes.
+
+This rig has **no cameras**, so COLLECT runs camera-less: `config_data_processor.yml`
+exists but is intentionally dormant (no data-processor service is deployed, since
+there is nothing to transcode), and episodes reach `status: SAVED` straight from the
+raw MCAP with no processing step in between. **Episode replay is not available**
+on this rig — `episode-viz` is `fr3_droid`-specific (see the Services table above)
+and is not deployed here.
+
+From the repository root use `task mobile-duo` (or `task start-mobile-duo`) and
+`task mobile-duo:stop`.
 
 ### example_station
 
@@ -174,6 +207,10 @@ Some URLs appear in multiple config files and must be kept in sync:
 | -------------------------------- | ----------------------------------------------------------------------------------------------------------- |
 | data-collection (`0.0.0.0:3001` and `localhost:3001`) | `config_data_collection.yml` -> `data_collection.url`<br>`config_data_processor.yml` -> `data_collection.url` |
 | data-recorder (`0.0.0.0:3002` and `localhost:3002`)   | `config_data_recorder.yml` -> `url`<br>`config_data_collection.yml` -> `data_recorder.url`                    |
+
+`fr3_mobile_duo` shifts both of these off `fr3_droid`'s ports so the two deployments can run
+side by side: its `config_data_collection.yml` and `config_data_recorder.yml` use `3011` and
+`3012` in the same two files (`data_collection.url` / `data_recorder.url`), not `3001`/`3002`.
 
 ### Data Processor Storage Behavior
 

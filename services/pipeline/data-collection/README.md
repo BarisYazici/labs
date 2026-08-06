@@ -39,3 +39,86 @@ All configuration is loaded from `deployments/<station>/config_data_collection.y
 - `request_timeout`: HTTP request timeout in seconds.
 
 See [Deployment README](../../../deployments/README.md).
+
+## Platform registry
+
+Every deployment declares its **arms** through `embodiment.teleop_robots` in
+`config_station.yml` — the same entries that already back the controller-coordinator
+clients, not a separate list. `services/platform_registry.py::build_platform_registry`
+derives one `ArmUnit` per distinct namespace among `teleop_robots` entries whose
+`follower_device` is `franka_fr3`, and every ROS surface name for that arm
+(`coordinator_namespace`, `mux_node`, `state_topic`, `mux_status_topic`) by naming
+convention from the namespace alone — there is no separate per-arm config block.
+
+**A missing or empty `embodiment.teleop_robots` is a fatal configuration error**
+(`RegistryConfigError`), not an optional feature falling back to zero arms — every
+deployment has at least one arm, so an empty list means the config is broken, not that
+the station has no robot.
+
+Non-arm units come from the optional `embodiment.platform` block:
+
+```yaml
+embodiment:
+  platform:
+    spine: true       # this deployment has a lift spine (franka-spine)
+    base: true         # this deployment has a mobile base (TMR)
+    inference: false   # this deployment has no franka-policy container
+```
+
+- `platform.spine` / `platform.base` (bool, default `false` when the whole `platform`
+  block is omitted) control whether `PlatformStatus.spine` / `.base` are ever populated
+  (`null` when absent, never a spawned-but-fake status).
+- `platform.inference` (bool, **default `true`** when the `platform` block is omitted —
+  `fr3_droid` needs no config change to keep inference enabled) is read once at startup
+  by `routers.include_routers(app, inference_enabled=...)`. When `false`, the inference
+  router is **not mounted at all**: every `/api/v1/inference/*` path 404s and no
+  `InferenceService` is ever constructed. This is the real gate — the UI hiding the
+  `INFERENCE` nav item (`showInferenceNav`, see the UI README) is a cosmetic
+  consequence of the same flag, not an independent check.
+
+### `GET /api/v1/platform`
+
+Returns `PlatformStatus`: `arms` (a dict keyed by arm name), `spine` and `base`
+(each `null` if not declared), `inference_enabled`. **Per-unit fail-loud contract:**
+this endpoint never fails outright because one unit's ROS surface is unreachable —
+that unit's own `error` field explains why, and every other unit's status is still
+reported. A `503` here means something more fundamental: the platform's ROS node
+itself isn't connected yet, so *no* per-unit client exists to read anything from
+(`get_platform_service_or_503`).
+
+### Per-unit actions
+
+All return `UnitActionResponse` (`status: "success" | "error"`, `unit`, `message`,
+`steps: [{step, ok, detail}]` — the ordered trace of the underlying sequence, stopping
+at the first failed step):
+
+| Method | Path | Effect |
+|---|---|---|
+| `POST` | `/api/v1/arms/{name}/engage` | Drive one arm to `FOLLOWING` and select the VR mux source. Idempotent — an arm already `FOLLOWING` on `vr` short-circuits to a no-op success. |
+| `POST` | `/api/v1/arms/{name}/stop` | Call the arm's `controller_coordinator/stop`. |
+| `POST` | `/api/v1/arms/{name}/fault-reset` | `stop` -> `get_ready` -> `start_operating` -> select `vr`; clears a latched `FAULT_HOLD` (which is invisible at the coordinator-state level, so this never short-circuits — the full cycle always runs). |
+| `POST` | `/api/v1/spine/switch-on` | Call the spine's `switch_on` service. 404s (`SpineNotDeclaredError`) if this deployment declares no spine. |
+| `POST` | `/api/v1/spine/fault-reset` | `fault_reset` -> `switch_on` -> `get_state` confirmation. 404s under the same condition as switch-on. |
+
+An unknown arm name 404s (`UnknownUnitError`) on every arm route.
+
+**Engage sequencing.** `engage_arm` reads the coordinator state before deciding what to
+run. **An `UNKNOWN` coordinator state is treated as an error, not retried blind**: the
+coordinator rejects `get_ready` from any state other than `IDLE`, so running the
+sequence without a readable state risks driving it through a spurious rejected step
+and reporting the wrong cause. Each arm's whole read-state-then-run-sequence span is
+held under that arm's own lock (one lock per declared arm, not a single global one) so
+a second concurrent engage/stop/fault-reset for the *same* arm can't interleave and
+read a stale, mid-transition state — left and right never block on each other. The
+spine has exactly one lock for the same reason, collapsed to one unit.
+
+### Robot recovery, arm-aware
+
+`POST /api/v1/robot/{recover,gravity-comp}` (pre-existing, `fr3_droid`-era endpoints)
+now take an optional `?arm=<name>` query parameter
+(`handlers/robot.py::resolve_arm_namespace`). On a deployment with exactly one declared
+arm it is optional and resolves to that arm (so `fr3_droid`'s parameterless buttons/
+scripts keep working unmodified). Once more than one arm is declared, **`?arm=` becomes
+mandatory** — recovering an unnamed "the robot" on a multi-arm rig would silently
+address the wrong one, so an omitted `arm` on a multi-arm deployment 404s instead of
+guessing.

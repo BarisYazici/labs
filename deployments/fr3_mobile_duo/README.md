@@ -7,6 +7,11 @@ hardware components over the upstream combined `mobile_fr3_duo` URDF.
 `fr3_droid` is a separate stack on `ROS_DOMAIN_ID=58` with its own images; this one uses **59**.
 Never run both at once on the same host.
 
+> **Episode replay is not supported on this rig yet.** `episode-viz` is fr3_droid-specific: it
+> reads the hardcoded `/fr3/...` topic names (`mcap_episode_reader.py:62-75`) and the `fr3_link*`
+> URDF, and degrades silently to an empty scene on anything else. It is therefore not deployed
+> here and no port is reserved for it. Parameterizing it for non-`fr3` namespaces is deferred.
+
 ## Images
 
 | image | base | built by |
@@ -38,6 +43,54 @@ task mobile-duo:engage       # arms -> FOLLOWING, muxes -> vr
 task mobile-duo:fault-reset  # after a spine fault or an arm FAULT_HOLD
 ```
 
+### Order matters: sim before stack
+
+Learned live during 2026-08-06 operator sessions: bringing the docker stack up **before** the sim
+is up caused an outright engage failure that looked like a stack bug from inside the UI/`engage.sh`
+(the actual cause was starting `franka-robot-mobile` before the sim had a bridge for it to attach
+to — `ros2_control_node`'s hardware components never got a working UDP connection, so
+`controller_manager` came up with nothing for the follower controllers to claim, and every
+`Engage`/`Engage All` afterwards failed downstream with no obvious link back to bring-up order).
+The order that avoided this on later sessions:
+
+1. **Sim first**, from the `libfranka-sim-mobile-duo` checkout (a separate repo, not this one):
+
+   ```bash
+   sudo ip addr add 127.0.0.11/8 dev lo 2>/dev/null
+   sudo ip addr add 127.0.0.12/8 dev lo 2>/dev/null
+   sudo ip addr add 127.0.0.13/8 dev lo 2>/dev/null   # only needed with --spine
+   FRANKA_SIM_BACKEND=gpu python -m franka_sim.run_server --mobile-duo \
+     --scene-urdf /path/to/mobile_fr3_duo.urdf --mesh-root /path/to/franka_description \
+     --bind left=127.0.0.11 --bind right=127.0.0.12 --bind base=127.0.0.10 --spine
+   ```
+
+   `FRANKA_SIM_BACKEND=gpu` moves Genesis's physics step onto the CUDA device — the mobile-duo
+   scene's real-time-paced loop otherwise saturates one CPU core (~107%) and falls behind wall
+   clock while the GPU sits idle (`franka_sim.franka_genesis_sim.resolve_gs_backend`). The
+   **first** `gs.init(gpu)` call in the process pays a one-time CUDA/Taichi JIT compile, on top of
+   Genesis's own scene cold-compile (see "Genesis cold-compile time" under **Known limitations**
+   below) — budget for a pause on first launch, not just the cold-compile time.
+2. **Wait for all three FCI bridges** (`left`, `right`, `base`) to be listening in the sim's own
+   log before touching the docker stack. Starting early is exactly the failure mode above.
+3. **`docker restart franka-robot-mobile` once**, even after a clean sim-first bring-up. This is
+   the same recovery action already documented below for the sim-fidelity gaps ("standing down to
+   `IDLE` drops the sim's arm connections", the fault-reset `SIGPIPE`) — running it once as a
+   matter of course, rather than only after something breaks, was cheaper live than diagnosing a
+   half-attached `controller_manager`.
+4. **Spine switch-on** — `curl -X POST http://localhost:3011/api/v1/spine/switch-on` or the
+   Platform panel's Spine card **Switch-On** button (see **Operator UI** below).
+5. **Engage** — from the arm cards / `Engage All` in the UI, or `task mobile-duo:engage` /
+   `scripts/engage.sh` headlessly.
+
+**Tuning knob.** Arm feel under load is `libfranka-sim-mobile-duo`'s `FR3_JOINT_DAMPING`
+(`franka_sim/franka_genesis_sim.py`; Nm·s/rad, one scalar applied to all 7 joints or 7
+comma-separated values; default `5.0`, calibrated against a logged real-robot `joint_impedance`
+run). A live 2026-08-06 GPU session running the arms near real time (RTF≈1) found the feel
+noticeably compliant/impedance-like; the operator's on-the-spot note was "suggest damping 0.5" —
+recorded here verbatim since it was not resolved in that session whether that meant the literal
+`FR3_JOINT_DAMPING` env var or a damping-ratio concept, and it was not adopted as a new default.
+Treat it as a starting point for whoever next tunes feel on a robot day, not a verified value.
+
 To stand down without tearing the stack down, park the arms with **`get_ready`**, not `stop`:
 
 ```bash
@@ -66,6 +119,96 @@ call only when you are about to tear the stack down anyway.
 > are deliberately distinct (`franka-robot-mobile`, `franka-vr-mobile`,
 > `controller-coordinator-mobile`) so a stale container from one stack cannot be mistaken for the
 > other, and `scripts/verify_fr3_droid_unchanged.sh` asserts that no name is shared.
+
+## Operator UI
+
+`task mobile-duo:start` (the `start` target in this deployment's own `Taskfile.yml`, aliased
+`task start-mobile-duo` / `task mobile-duo` at the repo root) brings the UI up together with the
+robot: its `PROFILES` default is `robot,teleop,spine,ui`, so one `docker compose up -d` starts
+`franka-robot-mobile`, `franka-vr-mobile`, `franka-spine`, the muxes/coordinators, **and**
+`postgres-mobile` / `migrate-mobile` / `data-collection-mobile` / `data-collection-ui-mobile` /
+`data-recorder-mobile` in the same call. `task mobile-duo:start-ui` starts only the `ui` profile
+(the operator-UI/data-collection stack, no robot) — useful for UI-only iteration.
+
+Open the UI at **`http://localhost:4001`** (redirects to `/collect`).
+
+| Port | Service | Why shifted off `fr3_droid` |
+|---|---|---|
+| `3011` | data-collection (backend API) | `fr3_droid` owns `3001` |
+| `3012` | data-recorder | `fr3_droid` owns `3002` |
+| `4001` | data-collection-ui | `fr3_droid` owns `4000` |
+| `5434` | postgres | `fr3_droid` owns `5433` |
+
+`DATA_ROOT` defaults to `../../data-mobile`, a tree separate from `fr3_droid`'s `../../data`. This
+is not just port hygiene: `fr3_droid`'s `config_data_processor.yml` runs with
+`delete_raw_episode: true`, so if the two stacks pointed at the same `DATA_ROOT`, `fr3_droid`'s
+data-processor would delete this rig's raw episodes once it finished processing its own — there is
+no data-processor on this rig to race it (see "Episodes stay raw" below), but the deletion would
+still happen from the other stack's side. There is deliberately no `EPISODE_VIZ_PORT` here: episode
+replay is not deployed on this rig (see the note at the end of this section).
+
+**Platform panel.** The COLLECT page's Platform panel has three card types, one per declared unit:
+
+- **Arm cards** (one per `left`/`right`) — coordinator state badge, mux source, and
+  **Engage** / **Stop** / **Fault-Reset** buttons, plus a per-arm **Gravity comp** / **Recover**
+  pair (the same `RobotRecovery` control `fr3_droid` has, made arm-aware via `?arm=`).
+- **Spine card** — state badge, lift height in mm (**display-only**: the only way to move the
+  lift is the Quest left stick through `franka-vr-mobile`'s lift-jog module; there is no UI jog
+  control), and **Switch-On** / **Fault-Reset** buttons.
+- **Base card** — alive/stale badge and last-update age; no buttons (the base has no operator
+  action beyond driving it with the Quest).
+
+**`Engage All`** runs a sequential per-arm loop (left, then right), awaiting each arm's own
+`/api/v1/arms/{name}/engage` call before moving to the next, so a partial failure — one arm
+engages, the other doesn't — is attributable to the specific arm rather than reported as one
+opaque failure.
+
+There is **no INFERENCE tab** on this rig: `config_station.yml`'s `embodiment.platform.inference`
+is `false`, which unmounts the entire inference router server-side (`/api/v1/inference/*` 404s,
+no `InferenceService` is ever constructed) — the nav item is hidden as a consequence of that, not
+the other way around.
+
+`scripts/engage.sh` and `scripts/fault_reset.sh` remain the headless equivalents of the
+**Engage All** button and the arm/spine **Fault-Reset** buttons, for scripted or Quest-less
+bring-up.
+
+**Spine ROS/REST split brain.** A spine card reading `ROS unreachable` means the spine's ROS
+services (`switch_on`, `get_state`, `get_position`) are hanging or timing out — its REST API may
+still be answering underneath. Check with `curl -k https://$SPINE_IP/spine/api/state` before
+concluding the spine itself is down; a REST response there while the card still says `ROS
+unreachable` is the split-brain case (observed live 2026-08-06), not a contradiction.
+
+**Episodes stay raw.** This rig has no cameras, so there is nothing for a data-processor to
+transcode — `deployments/fr3_mobile_duo/docker-compose.yml` does not run one, and
+`config_data_processor.yml` in this directory is intentionally dormant future-proofing (it sets
+`require_cameras: false` for whenever a processing step is wired up, but nothing reads it yet).
+Recorded episodes land under `${DATA_ROOT}/raw_episodes/<date>/<episode_id>/mcap/` and reach
+`status: SAVED` with `processed`/`shipped` staying `DEFAULT` — there is no forever-`PROCESSING`
+hang from an absent processor, verified end-to-end in the Task 17 sim gate (see "Verified in
+simulation" below).
+
+> **Episode replay is not supported on this rig yet.** `episode-viz` is fr3_droid-specific: it
+> reads the hardcoded `/fr3/...` topic names (`mcap_episode_reader.py:62-75`) and the `fr3_link*`
+> URDF, and degrades silently to an empty scene on anything else. It is therefore not deployed
+> here and no port is reserved for it. Parameterizing it for non-`fr3` namespaces is deferred.
+
+## Robot-day checklist
+
+Three manual browser checks that came out of the Task 13 review and still need a live backend to
+verify (a real multi-arm rig, or a mocked `/api/v1/platform` + action endpoints) — carry these into
+the first real robot day:
+
+1. **`Engage All` failure modes.** With one arm's coordinator stopped and, separately, with the
+   backend itself down, confirm `Engage All` surfaces a visible error on the affected arm's card
+   (not just in devtools' network tab), keeps going for the other arm, and clears its "Engaging…"
+   state and re-enables the button afterward either way.
+2. **Error-surfacing round-trip.** Drive a 404 (unknown arm name) and a ROS-down 503/500 through
+   Engage / Stop / Fault-Reset / Switch-On and confirm each renders its error text on the
+   corresponding card, using the real browser render, not just the JSON response.
+3. **`fr3_droid` `RobotRecovery` single click.** On `fr3_droid` (the single-arm rig, standalone
+   parameterless button, not this rig's per-arm ones), confirm one click of Robot Recovery still
+   behaves as before the platform-registry refactor — this rig's per-arm buttons reuse the same
+   component, so a regression here would be shared.
 
 ## Topic map
 
@@ -218,6 +361,23 @@ observed motion. This is a **PENDING-HUMAN** item for Task 25 Stage 4.
   exit `-13`) after a target-watchdog `FAULT_HOLD`, taking down both arms and the base.** See the
   2026-08-06 gate entry below for the full repro and evidence. Not fixed as part of that
   (verification-only) task; needs its own root-cause investigation.
+
+- **Per-controller VR tracking loss trips the target joint follower controller's watchdog fault,
+  the same `FAULT_HOLD` as above.** Observed live 2026-08-06 (GPU session): a controller dropping
+  Quest tracking mid-teleop faulted its arm 5 times (right) / 3 times (left) in 30 minutes. Keep
+  every engaged controller awake and in the headset's tracking view. A single arm dropping stops
+  the **whole** teleop workflow — this is by design (the coordinator's automatic
+  `FOLLOWING -> READY` is a safety transition, not a bug), but the UI currently gives no
+  explanation for *why* it stopped; surfacing the stop reason + a recover affordance in the UI is
+  tracked as a follow-up, not fixed here.
+
+- **The spine's ROS services can hang while its REST API keeps answering.** Observed live
+  2026-08-06: the Platform panel's Spine card read `ROS unreachable` (`switch_on`/`get_state`/
+  `get_position` all timing out) while `curl -k https://$SPINE_IP/spine/api/state` still returned
+  a valid state. Treat a `ROS unreachable` spine card as inconclusive on its own — check the REST
+  endpoint directly before concluding the spine itself is down (see the "Spine ROS/REST split
+  brain" note under **Operator UI** above; `PlatformService`'s `SPINE_SPLIT_BRAIN_HINT` bakes the
+  same check into every failed spine action's error message).
 
 ## Verified in simulation
 
