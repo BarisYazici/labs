@@ -38,17 +38,27 @@ task mobile-duo:engage       # arms -> FOLLOWING, muxes -> vr
 task mobile-duo:fault-reset  # after a spine fault or an arm FAULT_HOLD
 ```
 
-To stand down without tearing the stack down:
+To stand down without tearing the stack down, park the arms with **`get_ready`**, not `stop`:
 
 ```bash
 docker exec -i franka-robot-mobile bash -lc \
   'source /opt/ros/jazzy/setup.bash && source /workspace/src/install/setup.bash && \
    for a in left right; do ros2 param set /$a/control_source_mux active_source idle; \
-                           ros2 service call /$a/controller_coordinator/stop std_srvs/srv/Trigger {}; done'
+                           ros2 service call /$a/controller_coordinator/get_ready std_srvs/srv/Trigger {}; done'
 ```
 
-Both muxes keep streaming measured HOLD, so the follower controllers never see a stale
-target — the arms hold position instead of faulting.
+This drops each arm from `FOLLOWING` to `READY`: the follower controller is deactivated and the
+`safe_gravity_compensation_controller` takes the arm instead, so the arm stays claimed and its FCI
+active-control session stays alive. Each arm free-floats on gravity compensation with the repelling
+limit torques. Both muxes go `idle` and keep streaming measured HOLD, so when you re-engage the
+follower controllers never see a stale target.
+
+**Do not use `controller_coordinator/stop` to park the arms.** `stop` deactivates *both* the follower
+and the gravity-compensation controller, leaving nothing claiming the arm's torque interfaces — which
+against `libfranka-sim` tears down the arm connections entirely and needs a
+`docker restart franka-robot-mobile` to recover. See "Standing down to `IDLE` drops the sim's arm
+connections" under **Known limitations (robot-day)** below for the full story. `stop` is the right
+call only when you are about to tear the stack down anyway.
 
 > **Never run `fr3_droid` at the same time.** Both stacks are `network_mode: host`. They use
 > different `ROS_DOMAIN_ID`s (58 vs 59) so the ROS graphs stay separate, but they would compete for
@@ -152,10 +162,10 @@ observed motion. This is a **PENDING-HUMAN** item for Task 25 Stage 4.
   go `inactive` with them). `docker restart franka-robot-mobile` fully recovers — all three
   components return to `active` and all eight controllers come back. The sim does not implement
   libfranka's active-control **stop** handshake, so this is believed to be a sim-fidelity gap
-  rather than a stack defect; real FCI behaviour on a full stand-down is unverified. Prefer the
-  documented "stand down without tearing down" recipe above (mux → `idle`, coordinator → `stop`)
-  only when you are about to tear the stack down anyway, or use `get_ready` (which keeps the
-  gravity-compensation controller claiming the arm) to park the arms instead.
+  rather than a stack defect; real FCI behaviour on a full stand-down is unverified. This is why the
+  **Bring-up** section's stand-down recipe uses `get_ready` — it keeps the gravity-compensation
+  controller claiming the arm, so the active-control session survives. Reserve `stop` for when you
+  are about to tear the stack down anyway.
 
 - **`docker compose down` is a silent no-op without `COMPOSE_PROFILES`.** Every service in this
   deployment sits behind a profile, and Compose v2's `down` only touches services in the *enabled*
