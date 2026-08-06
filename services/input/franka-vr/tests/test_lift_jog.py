@@ -117,3 +117,50 @@ def test_invalid_construction_is_rejected():
         LiftJogController(min_velocity=0.05, max_velocity=0.01)
     with pytest.raises(ValueError):
         LiftJogController(min_position_m=0.5, max_position_m=0.1)
+
+
+_NODE = Path(__file__).parents[1] / "src" / "franka_vr" / "vr_teleop_node.py"
+
+
+def test_node_defaults_the_lift_to_disabled():
+    assert 'self.declare_parameter("lift.enabled", False)' in _NODE.read_text()
+
+
+def test_node_uses_the_move_absolute_action_asynchronously():
+    src = _NODE.read_text()
+    assert "MoveAbsolute" in src
+    assert "send_goal_async" in src
+    # Blocking calls in the 15 Hz tick are forbidden (ARCHITECTURE.md section 4.4).
+    assert "spin_until_future_complete" not in src
+
+
+def test_lift_is_gated_by_the_same_operating_state_and_staleness_as_the_base():
+    src = _NODE.read_text()
+    assert "_tick_lift" in src
+    lift_body = src[src.index("def _tick_lift"):]
+    assert "self._base_gate_ok(now)" in lift_body
+    assert "worst_stick_age_s(vr_infos, now)" in lift_body
+
+
+def test_spine_message_types_are_never_referenced_bare():
+    """franka_spine_msgs only exists in the jazzy-pin image, so every use must go
+    through the attribute stashed inside the lift.enabled guard."""
+    src = _NODE.read_text()
+    assert "self._GetPosition.Request()" in src
+    assert "self._MoveAbsolute.Goal()" in src
+    assert "GetPosition.Request()" not in src.replace("self._GetPosition.Request()", "")
+    assert "MoveAbsolute.Goal()" not in src.replace("self._MoveAbsolute.Goal()", "")
+
+
+def test_cancel_before_the_goal_handle_arrives_is_remembered():
+    src = _NODE.read_text()
+    assert "self._lift_cancel_requested" in src
+    assert "self._lift_goal_pending" in src
+    response = src[src.index("def _on_lift_goal_response"):]
+    assert "cancel_goal_async()" in response[: response.index("def _on_lift_feedback")]
+
+
+def test_spine_fault_logging_is_throttled():
+    src = _NODE.read_text()
+    result_body = src[src.index("def _on_lift_result"):src.index("def _cancel_lift_goal")]
+    assert "throttle_duration_sec" in result_body

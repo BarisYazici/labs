@@ -69,3 +69,31 @@ franka_vr:
       accel_limit_linear: 0.5
       accel_limit_angular: 1.0
       input_timeout_s: 0.3
+
+    lift:
+      enabled: true
+      action_name: /franka_spine_node/move_absolute
+      position_service: /franka_spine_node/get_position
+      deadzone: 0.3
+      # Each stick hold issues a CHAIN of short absolute moves; the spine rejects a
+      # new goal while one is running, so the goal's own duration -- not
+      # command_period_s -- sets the jog rate.
+      #   0.05 m at v=0.05 m/s with a=d=0.2 m/s^2
+      #     ramp up   0.25 s / 0.00625 m
+      #     cruise    0.75 s / 0.0375  m
+      #     ramp down 0.25 s / 0.00625 m
+      #   => ~1.25 s per goal, ~0.8 goals/s, ~0.04 m/s effective climb rate.
+      lookahead_m: 0.05
+      min_velocity: 0.005
+      max_velocity: 0.05
+      acceleration: 0.2
+      deceleration: 0.2
+      # Conservative soft range for first bring-up; widen only after the robot-day
+      # checklist confirms the real travel from /franka_spine_node/get_parameters_spine.
+      min_position_m: 0.05
+      max_position_m: 0.40
+      command_period_s: 0.2
+      position_poll_period_s: 0.5
+      # Same stale-stick budget as base.input_timeout_s: either hand going stale
+      # halts the jog (and zeroes the base twist).
+      input_timeout_s: 0.3

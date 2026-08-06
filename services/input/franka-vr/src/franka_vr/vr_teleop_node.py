@@ -31,6 +31,7 @@ import time
 import numpy as np
 import rclpy
 from rclpy.node import Node
+from rclpy.action import ActionClient
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
 from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy, DurabilityPolicy
@@ -53,6 +54,7 @@ from franka_vr.arm_pipeline import (
 )
 from franka_vr.ui_events import QuestUIEventRepeater
 from franka_vr.base_twist import BaseTwistMapper, gate_open, worst_stick_age_s
+from franka_vr.lift_jog import LiftJogController
 
 # RT-appropriate QoS for the streaming control + state loop: a late/duplicate
 # joint sample is worse than a dropped one, so BEST_EFFORT (no retransmit /
@@ -284,6 +286,23 @@ class VRTeleopNode(Node):
         self.declare_parameter("base.accel_limit_angular", 1.0)
         self.declare_parameter("base.input_timeout_s", 0.3)
 
+        # --- spine lift (fr3_mobile_duo). Disabled by default. ---
+        self.declare_parameter("lift.enabled", False)
+        self.declare_parameter("lift.action_name", "/franka_spine_node/move_absolute")
+        self.declare_parameter("lift.position_service", "/franka_spine_node/get_position")
+        self.declare_parameter("lift.deadzone", 0.3)
+        self.declare_parameter("lift.lookahead_m", 0.04)
+        self.declare_parameter("lift.min_velocity", 0.005)
+        self.declare_parameter("lift.max_velocity", 0.04)
+        self.declare_parameter("lift.acceleration", 0.05)
+        self.declare_parameter("lift.deceleration", 0.05)
+        self.declare_parameter("lift.min_position_m", 0.0)
+        self.declare_parameter("lift.max_position_m", 0.5)
+        self.declare_parameter("lift.command_period_s", 0.2)
+        self.declare_parameter("lift.position_poll_period_s", 0.5)
+        # Same stale-stick budget as the base. Any hand's reader going stale halts the jog.
+        self.declare_parameter("lift.input_timeout_s", 0.3)
+
         # Multi-arm form. Empty (the default) -> the legacy single-arm path, i.e.
         # exactly what fr3_droid's config_vr.yml produces.
         self.declare_parameter(
@@ -390,6 +409,63 @@ class VRTeleopNode(Node):
                 "base module enabled: cmd_vel=%s gate=%s"
                 % (self.get_parameter("base.cmd_vel_topic").value, gate_topics or "NONE (ungated)")
             )
+
+        self._lift = None
+        self._lift_lock = threading.Lock()
+        self._lift_goal_handle = None
+        self._lift_position = None
+        # True between "goal sent" and "goal handle received". A cancel that lands in
+        # that window has nothing to cancel yet, so it is remembered here and consumed
+        # by _on_lift_goal_response -- otherwise a released stick could be followed by
+        # a goal that starts moving anyway.
+        self._lift_goal_pending = False
+        self._lift_cancel_requested = False
+        if bool(self.get_parameter("lift.enabled").value):
+            # franka_spine_msgs exists only in the jazzy-pin image. Import inside the
+            # guard and stash BOTH types on self -- every later use goes through these
+            # attributes, never a bare module-level name.
+            from franka_spine_msgs.action import MoveAbsolute
+            from franka_spine_msgs.srv import GetPosition
+            self._MoveAbsolute = MoveAbsolute
+            self._GetPosition = GetPosition
+            self._lift = LiftJogController(
+                deadzone=float(self.get_parameter("lift.deadzone").value),
+                lookahead_m=float(self.get_parameter("lift.lookahead_m").value),
+                min_velocity=float(self.get_parameter("lift.min_velocity").value),
+                max_velocity=float(self.get_parameter("lift.max_velocity").value),
+                min_position_m=float(self.get_parameter("lift.min_position_m").value),
+                max_position_m=float(self.get_parameter("lift.max_position_m").value),
+                command_period_s=float(self.get_parameter("lift.command_period_s").value),
+            )
+            self._lift_accel = float(self.get_parameter("lift.acceleration").value)
+            self._lift_decel = float(self.get_parameter("lift.deceleration").value)
+            self._lift_action = ActionClient(
+                self,
+                self._MoveAbsolute,
+                str(self.get_parameter("lift.action_name").value),
+                callback_group=self._io_cbg,
+            )
+            self._lift_position_client = self.create_client(
+                self._GetPosition,
+                str(self.get_parameter("lift.position_service").value),
+                callback_group=self._io_cbg,
+            )
+            # Seed and refresh the spine position between goals; during a goal the
+            # action feedback supplies it at 10 Hz.
+            self.create_timer(
+                float(self.get_parameter("lift.position_poll_period_s").value),
+                self._poll_lift_position,
+                callback_group=self._io_cbg,
+            )
+            self.get_logger().info(
+                "lift module enabled: action=%s range=[%.3f, %.3f] m"
+                % (
+                    self.get_parameter("lift.action_name").value,
+                    float(self.get_parameter("lift.min_position_m").value),
+                    float(self.get_parameter("lift.max_position_m").value),
+                )
+            )
+
         self.create_timer(1.0 / self._hz, self._on_tick, callback_group=self._tick_cbg)
 
     def _on_gate_state(self, topic, msg):
@@ -427,6 +503,7 @@ class VRTeleopNode(Node):
         vr_infos = self._collect_vr_infos()
         vr_info = vr_infos[0]
         self._tick_base(vr_infos, now)
+        self._tick_lift(vr_infos, now)
         if self._ui_navigation_enabled:
             self._publish_ui_events(vr_info)
         elif self._review_events_enabled:
@@ -508,6 +585,133 @@ class VRTeleopNode(Node):
         msg.twist.linear.y = twist.vy
         msg.twist.angular.z = twist.wz
         self._pub_base.publish(msg)
+
+    def _poll_lift_position(self):
+        """Keep the spine position fresh between goals (async, never blocks)."""
+        with self._lift_lock:
+            if self._lift_goal_handle is not None:
+                return  # action feedback is supplying it at 10 Hz
+        if not self._lift_position_client.service_is_ready():
+            return
+        # self._GetPosition, not a module-level import: franka_spine_msgs only exists
+        # in the jazzy-pin image, so the type is imported inside the lift.enabled guard.
+        future = self._lift_position_client.call_async(self._GetPosition.Request())
+        future.add_done_callback(self._on_lift_position_response)
+
+    def _on_lift_position_response(self, future):
+        try:
+            response = future.result()
+        except Exception as exc:  # noqa: BLE001 - a dead service must not kill the node
+            self.get_logger().warning("spine get_position failed: %s" % exc, throttle_duration_sec=5.0)
+            return
+        if response is not None and getattr(response, "success", False):
+            with self._lift_lock:
+                self._lift_position = float(response.position)
+
+    def _tick_lift(self, vr_infos, now):
+        if self._lift is None:
+            return
+        primary = vr_infos[0]
+        left_js = primary.get("leftJS") or (0.0, 0.0)
+        try:
+            axis = float(left_js[1])
+        except (IndexError, TypeError, ValueError):
+            axis = 0.0
+        # Same gate as the base: every coordinator FOLLOWING and fresh, AND no stale
+        # stick source on either hand (worst_stick_age_s). A half-live Quest link halts
+        # the jog just as it zeroes the base twist.
+        stick_age = worst_stick_age_s(vr_infos, now)
+        enabled = (
+            self._base_gate_ok(now)
+            and stick_age <= float(self.get_parameter("lift.input_timeout_s").value)
+        )
+        with self._lift_lock:
+            # A goal that has been SENT but not yet acknowledged counts as active, so
+            # the state machine does not fire a second one into the gap.
+            goal_active = self._lift_goal_handle is not None or self._lift_goal_pending
+            position = self._lift_position
+        command = self._lift.update(axis, position, goal_active, enabled, now)
+        if command.kind == "goal":
+            self._send_lift_goal(command)
+        elif command.kind == "cancel":
+            self._cancel_lift_goal()
+
+    def _send_lift_goal(self, command):
+        if not self._lift_action.server_is_ready():
+            self.get_logger().warning("spine action server not ready", throttle_duration_sec=5.0)
+            return
+        goal = self._MoveAbsolute.Goal()
+        goal.position = float(command.position)          # metres
+        goal.velocity = float(command.velocity)          # m/s, must be > 0
+        goal.acceleration = float(self._lift_accel)      # m/s^2, must be > 0
+        goal.deceleration = float(self._lift_decel)      # m/s^2, must be > 0
+        with self._lift_lock:
+            self._lift_goal_pending = True
+            self._lift_cancel_requested = False
+        future = self._lift_action.send_goal_async(goal, feedback_callback=self._on_lift_feedback)
+        future.add_done_callback(self._on_lift_goal_response)
+
+    def _on_lift_goal_response(self, future):
+        try:
+            handle = future.result()
+        except Exception as exc:  # noqa: BLE001
+            self.get_logger().warning("spine goal send failed: %s" % exc, throttle_duration_sec=5.0)
+            with self._lift_lock:
+                self._lift_goal_pending = False
+                self._lift_cancel_requested = False
+            return
+        if handle is None or not handle.accepted:
+            # Upstream rejects a goal while a motion is in progress; the state
+            # machine simply retries on the next tick.
+            self.get_logger().info("spine goal rejected", throttle_duration_sec=5.0)
+            with self._lift_lock:
+                self._lift_goal_pending = False
+                self._lift_cancel_requested = False
+            return
+        with self._lift_lock:
+            self._lift_goal_pending = False
+            cancel_now = self._lift_cancel_requested
+            self._lift_cancel_requested = False
+            self._lift_goal_handle = None if cancel_now else handle
+        if cancel_now:
+            # The operator released or reversed while this goal was in flight. Cancel
+            # the instant it is accepted -- upstream's cancel calls halt_motion().
+            handle.cancel_goal_async()
+            return
+        handle.get_result_async().add_done_callback(self._on_lift_result)
+
+    def _on_lift_feedback(self, feedback):
+        with self._lift_lock:
+            self._lift_position = float(feedback.feedback.current_position)
+
+    def _on_lift_result(self, future):
+        try:
+            result = future.result()
+        except Exception as exc:  # noqa: BLE001
+            self.get_logger().warning("spine goal result failed: %s" % exc, throttle_duration_sec=5.0)
+            result = None
+        with self._lift_lock:
+            self._lift_goal_handle = None
+        if result is not None and not getattr(result.result, "success", True):
+            # Spine faults are SURFACED, not auto-retried (spec section 5). Recover with
+            # `task mobile-duo:fault-reset`. Throttled: a stick held against a faulted
+            # spine would otherwise log once per goal attempt, several times a second.
+            self.get_logger().error(
+                "spine motion failed: stop_by=%s error=%s"
+                % (result.result.stop_by, result.result.error),
+                throttle_duration_sec=5.0,
+            )
+
+    def _cancel_lift_goal(self):
+        with self._lift_lock:
+            handle = self._lift_goal_handle
+            self._lift_goal_handle = None
+            if handle is None and self._lift_goal_pending:
+                # Sent but not yet acknowledged: remember the cancel so
+                # _on_lift_goal_response cancels the goal the moment it is accepted.
+                self._lift_cancel_requested = True
+        if handle is not None:
+            handle.cancel_goal_async()
 
     def _publish_ui_events(self, vr_info):
         # get_info() supplies neutral joystick defaults when Quest input is missing.
