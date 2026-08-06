@@ -74,8 +74,20 @@ class FakeArm:
 
 
 class FakeSpine:
-    def __init__(self, state="SwitchedOn", position=0.25, raises=None, success=True):
+    def __init__(
+        self,
+        state="SwitchedOn",
+        position=0.25,
+        raises=None,
+        success=True,
+        switch_on_success=True,
+        switch_on_message="ok",
+        fault_reset_success=True,
+        fault_reset_message="cleared",
+    ):
         self.state, self.position, self.raises, self.success = state, position, raises, success
+        self.switch_on_success, self.switch_on_message = switch_on_success, switch_on_message
+        self.fault_reset_success, self.fault_reset_message = fault_reset_success, fault_reset_message
         self.calls: list[str] = []
 
     def get_state(self):
@@ -94,15 +106,19 @@ class FakeSpine:
         self.calls.append("switch_on")
         if self.raises == "switch_on":
             raise RuntimeError("service call timed out")
-        self.state = "SwitchedOn"
-        return SpineTransition(state=self.state, success=True, message="ok")
+        if self.switch_on_success:
+            self.state = "SwitchedOn"
+        return SpineTransition(state=self.state, success=self.switch_on_success, message=self.switch_on_message)
 
     def fault_reset(self):
         self.calls.append("fault_reset")
         if self.raises == "fault_reset":
             raise RuntimeError("service call timed out")
-        self.state = "SwitchedOff"
-        return SpineTransition(state=self.state, success=True, message="cleared")
+        if self.fault_reset_success:
+            self.state = "SwitchedOff"
+        return SpineTransition(
+            state=self.state, success=self.fault_reset_success, message=self.fault_reset_message
+        )
 
 
 class FakeBase:
@@ -419,3 +435,34 @@ def test_spine_actions_raise_when_no_spine_is_declared():
     service = make_service(arms={"fr3": FakeArm()}, spine=None, base=None, registry=registry)
     with pytest.raises(SpineNotDeclaredError):
         service.spine_switch_on()
+
+
+def test_spine_switch_on_reports_a_rejected_transition_as_the_failing_step():
+    spine = FakeSpine(state="Fault", switch_on_success=False, switch_on_message="interlock engaged")
+    service = make_service(spine=spine)
+    result = service.spine_switch_on()
+    assert result.status == "error"
+    assert result.steps[-1].step == "switch_on"
+    assert "interlock engaged" in result.steps[-1].detail
+    assert "REST" in result.message  # the split-brain hint travels with the failure
+
+
+def test_spine_fault_reset_reports_a_rejected_switch_on_step():
+    spine = FakeSpine(state="Fault", switch_on_success=False, switch_on_message="interlock engaged")
+    service = make_service(spine=spine)
+    result = service.spine_fault_reset()
+    assert result.status == "error"
+    assert [step.step for step in result.steps] == ["fault_reset", "switch_on"]
+    assert result.steps[-1].step == "switch_on"
+    assert "interlock engaged" in result.steps[-1].detail
+    assert "REST" in result.message
+
+
+def test_spine_fault_reset_reports_a_rejected_fault_reset_step():
+    spine = FakeSpine(state="Fault", fault_reset_success=False, fault_reset_message="fault still latched")
+    service = make_service(spine=spine)
+    result = service.spine_fault_reset()
+    assert result.status == "error"
+    assert [step.step for step in result.steps] == ["fault_reset"]
+    assert "fault still latched" in result.steps[-1].detail
+    assert "REST" in result.message

@@ -129,6 +129,12 @@ class PlatformService:
         # calls for the *same* arm must serialize (see engage_arm's docstring for
         # why), but left and right must not block on each other.
         self._arm_locks: dict[str, threading.Lock] = {arm.name: threading.Lock() for arm in registry.arms}
+        # A single lock (not one per method): there is exactly one spine, so a
+        # concurrent switch-on and fault-reset must serialize the same way a
+        # concurrent engage/stop for one arm does (see engage_arm's docstring).
+        # Status-poll reads (_spine_status) stay lock-free, same as today: they
+        # are read-only and must never block on an in-flight action.
+        self._spine_lock: threading.Lock = threading.Lock()
 
     def status(self) -> PlatformStatus:
         """Aggregate every declared unit's live state, isolating per-unit failures."""
@@ -328,6 +334,11 @@ class PlatformService:
     def spine_switch_on(self) -> UnitActionResponse:
         """Call ``/franka_spine_node/switch_on``.
 
+        Held under ``_spine_lock`` for the whole call span: there is exactly one
+        spine, so a switch-on that races a concurrent fault-reset must not
+        interleave SpineClient calls on it (mirrors ``engage_arm``'s per-arm lock
+        rationale, collapsed to a single lock since there is only one spine).
+
         Raises:
             SpineNotDeclaredError: If this deployment declares no spine.
         """
@@ -340,13 +351,18 @@ class PlatformService:
             if not transition.success:
                 raise RuntimeError(transition.message or "switch_on rejected")
 
-        result = self._run_sequence(
-            "spine", [("switch_on", _switch_on)], success_message="Spine switched on"
-        )
-        return self._decorate_spine_result(result, transitions.get("switch_on"))
+        with self._spine_lock:
+            result = self._run_sequence(
+                "spine", [("switch_on", _switch_on)], success_message="Spine switched on"
+            )
+            return self._decorate_spine_result(result, transitions.get("switch_on"))
 
     def spine_fault_reset(self) -> UnitActionResponse:
         """Clear a spine fault: fault_reset -> switch_on -> get_state confirmation.
+
+        Held under ``_spine_lock`` for the whole call span, for the same reason
+        as ``spine_switch_on``: a concurrent switch-on for the one spine must not
+        interleave with this sequence.
 
         Raises:
             SpineNotDeclaredError: If this deployment declares no spine.
@@ -355,7 +371,10 @@ class PlatformService:
         observed: dict[str, str] = {}
 
         def _fault_reset() -> None:
-            observed["fault_reset"] = client.fault_reset().state
+            transition = client.fault_reset()
+            observed["fault_reset"] = transition.state
+            if not transition.success:
+                raise RuntimeError(transition.message or "fault_reset rejected")
 
         def _switch_on() -> None:
             transition = client.switch_on()
@@ -366,16 +385,17 @@ class PlatformService:
         def _get_state() -> None:
             observed["state"] = client.get_state().state
 
-        result = self._run_sequence(
-            "spine",
-            [("fault_reset", _fault_reset), ("switch_on", _switch_on), ("get_state", _get_state)],
-            success_message="Spine fault cleared",
-        )
-        if result.status == "success":
-            result.message = f"Spine fault cleared; state is {observed.get('state', 'UNKNOWN')}"
+        with self._spine_lock:
+            result = self._run_sequence(
+                "spine",
+                [("fault_reset", _fault_reset), ("switch_on", _switch_on), ("get_state", _get_state)],
+                success_message="Spine fault cleared",
+            )
+            if result.status == "success":
+                result.message = f"Spine fault cleared; state is {observed.get('state', 'UNKNOWN')}"
+                return result
+            result.message = f"{result.message}. {SPINE_SPLIT_BRAIN_HINT}"
             return result
-        result.message = f"{result.message}. {SPINE_SPLIT_BRAIN_HINT}"
-        return result
 
     def _decorate_spine_result(
         self, result: UnitActionResponse, transition: SpineTransition | None

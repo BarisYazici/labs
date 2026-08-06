@@ -117,3 +117,13 @@ def test_spine_endpoint_404s_when_the_deployment_declares_no_spine():
     response = build_app(service).post("/api/v1/spine/switch-on")
     assert response.status_code == 404
     assert "spine" in response.json()["detail"].lower()
+
+
+def test_spine_fault_reset_endpoint_404s_when_the_deployment_declares_no_spine():
+    registry = make_registry(arms=("fr3",), spine=False, base=False, inference=True)
+    service = PlatformService(
+        registry=registry, arm_clients={"fr3": FakeArm()}, spine_client=None, base_client=None
+    )
+    response = build_app(service).post("/api/v1/spine/fault-reset")
+    assert response.status_code == 404
+    assert "spine" in response.json()["detail"].lower()
