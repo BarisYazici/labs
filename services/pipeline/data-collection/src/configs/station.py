@@ -173,6 +173,19 @@ class ObserverDevice(BaseModel):
         raise ValueError(f"Unknown observer device type: {t}")
 
 
+class PlatformConfig(BaseModel):
+    """Non-arm platform units declared for this deployment.
+
+    Arms are never declared here — they are derived from ``teleop_robots``.
+    Absent block == no spine, no base, inference available (fr3_droid).
+    """
+
+    spine: bool = False
+    base: bool = False
+    #: Whether this deployment has a policy/inference stack at all.
+    inference: bool = True
+
+
 class Embodiment(BaseModel):
     """Configuration for the embodiment."""
 
@@ -180,6 +193,7 @@ class Embodiment(BaseModel):
     register_vr_headset: bool = True
     teleop_robots: list[TeleopRobot] | None = None
     observer_devices: list[ObserverDevice] | None = None
+    platform: PlatformConfig | None = None
 
     def _validate_teleop_robot_ids(self) -> None:
         """Validate that teleop robot IDs are unique and contain no '-' or whitespace."""

@@ -1,0 +1,112 @@
+"""Derive every ROS surface name this deployment owns from station config.
+
+Single source of truth: arms come from ``embodiment.teleop_robots[].config.namespace``
+(already load-bearing for the controller-coordinator clients), non-arm units from the
+optional ``embodiment.platform`` block. No hardcoded namespace or mux-node strings.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from configs.station import StationConfig
+
+FRANKA_ARM_FOLLOWER_DEVICE: str = "franka_fr3"
+SPINE_NODE: str = "/franka_spine_node"
+BASE_CMD_VEL_OUT_TOPIC: str = "/swerve_drive_controller/cmd_vel_out"
+BASE_ODOM_TOPIC: str = "/swerve_drive_controller/odom"
+
+
+class RegistryConfigError(RuntimeError):
+    """The station configuration cannot produce a usable platform registry."""
+
+
+class UnknownUnitError(RuntimeError):
+    """A request referenced a unit this deployment does not declare."""
+
+
+@dataclass(frozen=True)
+class ArmUnit:
+    """One arm's ROS surfaces, derived by naming convention from its namespace."""
+
+    name: str
+    coordinator_namespace: str
+    mux_node: str
+    state_topic: str
+    mux_status_topic: str
+
+    @classmethod
+    def from_namespace(cls, namespace: str) -> ArmUnit:
+        """Build the arm's four surface names from its bare namespace."""
+        ns = namespace.strip("/")
+        if not ns:
+            raise RegistryConfigError("teleop_robots entry has an empty namespace")
+        return cls(
+            name=ns,
+            coordinator_namespace=f"/{ns}/controller_coordinator",
+            mux_node=f"/{ns}/control_source_mux",
+            state_topic=f"/{ns}/controller_coordinator/state",
+            mux_status_topic=f"/{ns}/control_source_mux/status",
+        )
+
+
+@dataclass(frozen=True)
+class PlatformRegistry:
+    """Everything the backend and UI need to know about which units exist."""
+
+    arms: tuple[ArmUnit, ...]
+    has_spine: bool
+    has_base: bool
+    inference_enabled: bool
+
+    @property
+    def arm_names(self) -> tuple[str, ...]:
+        """Arm names in declaration order."""
+        return tuple(arm.name for arm in self.arms)
+
+    def arm(self, name: str) -> ArmUnit:
+        """Return the declared arm ``name``.
+
+        Raises:
+            UnknownUnitError: If no arm with that name is declared.
+        """
+        for arm in self.arms:
+            if arm.name == name:
+                return arm
+        raise UnknownUnitError(f"Unknown arm {name!r}; declared arms: {list(self.arm_names)}")
+
+
+def build_platform_registry(station_config: StationConfig) -> PlatformRegistry:
+    """Build the registry from station config, failing loudly on unusable config.
+
+    Raises:
+        RegistryConfigError: If ``embodiment.teleop_robots`` is missing/empty or
+            declares no ``franka_fr3`` follower.
+    """
+    teleop_robots = station_config.embodiment.teleop_robots or []
+    if not teleop_robots:
+        raise RegistryConfigError(
+            "embodiment.teleop_robots is missing or empty in config_station.yml; "
+            "it is mandatory configuration, not an optional feature flag"
+        )
+
+    namespaces: list[str] = []
+    for robot in teleop_robots:
+        if robot.config.follower_device != FRANKA_ARM_FOLLOWER_DEVICE:
+            continue
+        ns = robot.config.namespace.strip("/")
+        if ns and ns not in namespaces:
+            namespaces.append(ns)
+    if not namespaces:
+        raise RegistryConfigError(
+            "No teleop_robots entry declares follower_device "
+            f"{FRANKA_ARM_FOLLOWER_DEVICE!r}; the platform registry has no arms"
+        )
+
+    platform = station_config.embodiment.platform
+    return PlatformRegistry(
+        arms=tuple(ArmUnit.from_namespace(ns) for ns in namespaces),
+        has_spine=bool(platform.spine) if platform else False,
+        has_base=bool(platform.base) if platform else False,
+        inference_enabled=bool(platform.inference) if platform else True,
+    )
