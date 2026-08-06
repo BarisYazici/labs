@@ -18,29 +18,18 @@ from db import wait_for_db
 from dependencies import (
     get_control_mux,
     get_inference_service,
+    get_platform_registry,
+    get_platform_service,
     get_robot_service,
     get_teleop_service,
     get_ui_event_service,
     get_workflow_state_machine,
     shutdown_control_mode_service,
 )
-from handlers import (
-    camera,
-    control_mode,
-    devices,
-    episode,
-    health,
-    inference,
-    recording,
-    robot,
-    system,
-    tasks,
-    teleop,
-    vr_ui_events,
-)
 from helpers.logging import setup_logging
 from helpers.rclpy_guard import is_initialized, safe_init, safe_shutdown
 from repos.devices import DeviceRepo
+from routers import include_routers
 from services.device_monitor import DeviceMonitor
 from services.franka_robot import FrankaRobotService
 from services.vr_ui_event_relay import UiEventRelay
@@ -54,7 +43,9 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     robot_service: FrankaRobotService = get_robot_service()
     workflow_state_machine: FrankaWorkflowStateMachine = get_workflow_state_machine(robot_service=robot_service)
     get_teleop_service(state_machine=workflow_state_machine, robot_service=robot_service)
-    get_inference_service(robot_service=robot_service)
+    if get_platform_registry().inference_enabled:
+        get_inference_service(robot_service=robot_service)
+    get_platform_service(robot_service=robot_service)
     ui_event_service = get_ui_event_service()
 
     logger.info("Waiting for database to be available before startup")
@@ -137,19 +128,9 @@ app.add_middleware(
     max_age=cors_config.max_age,
 )
 
-# Include routers for different handlers
-app.include_router(health.router, tags=["Health"])
-app.include_router(teleop.router, tags=["Teleoperation"])
-app.include_router(control_mode.router, tags=["Control Mode"])
-app.include_router(inference.router, tags=["Inference"])
-app.include_router(robot.router, tags=["Robot"])
-app.include_router(episode.router, tags=["Episode"])
-app.include_router(recording.router, tags=["Recording"])
-app.include_router(devices.router, tags=["Devices"])
-app.include_router(camera.router, tags=["Camera"])
-app.include_router(system.router, tags=["System"])
-app.include_router(tasks.router, tags=["Tasks"])
-app.include_router(vr_ui_events.router, tags=["VR UI"])
+# Mounting is registry-gated: a deployment with no policy stack (fr3_mobile_duo)
+# must not expose /api/v1/inference/* at all.
+include_routers(app, inference_enabled=get_platform_registry().inference_enabled)
 
 
 @app.get("/", tags=["Root"])

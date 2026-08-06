@@ -24,6 +24,9 @@ from services.device import DeviceService
 from services.episode import EpisodeService
 from services.franka_robot import FrankaRobotService
 from services.inference import InferenceService
+from services.platform import PlatformService
+from services.platform_registry import PlatformRegistry, build_platform_registry
+from services.platform_ros import build_platform_service
 from services.recording import RecordingService
 from services.system import SystemService
 from services.task import TaskService
@@ -41,6 +44,7 @@ _inference_service_instance: InferenceService | None = None
 _control_mux_instance: MuxParameterClient | None = None
 _control_mode_service_instance: ControlModeService | None = None
 _ui_event_service_instance: UiEventService | None = None
+_platform_service_instance: PlatformService | None = None
 
 
 def get_data_collection_config() -> DataCollectionConfig:
@@ -127,6 +131,23 @@ def get_inference_service(
         _inference_service_instance = InferenceService(inference_config, robot_service)
         logger.info("Initialized InferenceService")
     return _inference_service_instance
+
+
+@lru_cache
+def get_platform_registry() -> PlatformRegistry:
+    """Get the process-wide platform registry derived from station config."""
+    return build_platform_registry(load_station_config())
+
+
+def get_platform_service(
+    robot_service: FrankaRobotService = Depends(get_robot_service),
+) -> PlatformService:
+    """Get the process-wide platform service singleton."""
+    global _platform_service_instance  # noqa: PLW0603
+    if _platform_service_instance is None:
+        _platform_service_instance = build_platform_service(get_platform_registry(), robot_service)
+        logger.info("Initialized PlatformService")
+    return _platform_service_instance
 
 
 def get_control_mux(

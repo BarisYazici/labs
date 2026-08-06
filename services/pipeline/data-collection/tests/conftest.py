@@ -42,6 +42,13 @@ _ROS_MODULES = (
     "sensor_msgs",
     "sensor_msgs.msg",
     "cv_bridge",
+    "nav_msgs",
+    "nav_msgs.msg",
+    # franka_spine_msgs only exists in the jazzy-pin image. RosSpineClient imports it
+    # lazily (inside __init__), so this pair is defensive: it keeps a future
+    # module-scope import from silently breaking collection on a ROS-less machine.
+    "franka_spine_msgs",
+    "franka_spine_msgs.srv",
 )
 
 
