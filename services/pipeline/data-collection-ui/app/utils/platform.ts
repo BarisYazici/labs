@@ -4,6 +4,9 @@ import type { ArmStatus, BaseStatus, PlatformStatus, SpineStatus } from '@/api/d
 
 export type ChipTone = 'positive' | 'warning' | 'negative' | 'neutral'
 
+export type ArmAction = 'engage' | 'stop' | 'fault-reset'
+export type SpineAction = 'switch-on' | 'fault-reset'
+
 export type HealthChip = {
   id: string
   label: string
@@ -127,6 +130,22 @@ export function spineCardModel(spine: SpineStatus): { state: string; heightMm: s
     tone: spineTone(spine),
     error: spine.error,
   }
+}
+
+/** Arm names in registry order — JSON object key order preserves the backend's order. */
+export function engageAllOrder(platform: PlatformStatus): string[] {
+  return Object.keys(platform.arms)
+}
+
+/**
+ * The `arm` value RobotRecovery must post for `name`, or null when it must be omitted.
+ *
+ * Single-arm rigs (fr3_droid) keep today's parameterless payload: the backend's
+ * resolve_arm_namespace() resolves the only declared arm. Multi-arm rigs must name
+ * the arm — the backend 404s a bare request there.
+ */
+export function robotRecoveryArm(platform: PlatformStatus, name: string): string | null {
+  return Object.keys(platform.arms).length > 1 ? name : null
 }
 
 export function baseCardModel(base: BaseStatus): { alive: boolean; ageLabel: string; tone: ChipTone; error: string | null } {

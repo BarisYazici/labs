@@ -2,7 +2,17 @@ import { describe, expect, it } from 'vitest'
 
 import type { PlatformStatus } from '@/api/data-collection/platform'
 
-import { armCardModel, baseCardModel, chipClassName, healthChips, showInferenceNav, showPlatformPanel, spineCardModel } from './platform'
+import {
+  armCardModel,
+  baseCardModel,
+  chipClassName,
+  engageAllOrder,
+  healthChips,
+  robotRecoveryArm,
+  showInferenceNav,
+  showPlatformPanel,
+  spineCardModel,
+} from './platform'
 
 const MOBILE: PlatformStatus = {
   arms: {
@@ -199,5 +209,29 @@ describe('availability dot', () => {
       arms: { ...MOBILE.arms, right: { ...MOBILE.arms.right, error: 'controller_coordinator/state: no data (timeout)' } },
     }
     expect(healthChips(broken)[1].ok).toBe(false)
+  })
+})
+
+describe('engageAllOrder', () => {
+  it('returns arm names in registry order so a partial failure is attributable', () => {
+    expect(engageAllOrder(MOBILE)).toEqual(['left', 'right'])
+  })
+
+  it('is empty for an empty registry', () => {
+    expect(engageAllOrder({ arms: {}, spine: null, base: null, inference_enabled: true })).toEqual([])
+  })
+})
+
+describe('robotRecoveryArm', () => {
+  it('omits the arm on a single-arm rig so fr3_droid keeps its parameterless payload', () => {
+    // The backend's resolve_arm_namespace() resolves the only declared arm when ?arm=
+    // is absent, so the posted body must stay empty for fr3_droid — byte-identical
+    // to today's request.
+    expect(robotRecoveryArm(DROID, 'fr3')).toBeNull()
+  })
+
+  it('names the arm on a multi-arm rig, where the backend makes ?arm= mandatory', () => {
+    expect(robotRecoveryArm(MOBILE, 'left')).toBe('left')
+    expect(robotRecoveryArm(MOBILE, 'right')).toBe('right')
   })
 })

@@ -1,7 +1,10 @@
 import { data } from 'react-router'
 
+import { EMPTY_PLATFORM, fetchPlatform } from '@/api/data-collection/platform'
+import usePlatform from '@/api/polling/usePlatform'
 import usePollLoader from '@/api/polling/usePollLoader'
 import Container from '@/components/Container'
+import PlatformPanel from '@/components/PlatformPanel'
 import RecordEpisode from '@/components/RecordEpisode'
 import RobotRecovery from '@/components/RobotRecovery'
 import SystemStatus from '@/components/SystemStatus'
@@ -11,6 +14,7 @@ import VrUiNavigation from '@/components/VrUiNavigation'
 import { WebsocketCanvas } from '@/components/WebsocketCanvas/WebsocketCanvas'
 import { CookieScope } from '@/sessions/CookieScope'
 import { getTask, verifyTask } from '@/sessions/task'
+import { showPlatformPanel } from '@/utils/platform'
 import secondsToMMSS from '@/utils/secondsToMMSS'
 import shapeDevices from '@/utils/shapeDevices'
 import unwrapOrThrow from '@/utils/unwrapOrThrow'
@@ -26,10 +30,11 @@ export async function loader({
   context: { DATA_COLLECTION_CLIENT: client, DATA_COLLECTION_URL: url },
 }: Route.LoaderArgs) {
   const cookieScope = new CookieScope(request)
-  const [systemInfo, devices, tasks] = await Promise.all([
+  const [systemInfo, devices, tasks, platform] = await Promise.all([
     unwrapOrThrow(client.GET('/api/v1/system/info')),
     unwrapOrThrow(client.GET('/api/v1/devices')),
     unwrapOrThrow(client.GET('/api/v1/tasks')),
+    fetchPlatform(url).catch(() => EMPTY_PLATFORM),
   ])
 
   await verifyTask(cookieScope, client, tasks)
@@ -74,6 +79,7 @@ export async function loader({
       robots,
       teleop,
       tasks,
+      platform,
       activeTask: tasks.find((task) => task.task_id === task_id)!,
     },
     {
@@ -93,13 +99,16 @@ export default function Home({
     teleop,
     tasks,
     activeTask,
+    platform: initialPlatform,
   },
 }: Route.ComponentProps) {
   usePollLoader(500)
+  const platform = usePlatform(initialPlatform)
 
   return (
     <main className='screen:gap-5 screen:p-5 flex h-full min-h-0 w-full flex-col gap-3 p-3'>
       <VrUiNavigation endpoint='/api/vr-ui-events' />
+      <PlatformPanel platform={platform} />
       <div className='grid grid-cols-6 gap-3'>
         <div className='col-span-2'>
           <RecordEpisode
@@ -125,7 +134,7 @@ export default function Home({
             wrap to a new row rather than get clipped/invisible past the edge. */}
         <div className='flex w-full shrink-0 flex-row flex-wrap gap-9'>
           <TeleoperationActions workflowState={workflowState} recordingState={recordingState} />
-          <RobotRecovery />
+          {!showPlatformPanel(platform) && <RobotRecovery />}
         </div>
       </Container>
     </main>

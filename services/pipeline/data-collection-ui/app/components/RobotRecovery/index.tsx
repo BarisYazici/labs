@@ -4,7 +4,7 @@ import { useFetcher } from 'react-router'
 // the hardware + drops all controllers, so the operator needs to recover and
 // hand-guide the arm independently. Gravity-comp recovers first, then makes the
 // arm compliant. Both are no-ops if a Desk user-stop / dropped FCI needs Desk.
-export default function RobotRecovery() {
+export default function RobotRecovery({ arm = null }: { arm?: string | null }) {
   const fetcher = useFetcher()
   const isBusy = fetcher.state !== 'idle'
 
@@ -13,19 +13,22 @@ export default function RobotRecovery() {
       ? ((fetcher.data as { error?: { detail?: string } } | undefined)?.error?.detail ?? null)
       : null
 
+  // Empty payload on a single-arm rig => byte-identical request to today's.
+  const payload: Record<string, string> = arm ? { arm } : {}
+
   const onRecover = () => {
     if (isBusy) return
-    fetcher.submit({}, { action: '/api/robot-recover', method: 'post' })
+    fetcher.submit(payload, { action: '/api/robot-recover', method: 'post' })
   }
 
   const onGravityComp = () => {
     if (isBusy) return
-    fetcher.submit({}, { action: '/api/robot-gravity-comp', method: 'post' })
+    fetcher.submit(payload, { action: '/api/robot-gravity-comp', method: 'post' })
   }
 
   return (
     <div className='flex shrink-0 flex-row flex-wrap items-center gap-3'>
-      <span className='action text-adriatic-200 shrink-0'>Robot</span>
+      <span className='action text-adriatic-200 shrink-0'>{arm ? `Robot ${arm}` : 'Robot'}</span>
       <button
         type='button'
         data-vr-control

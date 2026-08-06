@@ -18,6 +18,8 @@ export default [
     route('inference-start', 'routes/api/inference-start.ts'),
     route('inference-stop', 'routes/api/inference-stop.ts'),
     route('inference-set-task', 'routes/api/inference-set-task.ts'),
+    route('arm-action', 'routes/api/arm-action.ts'),
+    route('spine-action', 'routes/api/spine-action.ts'),
     route('robot-recover', 'routes/api/robot-recover.ts'),
     route('robot-gravity-comp', 'routes/api/robot-gravity-comp.ts'),
     route('vr-ui-events', 'routes/api/vr-ui-events.ts'),
