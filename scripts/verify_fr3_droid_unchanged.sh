@@ -53,6 +53,53 @@ except ValueError as exc:
 sys.exit(0 if reader < proximity else 1)
 PYEOF"
 
+# Accepted fr3_droid deviations (spec Section 5). The header's single CONTROL MODE
+# badge becomes a single registry-sourced health chip. Specifically:
+#   1. Label -- CONTROL MODE -> the unit name (FR3), because the strip is now per-unit.
+#   2. Value -- Teleop -> "Teleop . FOLLOWING": the chip now carries the coordinator
+#      state alongside the mux source, which the old badge could not show.
+#   3. Badge -> chips -- one badge becomes a healthChips()-driven list. For a
+#      one-entry registry that list has exactly one element, so the rendered chip
+#      count is unchanged.
+#   4. Availability dot -- KEPT. Same bg-positive / bg-negative 2.5-unit dot as
+#      Header/index.tsx:88-97, now fed per unit by chip.ok (the platform payload's
+#      error === null) instead of controlMode.available.
+#   5. New poll -- the header adds usePlatform at 2000 ms against /api/platform.
+#      /api/v1/control-mode polling is unchanged, and on COLLECT this coexists with
+#      the pre-existing usePollLoader(500).
+# Nav items and every backend payload are unchanged for a one-entry registry,
+# RobotRecovery keeps its parameterless payload and its position, and the Platform
+# panel does not render for fr3_droid (showPlatformPanel requires >1 arm or a
+# spine/base unit).
+echo "--- 2e. fr3_droid needs ZERO new config for the platform registry ---"
+check "fr3_droid config_station.yml declares no platform block" \
+  "! grep -qE '^ *platform:' deployments/fr3_droid/config_station.yml"
+check "fr3_droid config_data_collection.yml still declares inference" \
+  "grep -q '^inference:' deployments/fr3_droid/config_data_collection.yml"
+
+echo "--- 2f. the single-mux/single-namespace hardcodes are gone ---"
+check "MUX_NODE constant deleted" \
+  "! grep -rn 'MUX_NODE' services/pipeline/data-collection/src"
+# Scoped to franka_robot.py on purpose: configs/inference.py keeps
+# `namespace: str = "fr3"` as an overridable CONFIG FIELD default (Task 9), which is
+# a different thing from a call-time default that silently addresses one arm.
+check "no namespace=\"fr3\" call defaults remain in franka_robot.py" \
+  "! grep -n 'namespace: str = \"fr3\"' services/pipeline/data-collection/src/services/franka_robot.py"
+# Two documented VR-UI exceptions, excluded by path. Exactly two hardcoded topics
+# survive this refactor, both VR-UI-only:
+#   - src/services/vr_ui_event_relay.py:14 -- UI_EVENT_TOPIC = "/fr3/leader/vr/ui_event"
+#   - src/state_machine/recording.py:47 -- the "/fr3/leader/vr/review_event" subscription
+# They stay single-namespace because deployments/fr3_mobile_duo/config_vr.yml sets
+# ui_navigation_enabled: false and review_events_enabled: false, so neither topic is
+# ever published on this rig -- a registry-derived name would have nothing to bind to
+# and would buy nothing today. Deriving them from the registry is deferred. Because
+# these two are excluded BY PATH and not by pattern, a new /fr3/ hardcode anywhere
+# else in src still fails the gate, which is the property this check exists for.
+check "no hardcoded /fr3/ ROS name in the refactored surface" \
+  "! grep -rn '\"/fr3/' services/pipeline/data-collection/src \
+     | grep -v 'src/services/vr_ui_event_relay.py' \
+     | grep -v 'src/state_machine/recording.py'"
+
 echo "--- 3. the single-arm topic contract is byte-identical ---"
 check "legacy_arm_config topic contract" \
   "python3 -m pytest services/input/franka-vr/tests/test_vr_source_topics.py -q >/dev/null"
@@ -62,6 +109,30 @@ check "franka-vr tests"            "python3 -m pytest services/input/franka-vr/t
 check "control-source-mux tests"   "python3 -m pytest services/actuators/control-source-mux/tests -q >/dev/null"
 check "controller-coordinator tests" "python3 -m pytest services/actuators/controller-coordinator/tests -q >/dev/null"
 check "franka-robot launch tests"  "python3 -m pytest services/actuators/franka-robot/src/franka_follower_controllers/tests -q >/dev/null"
+
+echo "--- 4b. the pipeline suites pass (uv projects) ---"
+check "data-collection tests" \
+  "(cd services/pipeline/data-collection && uv run --frozen pytest -q --no-cov >/dev/null)"
+check "data-processor tests" \
+  "(cd services/pipeline/data-processor && uv run --frozen pytest -q --no-cov >/dev/null)"
+check "data-collection-ui typecheck" \
+  "(cd services/pipeline/data-collection-ui && npm run typecheck >/dev/null 2>&1)"
+check "data-collection-ui lint" \
+  "(cd services/pipeline/data-collection-ui && npm run lint >/dev/null 2>&1)"
+check "data-collection-ui unit tests" \
+  "(cd services/pipeline/data-collection-ui && npm test >/dev/null 2>&1)"
+
+echo "--- 4c. fr3_droid's registry is the one-arm degenerate case ---"
+check "fr3_droid station config yields exactly one arm, no spine/base, inference on" \
+  "(cd services/pipeline/data-collection && uv run --frozen python -c \"
+import sys; sys.path.insert(0, 'src')
+from configs.station import StationConfig
+from services.platform_registry import build_platform_registry
+r = build_platform_registry(StationConfig.from_yaml('../../../deployments/fr3_droid/config_station.yml'))
+assert r.arm_names == ('fr3',), r.arm_names
+assert (r.has_spine, r.has_base, r.inference_enabled) == (False, False, True)
+assert r.arm('fr3').mux_node == '/fr3/control_source_mux'
+\")"
 
 echo "--- 5. the fr3_droid images still build with their pinned versions ---"
 check "franka-ros2:latest builds (v3.4.0)" \
