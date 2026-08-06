@@ -40,10 +40,54 @@ MUX_RESPONSE_TIMEOUT_S = 2.0
 # considered too old to trust (mux presumed unavailable / degraded).
 MUX_STATUS_REFRESH_INTERVAL_S = 1.0
 MUX_STATUS_STALE_S = 3.0
+# Startup idle-reset retry budget. DDS discovery and a mux node that starts
+# alongside the backend can easily take several seconds, so retry before giving
+# up: 4 attempts with 2s between them (~10s including the per-attempt service
+# timeouts) covers ordinary container-start races.
+STARTUP_RESET_ATTEMPTS = 4
+STARTUP_RESET_RETRY_DELAY_S = 2.0
 
 
 class ControlModeConflict(RuntimeError):  # noqa: N818
     """A requested operation is blocked by the current control mode or state."""
+
+
+class StartupResetState:
+    """Process-wide record of whether the startup idle-reset was ever confirmed.
+
+    The hazard this closes: the backend can restart on its own while the mux keeps
+    running, armed at ``vr``/``policy``. If the startup reset never lands (mux not
+    discovered yet), the background refresher reads that *inherited* armed source a
+    second later and would otherwise report it as a perfectly available TELEOP /
+    INFERENCE mode — a mode this backend never commanded and whose teleop/policy
+    nodes it does not own. While this state is unconfirmed, ``ControlModeService``
+    reports ``available=False``, so every mode-guarded operation is refused.
+
+    The flag is sticky: only a successful ``idle`` write (an operator-driven
+    ``set_mode``, a rollback, or a later successful reset) clears it, because that
+    write is the proof that this process can actually drive the mux.
+    """
+
+    def __init__(self) -> None:
+        """Start out confirmed; the startup path marks it unconfirmed on failure."""
+        self._lock = threading.Lock()
+        self._reason: str | None = None
+
+    @property
+    def unconfirmed_reason(self) -> str | None:
+        """Why the startup idle-reset is unconfirmed, or ``None`` when it is fine."""
+        with self._lock:
+            return self._reason
+
+    def mark_unconfirmed(self, reason: str) -> None:
+        """Record that this process could not force the mux to idle."""
+        with self._lock:
+            self._reason = reason
+
+    def mark_confirmed(self) -> None:
+        """Record a successful ``idle`` write; clears any unconfirmed reason."""
+        with self._lock:
+            self._reason = None
 
 
 class MuxParameterClient(Protocol):
@@ -128,9 +172,10 @@ class RosMuxParameterClient:
             response = cast(Any, self._call(self._set_client, request))
         if not response.result.successful:
             reason = response.result.reason or "mux rejected active_source"
-            raise RuntimeError(
-                f"Failed to select mux source {source!r} on {self._mux_node}: {reason}"
-            )
+            # Deliberately does NOT name the node: MultiMuxParameterClient prefixes the
+            # arm on a multi-arm deployment, and a single-arm one re-raises this
+            # verbatim, so fr3_droid's operator-visible text is unchanged.
+            raise RuntimeError(f"Failed to select mux source {source!r}: {reason}")
 
 
 class MultiMuxParameterClient:
@@ -158,13 +203,21 @@ class MultiMuxParameterClient:
     def set_active_source(self, source: str) -> None:
         """Set ``source`` on every arm's mux; raise naming every arm that refused."""
         failures: list[str] = []
+        sole_error: Exception | None = None
         for name, client in self._clients.items():
             try:
                 client.set_active_source(source)
             except Exception as exc:
+                if sole_error is None:
+                    sole_error = exc
                 failures.append(f"{name}: {exc}")
-        if failures:
-            raise RuntimeError(f"Failed to select mux source {source!r} on {'; '.join(failures)}")
+        if not failures:
+            return
+        if len(self._clients) == 1 and sole_error is not None:
+            # Single-arm deployment (fr3_droid): the arm name adds nothing, so surface
+            # the mux client's own error verbatim — the pre-refactor text.
+            raise sole_error
+        raise RuntimeError(f"Failed to select mux source {source!r} on {'; '.join(failures)}")
 
 
 class ControlModeService:
@@ -176,6 +229,7 @@ class ControlModeService:
         teleop_service: TeleopService,
         inference_service: InferenceService | None,
         recording_state_machine: RecordingStateMachine,
+        startup_reset: StartupResetState | None = None,
     ) -> None:
         """Initialize transition collaborators and the serialization lock.
 
@@ -183,11 +237,17 @@ class ControlModeService:
         stack (``embodiment.platform.inference: false``, e.g. fr3_mobile_duo): no
         ``InferenceService`` is ever constructed for such a deployment, and every
         inference-touching operation below tolerates the absence.
+
+        ``startup_reset`` is the process-wide :class:`StartupResetState` the lifespan
+        idle-reset writes to; while it is unconfirmed this service reports
+        ``available=False`` (see :meth:`status`). It defaults to a private, already
+        confirmed state so a service built outside the app (tests) is unaffected.
         """
         self._mux = mux
         self._teleop = teleop_service
         self._inference = inference_service
         self._recording = recording_state_machine
+        self._startup_reset = startup_reset if startup_reset is not None else StartupResetState()
         self._transition_lock = threading.Lock()
 
         # Background-refreshed snapshot of the mux active_source. status() serves
@@ -243,11 +303,15 @@ class ControlModeService:
                 thread.join(timeout=2.0)
         self._refresh_thread = None
 
-    def initialize_fail_closed(self) -> None:
-        """Force mux IDLE when this backend process starts."""
-        with self._transition_lock:
-            self._mux.set_active_source("idle")
-            self._update_cache("idle")
+    def _set_source(self, source: str) -> None:
+        """Write ``source`` to every mux; a successful ``idle`` confirms the reset.
+
+        A landed ``idle`` write is the proof that this process can drive the mux, so
+        it clears a sticky unconfirmed startup reset (see :class:`StartupResetState`).
+        """
+        self._mux.set_active_source(source)
+        if source == "idle":
+            self._startup_reset.mark_confirmed()
 
     def status(self) -> ControlModeResponse:
         """Return the cached mux mode, failing closed when stale or unknown.
@@ -255,6 +319,26 @@ class ControlModeService:
         Never issues a synchronous ROS call: the value is served from the
         background-refreshed snapshot so the polled request path stays fast.
         """
+        response = self._cached_status()
+        reason = self._startup_reset.unconfirmed_reason
+        if reason is None:
+            return response
+        # The cached source may look perfectly healthy and still be an armed source
+        # this backend inherited from before its restart. Report it (so the operator
+        # sees what the mux is actually routing) but never as available.
+        return ControlModeResponse(
+            mode=response.mode,
+            mux_source=response.mux_source,
+            available=False,
+            message=(
+                f"Startup idle reset unconfirmed ({reason}); "
+                "this backend has not proven it can drive the control source mux. "
+                "Select IDLE to reset it."
+            ),
+        )
+
+    def _cached_status(self) -> ControlModeResponse:
+        """Map the cached snapshot to a response, failing closed when stale/unknown."""
         with self._cache_lock:
             source = self._cached_source
             cached_at = self._cached_at
@@ -340,17 +424,17 @@ class ControlModeService:
             try:
                 # Revoke hardware ownership before any potentially blocking
                 # controller or policy teardown.
-                self._mux.set_active_source("idle")
+                self._set_source("idle")
                 if target == ControlMode.IDLE:
                     self._stop_teleop_if_needed()
                     self._stop_inference_if_present()
                 elif target == ControlMode.INFERENCE:
                     self._stop_teleop_if_needed()
                     self._stop_inference_if_present()
-                    self._mux.set_active_source("policy")
+                    self._set_source("policy")
                 else:
                     self._stop_inference_if_present()
-                    self._mux.set_active_source("vr")
+                    self._set_source("vr")
             except Exception as exc:
                 self._rollback_idle()
                 raise RuntimeError(
@@ -401,7 +485,15 @@ class ControlModeService:
 
     def _rollback_idle(self) -> None:
         try:
-            self._mux.set_active_source("idle")
+            self._set_source("idle")
             self._update_cache("idle")
-        except Exception:
+        except Exception as exc:
             logger.exception("Failed to roll control source mux back to IDLE")
+            # The rollback is the last thing standing between a failed transition and
+            # an arm left routed to a source nobody owns. Drop the cached snapshot so
+            # status() is unavailable immediately, instead of continuing to serve the
+            # last-known-good value for up to MUX_STATUS_STALE_S.
+            with self._cache_lock:
+                self._cached_source = None
+                self._cached_at = 0.0
+                self._cache_error = f"Control source mux rollback to IDLE failed: {exc}"

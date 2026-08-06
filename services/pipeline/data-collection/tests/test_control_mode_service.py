@@ -87,13 +87,11 @@ def test_idle_transition_short_circuits_when_idle_and_inactive() -> None:
     assert mux.events == []  # nothing active -> no teardown, no writes
 
 
-def test_backend_initialization_forces_mux_idle() -> None:
-    service, mux, _, _ = make_service("policy")
-
-    service.initialize_fail_closed()
-
-    assert mux.source == "idle"
-    assert mux.events == ["mux:idle"]
+# The startup fail-closed reset used to live here as
+# ControlModeService.initialize_fail_closed(), which no production code path ever
+# called (the lifespan drives the mux client directly). It was deleted rather than
+# left as a second, untested-in-production way to force idle; the one live path,
+# dependencies.reset_control_mux_to_idle, is covered in test_control_mux_startup_reset.py.
 
 
 def test_inference_to_teleop_transition_order() -> None:

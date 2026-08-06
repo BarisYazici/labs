@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import time
+from collections.abc import Callable
 from functools import lru_cache
 
 from fastapi import Depends, HTTPException
@@ -20,10 +22,13 @@ from repos.episode_metadata import EpisodeMetadataRepo
 from repos.episodes import EpisodeRepo
 from repos.tasks import TaskRepo
 from services.control_mode import (
+    STARTUP_RESET_ATTEMPTS,
+    STARTUP_RESET_RETRY_DELAY_S,
     ControlModeService,
     MultiMuxParameterClient,
     MuxParameterClient,
     RosMuxParameterClient,
+    StartupResetState,
 )
 from services.device import DeviceService
 from services.episode import EpisodeService
@@ -50,6 +55,9 @@ _control_mux_instance: MuxParameterClient | None = None
 _control_mode_service_instance: ControlModeService | None = None
 _ui_event_service_instance: UiEventService | None = None
 _platform_service_instance: PlatformService | None = None
+# Shared by the lifespan idle-reset (writer) and ControlModeService (reader): a
+# startup reset that never landed must keep the control mode unavailable.
+_startup_reset_state = StartupResetState()
 
 
 def get_data_collection_config() -> DataCollectionConfig:
@@ -211,23 +219,65 @@ def get_control_mux(
     return _control_mux_instance
 
 
-def reset_control_mux_to_idle(robot_service: FrankaRobotService) -> None:
-    """Force every declared arm's mux to idle at startup, tolerating a degraded start.
+def reset_control_mux_to_idle(
+    robot_service: FrankaRobotService,
+    attempts: int = STARTUP_RESET_ATTEMPTS,
+    retry_delay_s: float = STARTUP_RESET_RETRY_DELAY_S,
+    sleep: Callable[[float], None] = time.sleep,
+) -> bool:
+    """Force every declared arm's mux to idle at startup; report whether it landed.
 
     A backend restart must never inherit an armed source, so this is attempted for
-    every arm the registry declares. It is best-effort in exactly the way
-    :func:`main._init_platform_service_or_warn` is: a lifespan exception is fatal to
-    app startup (unlike a request-time one), and both building the clients (ROS node
-    not connected yet) and reaching a mux that hasn't come up yet raise. Aborting the
-    whole backend because one arm's mux is slow would be worse than serving degraded:
-    ``MultiMuxParameterClient`` has already driven every reachable arm to idle by the
-    time it raises, and ``ControlModeService`` fails closed (``available=False``) for
-    as long as it cannot read a mux, so no operation can act on an unconfirmed one.
+    every arm the registry declares, retrying over roughly ten seconds: both building
+    the clients (ROS node not connected yet) and reaching a mux node that is starting
+    alongside this container raise, and DDS discovery routinely needs more than the
+    one-second service timeout of a single attempt.
+
+    After the retries it degrades rather than raising, in the same way
+    :func:`main._init_platform_service_or_warn` does — a lifespan exception is fatal
+    to app startup, and aborting the whole backend leaves the operator with nothing.
+    Degrading is only safe because the failure is recorded in the process-wide
+    :class:`StartupResetState`: ``ControlModeService.status()`` then reports
+    ``available=False`` until an ``idle`` write actually lands, so no *mode-guarded*
+    operation (start teleop, start recording, start inference) can run against a mux
+    this process never proved it can drive.
+
+    That guard is not universal, and the gap is deliberate: the platform engage and
+    fault-reset endpoints write the mux directly (``services/platform.py``) without
+    consulting ``ControlModeService.status()``, so they still act while this state is
+    unconfirmed. Their safety envelope is a different one — the per-arm controller
+    coordinator state machine, which refuses transitions from a bad state, plus the
+    per-arm locks serializing those sequences — not the control-mode availability
+    flag. Do not read this docstring as a claim that nothing can touch the mux.
+
+    ``sleep`` is injected only so tests do not spend the real retry budget.
+
+    Returns:
+        ``True`` if every arm's mux accepted idle, ``False`` if it degraded.
     """
-    try:
-        get_control_mux(robot_service=robot_service).set_active_source("idle")
-    except Exception as e:
-        logger.error("Could not force every arm's control mux to idle at startup: {}", e)
+    last_error: Exception | None = None
+    for attempt in range(1, attempts + 1):
+        try:
+            get_control_mux(robot_service=robot_service).set_active_source("idle")
+        except Exception as e:
+            last_error = e
+            logger.warning(
+                "Startup control-mux idle reset attempt {}/{} failed: {}", attempt, attempts, e
+            )
+            if attempt < attempts:
+                sleep(retry_delay_s)
+            continue
+        _startup_reset_state.mark_confirmed()
+        return True
+
+    reason = f"{attempts} attempts failed, last error: {last_error}"
+    _startup_reset_state.mark_unconfirmed(reason)
+    logger.error(
+        "Could not force every arm's control mux to idle at startup ({}); "
+        "control mode will report unavailable until an IDLE selection succeeds",
+        reason,
+    )
+    return False
 
 
 def get_ui_event_service() -> UiEventService:
@@ -283,6 +333,7 @@ def get_control_mode_service(
             teleop_service=teleop_service,
             inference_service=inference_service,
             recording_state_machine=recording_state_machine,
+            startup_reset=_startup_reset_state,
         )
     return _control_mode_service_instance
 
