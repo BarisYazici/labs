@@ -5,7 +5,7 @@ from loguru import logger
 
 from dependencies import get_platform_service_or_503
 from models.platform import PlatformStatus, UnitActionResponse
-from services.platform import PlatformService
+from services.platform import PlatformService, SpineNotDeclaredError
 from services.platform_registry import UnknownUnitError
 
 router: APIRouter = APIRouter()
@@ -67,4 +67,32 @@ def fault_reset_arm(
     try:
         return service.fault_reset_arm(name)
     except UnknownUnitError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.post(
+    "/api/v1/spine/switch-on",
+    response_model=UnitActionResponse,
+    responses={404: {"description": "No spine declared"}},
+)
+def spine_switch_on(service: PlatformService = Depends(get_platform_service_or_503)) -> UnitActionResponse:
+    """Call the spine's switch_on service."""
+    logger.info("[POST] /api/v1/spine/switch-on")
+    try:
+        return service.spine_switch_on()
+    except SpineNotDeclaredError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.post(
+    "/api/v1/spine/fault-reset",
+    response_model=UnitActionResponse,
+    responses={404: {"description": "No spine declared"}},
+)
+def spine_fault_reset(service: PlatformService = Depends(get_platform_service_or_503)) -> UnitActionResponse:
+    """Clear a spine fault: fault_reset -> switch_on -> get_state confirmation."""
+    logger.info("[POST] /api/v1/spine/fault-reset")
+    try:
+        return service.spine_fault_reset()
+    except SpineNotDeclaredError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc

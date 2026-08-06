@@ -18,6 +18,16 @@ from services.platform_registry import PlatformRegistry, UnknownUnitError
 BASE_STALE_AFTER_S: float = 2.0
 ENGAGE_STATE_TIMEOUT_S: float = 20.0
 
+SPINE_SPLIT_BRAIN_HINT: str = (
+    "The spine's ROS services can hang while its REST API still answers "
+    "(observed 2026-08-06) — check https://<SPINE_IP>/spine/api/state before "
+    "concluding the spine is down."
+)
+
+
+class SpineNotDeclaredError(RuntimeError):
+    """A spine action was requested on a deployment that declares no spine."""
+
 
 @dataclass(frozen=True)
 class SpineReading:
@@ -309,6 +319,73 @@ class PlatformService:
                 ("select_vr", lambda: client.set_active_source("vr")),
             ]
             return self._run_sequence(name, steps, success_message=f"Arm {name!r} fault-reset and re-engaged")
+
+    def _require_spine(self) -> SpineClient:
+        if self._spine is None:
+            raise SpineNotDeclaredError("This deployment declares no spine unit")
+        return self._spine
+
+    def spine_switch_on(self) -> UnitActionResponse:
+        """Call ``/franka_spine_node/switch_on``.
+
+        Raises:
+            SpineNotDeclaredError: If this deployment declares no spine.
+        """
+        client = self._require_spine()
+        transitions: dict[str, SpineTransition] = {}
+
+        def _switch_on() -> None:
+            transition = client.switch_on()
+            transitions["switch_on"] = transition
+            if not transition.success:
+                raise RuntimeError(transition.message or "switch_on rejected")
+
+        result = self._run_sequence(
+            "spine", [("switch_on", _switch_on)], success_message="Spine switched on"
+        )
+        return self._decorate_spine_result(result, transitions.get("switch_on"))
+
+    def spine_fault_reset(self) -> UnitActionResponse:
+        """Clear a spine fault: fault_reset -> switch_on -> get_state confirmation.
+
+        Raises:
+            SpineNotDeclaredError: If this deployment declares no spine.
+        """
+        client = self._require_spine()
+        observed: dict[str, str] = {}
+
+        def _fault_reset() -> None:
+            observed["fault_reset"] = client.fault_reset().state
+
+        def _switch_on() -> None:
+            transition = client.switch_on()
+            observed["switch_on"] = transition.state
+            if not transition.success:
+                raise RuntimeError(transition.message or "switch_on rejected")
+
+        def _get_state() -> None:
+            observed["state"] = client.get_state().state
+
+        result = self._run_sequence(
+            "spine",
+            [("fault_reset", _fault_reset), ("switch_on", _switch_on), ("get_state", _get_state)],
+            success_message="Spine fault cleared",
+        )
+        if result.status == "success":
+            result.message = f"Spine fault cleared; state is {observed.get('state', 'UNKNOWN')}"
+            return result
+        result.message = f"{result.message}. {SPINE_SPLIT_BRAIN_HINT}"
+        return result
+
+    def _decorate_spine_result(
+        self, result: UnitActionResponse, transition: SpineTransition | None
+    ) -> UnitActionResponse:
+        """Append the observed spine state on success, the split-brain hint on failure."""
+        if result.status == "success" and transition is not None:
+            result.message = f"{result.message}; state is {transition.state}"
+        elif result.status != "success":
+            result.message = f"{result.message}. {SPINE_SPLIT_BRAIN_HINT}"
+        return result
 
     def _run_sequence(
         self, unit: str, steps: list[tuple[str, Callable[[], None]]], success_message: str

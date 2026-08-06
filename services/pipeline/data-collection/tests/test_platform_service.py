@@ -381,3 +381,41 @@ def test_fault_reset_names_the_failing_step():
     assert result.status == "error"
     assert [step.step for step in result.steps] == ["stop", "get_ready"]
     assert result.steps[-1].ok is False
+
+
+def test_spine_switch_on_calls_the_service():
+    spine = FakeSpine(state="SwitchedOff")
+    service = make_service(spine=spine)
+    result = service.spine_switch_on()
+    assert result.status == "success"
+    assert result.unit == "spine"
+    assert [step.step for step in result.steps] == ["switch_on"]
+    assert spine.calls == ["switch_on"]
+
+
+def test_spine_fault_reset_mirrors_fault_reset_sh_then_confirms():
+    spine = FakeSpine(state="Fault")
+    service = make_service(spine=spine)
+    result = service.spine_fault_reset()
+    assert result.status == "success"
+    assert [step.step for step in result.steps] == ["fault_reset", "switch_on", "get_state"]
+    assert spine.calls == ["fault_reset", "switch_on", "get_state"]
+    assert "SwitchedOn" in result.message
+
+
+def test_spine_action_reports_a_ros_timeout_as_the_failing_step():
+    service = make_service(spine=FakeSpine(raises="switch_on"))
+    result = service.spine_switch_on()
+    assert result.status == "error"
+    assert result.steps[-1].step == "switch_on"
+    assert "timed out" in result.steps[-1].detail
+    assert "REST" in result.message  # the split-brain hint travels with the failure
+
+
+def test_spine_actions_raise_when_no_spine_is_declared():
+    from services.platform import SpineNotDeclaredError
+
+    registry = make_registry(arms=("fr3",), spine=False, base=False, inference=True)
+    service = make_service(arms={"fr3": FakeArm()}, spine=None, base=None, registry=registry)
+    with pytest.raises(SpineNotDeclaredError):
+        service.spine_switch_on()
