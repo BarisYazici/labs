@@ -36,7 +36,7 @@ export type PlatformStatus = {
 export const EMPTY_PLATFORM: PlatformStatus = { arms: {}, spine: null, base: null, inference_enabled: true }
 
 export async function fetchPlatform(baseUrl: URL): Promise<PlatformStatus> {
-  const response = await fetch(new URL('/api/v1/platform', baseUrl))
+  const response = await fetch(new URL('/api/v1/platform', baseUrl), { signal: AbortSignal.timeout(5_000) })
   if (!response.ok) throw new Error(`GET /api/v1/platform failed: ${response.status}`)
   return (await response.json()) as PlatformStatus
 }

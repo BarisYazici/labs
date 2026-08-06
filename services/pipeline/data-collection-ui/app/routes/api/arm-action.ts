@@ -1,4 +1,4 @@
-import { data } from 'react-router'
+import relayJsonAction from '@/utils/relayJsonAction'
 
 import type { Route } from './+types/arm-action'
 
@@ -13,7 +13,6 @@ export async function action({ request, context: { DATA_COLLECTION_URL } }: Rout
 
   const response = await fetch(new URL(`/api/v1/arms/${encodeURIComponent(arm)}/${op}`, DATA_COLLECTION_URL), {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
   })
-  return data(await response.json(), { status: response.status })
+  return relayJsonAction(response)
 }

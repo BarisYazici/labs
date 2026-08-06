@@ -3,6 +3,8 @@ import { describe, expect, it } from 'vitest'
 import type { PlatformStatus } from '@/api/data-collection/platform'
 
 import {
+  actionErrorMessage,
+  type ActionResult,
   armCardModel,
   baseCardModel,
   chipClassName,
@@ -11,6 +13,7 @@ import {
   robotRecoveryArm,
   showInferenceNav,
   showPlatformPanel,
+  showStandaloneRobotRecovery,
   spineCardModel,
 } from './platform'
 
@@ -141,6 +144,44 @@ describe('gating', () => {
   })
 })
 
+describe('showStandaloneRobotRecovery', () => {
+  it('shows for a genuine single-arm rig', () => {
+    expect(showStandaloneRobotRecovery(DROID)).toBe(true)
+  })
+
+  it('hides for a multi-arm rig, where the panel owns per-arm recovery', () => {
+    expect(showStandaloneRobotRecovery(MOBILE)).toBe(false)
+  })
+
+  it('fails closed on an empty registry (e.g. a failed platform fetch), not open', () => {
+    expect(showStandaloneRobotRecovery({ arms: {}, spine: null, base: null, inference_enabled: true })).toBe(false)
+  })
+})
+
+describe('actionErrorMessage', () => {
+  it('is null for a successful UnitActionResponse', () => {
+    expect(actionErrorMessage({ status: 'success', message: 'ok' })).toBeNull()
+  })
+
+  it('reads message off a failed UnitActionResponse, which names the failing step', () => {
+    expect(actionErrorMessage({ status: 'error', message: 'engage step failed' })).toBe('engage step failed')
+  })
+
+  it('falls back to a generic message if a failed UnitActionResponse has none', () => {
+    expect(actionErrorMessage({ status: 'error' })).toBe('Request failed')
+  })
+
+  it('reads detail off a normalized non-2xx HTTP error, which carries no status field of its own', () => {
+    const httpError: ActionResult = { error: { detail: 'Unknown arm left2' } }
+    expect(actionErrorMessage(httpError)).toBe('Unknown arm left2')
+  })
+
+  it('is null while the request is still in flight (fetcher.data undefined) or absent', () => {
+    expect(actionErrorMessage(undefined)).toBeNull()
+    expect(actionErrorMessage(null)).toBeNull()
+  })
+})
+
 describe('card models', () => {
   it('allows engaging an idle arm and stopping a following one', () => {
     expect(armCardModel(MOBILE.arms.right).canEngage).toBe(true)
@@ -168,6 +209,14 @@ describe('card models', () => {
   it('formats the spine height in mm and never exposes a jog control', () => {
     expect(spineCardModel(MOBILE.spine!).heightMm).toBe('250.0 mm')
     expect(spineCardModel({ ...MOBILE.spine!, position_mm: null }).heightMm).toBe('—')
+  })
+
+  it('surfaces the spine error even when ROS is reachable, falling back to error_description', () => {
+    expect(spineCardModel({ ...MOBILE.spine!, error: 'boom' }).error).toBe('boom')
+    expect(spineCardModel({ ...MOBILE.spine!, error: null, error_description: 'stalled mid-sequence' }).error).toBe(
+      'stalled mid-sequence',
+    )
+    expect(spineCardModel({ ...MOBILE.spine!, error: null, error_description: null }).error).toBeNull()
   })
 
   it('labels base freshness from the newest of the two topics', () => {

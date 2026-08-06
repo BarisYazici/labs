@@ -1,6 +1,6 @@
-import { data } from 'react-router'
+import { data, useRouteLoaderData } from 'react-router'
 
-import { EMPTY_PLATFORM, fetchPlatform } from '@/api/data-collection/platform'
+import { EMPTY_PLATFORM, type PlatformStatus } from '@/api/data-collection/platform'
 import usePlatform from '@/api/polling/usePlatform'
 import usePollLoader from '@/api/polling/usePollLoader'
 import Container from '@/components/Container'
@@ -14,7 +14,7 @@ import VrUiNavigation from '@/components/VrUiNavigation'
 import { WebsocketCanvas } from '@/components/WebsocketCanvas/WebsocketCanvas'
 import { CookieScope } from '@/sessions/CookieScope'
 import { getTask, verifyTask } from '@/sessions/task'
-import { showPlatformPanel } from '@/utils/platform'
+import { showPlatformPanel, showStandaloneRobotRecovery } from '@/utils/platform'
 import secondsToMMSS from '@/utils/secondsToMMSS'
 import shapeDevices from '@/utils/shapeDevices'
 import unwrapOrThrow from '@/utils/unwrapOrThrow'
@@ -30,11 +30,10 @@ export async function loader({
   context: { DATA_COLLECTION_CLIENT: client, DATA_COLLECTION_URL: url },
 }: Route.LoaderArgs) {
   const cookieScope = new CookieScope(request)
-  const [systemInfo, devices, tasks, platform] = await Promise.all([
+  const [systemInfo, devices, tasks] = await Promise.all([
     unwrapOrThrow(client.GET('/api/v1/system/info')),
     unwrapOrThrow(client.GET('/api/v1/devices')),
     unwrapOrThrow(client.GET('/api/v1/tasks')),
-    fetchPlatform(url).catch(() => EMPTY_PLATFORM),
   ])
 
   await verifyTask(cookieScope, client, tasks)
@@ -79,7 +78,6 @@ export async function loader({
       robots,
       teleop,
       tasks,
-      platform,
       activeTask: tasks.find((task) => task.task_id === task_id)!,
     },
     {
@@ -89,21 +87,20 @@ export async function loader({
 }
 
 export default function Home({
-  loaderData: {
-    workflowState,
-    recordingState,
-    duration,
-    episodeCount,
-    cameras,
-    robots,
-    teleop,
-    tasks,
-    activeTask,
-    platform: initialPlatform,
-  },
+  loaderData: { workflowState, recordingState, duration, episodeCount, cameras, robots, teleop, tasks, activeTask },
 }: Route.ComponentProps) {
   usePollLoader(500)
-  const platform = usePlatform(initialPlatform)
+  // Platform state is NOT part of this route's own loader: that loader revalidates
+  // every 500 ms (usePollLoader above), and fetching /api/v1/platform on every one
+  // of those ticks would run it 4x the intended 2000 ms cadence. Seed from the root
+  // loader instead — exactly how Header does it — and let the single usePlatform
+  // poll (2000 ms) be the only thing refreshing it on this route.
+  const rootData = useRouteLoaderData<{ platform: PlatformStatus }>('root')
+  const platform = usePlatform(rootData?.platform ?? EMPTY_PLATFORM)
+  // A positive signal, not "panel absent": an EMPTY registry (0 arms, e.g. the
+  // platform fetch failing) must not fall back to the standalone parameterless
+  // button — see showStandaloneRobotRecovery.
+  const standaloneRobotRecovery = showStandaloneRobotRecovery(platform)
 
   return (
     <main className='screen:gap-5 screen:p-5 flex h-full min-h-0 w-full flex-col gap-3 p-3'>
@@ -134,7 +131,14 @@ export default function Home({
             wrap to a new row rather than get clipped/invisible past the edge. */}
         <div className='flex w-full shrink-0 flex-row flex-wrap gap-9'>
           <TeleoperationActions workflowState={workflowState} recordingState={recordingState} />
-          {!showPlatformPanel(platform) && <RobotRecovery />}
+          {standaloneRobotRecovery && <RobotRecovery />}
+          {/* Neither the standalone button nor the panel (PlatformPanel returns null
+              for an empty registry) can render anything useful while platform state
+              hasn't loaded yet or the fetch is failing — say so instead of silently
+              showing nothing, which reads as "there is no robot to recover". */}
+          {!standaloneRobotRecovery && !showPlatformPanel(platform) && (
+            <span className='text text-adriatic-200 self-center'>Platform status unavailable</span>
+          )}
         </div>
       </Container>
     </main>

@@ -5,26 +5,26 @@ import type { ArmStatus, PlatformStatus, SpineStatus } from '@/api/data-collecti
 import Container from '@/components/Container'
 import RobotRecovery from '@/components/RobotRecovery'
 import {
+  actionErrorMessage,
+  type ActionResult,
   type ArmAction,
   armCardModel,
   baseCardModel,
   chipClassName,
   engageAllOrder,
+  modeLabel,
   robotRecoveryArm,
   showPlatformPanel,
   type SpineAction,
   spineCardModel,
 } from '@/utils/platform'
 
-type ActionResult = { status?: string; message?: string }
-
 const BUTTON_CLASS =
   'action keyboard-focus bg-pastel-grey-300 disabled:text-adriatic-200 h-9 shrink-0 cursor-pointer rounded-sm px-3 disabled:cursor-not-allowed'
 
 function actionErrorFrom(fetcher: ReturnType<typeof useFetcher>): string | null {
   if (fetcher.state !== 'idle') return null
-  const result = fetcher.data as ActionResult | undefined
-  return result?.status === 'error' ? (result.message ?? null) : null
+  return actionErrorMessage(fetcher.data as ActionResult | undefined)
 }
 
 function ArmCard({ arm, platform }: { arm: ArmStatus; platform: PlatformStatus }) {
@@ -42,19 +42,13 @@ function ArmCard({ arm, platform }: { arm: ArmStatus; platform: PlatformStatus }
     <div className='bg-pastel-grey-100 flex min-w-64 shrink-0 flex-col gap-2 rounded-sm p-3'>
       <div className='flex flex-row items-center justify-between gap-2'>
         <span className='text font-bold'>{arm.name.toUpperCase()}</span>
-        {/* Per spec §4: an armed error replaces the state badge outright rather than
-            hiding behind a tooltip — this is an actionable per-arm fault, not decoration. */}
-        {model.error ? (
-          <span role='alert' className='text text-negative-600 truncate' title={model.error}>
-            {model.error}
-          </span>
-        ) : (
-          <span className={chipClassName(model.tone)} title={arm.mux_status ?? ''}>
-            {model.state}
-          </span>
-        )}
+        {/* Task 12 convention: the state word stays visible always — error text is a
+            secondary line below, never a replacement for the badge. */}
+        <span className={chipClassName(model.tone)} title={model.error ?? arm.mux_status ?? ''}>
+          {model.state}
+        </span>
       </div>
-      <span className='text text-adriatic-200'>Source: {model.source}</span>
+      <span className='text text-adriatic-200'>Source: {modeLabel(arm.mux_source)}</span>
       <div className='flex flex-row flex-wrap items-center gap-2'>
         <button
           type='button'
@@ -85,6 +79,11 @@ function ArmCard({ arm, platform }: { arm: ArmStatus; platform: PlatformStatus }
         </button>
       </div>
       <RobotRecovery arm={robotRecoveryArm(platform, arm.name)} />
+      {model.error && (
+        <span role='alert' className='text text-negative-600 truncate'>
+          {model.error}
+        </span>
+      )}
       {actionError && (
         <span role='alert' className='text text-negative-600 truncate'>
           {actionError}
@@ -105,18 +104,22 @@ function SpineCard({ spine }: { spine: SpineStatus }) {
     fetcher.submit({ action }, { action: '/api/spine-action', method: 'post' })
   }
 
+  // model.error already folds in error ?? error_description (see spineCardModel);
+  // ros_reachable === false is a distinct split-brain case, prefixed on top of it.
+  const spineErrorText = spine.ros_reachable ? model.error : ['ROS unreachable', model.error].filter(Boolean).join(': ')
+
   return (
     <div className='bg-pastel-grey-100 flex min-w-64 shrink-0 flex-col gap-2 rounded-sm p-3'>
       <div className='flex flex-row items-center justify-between gap-2'>
         <span className='text font-bold'>SPINE</span>
-        <span className={chipClassName(model.tone)} title={spine.error_description ?? ''}>
+        <span className={chipClassName(model.tone)} title={model.error ?? ''}>
           {model.state}
         </span>
       </div>
       <span className='text text-adriatic-200'>{model.heightMm}</span>
-      {!spine.ros_reachable && (
+      {spineErrorText && (
         <span role='alert' className='text text-negative-600 truncate'>
-          {['ROS unreachable', spine.error].filter(Boolean).join(': ')}
+          {spineErrorText}
         </span>
       )}
       <div className='flex flex-row flex-wrap items-center gap-2'>
@@ -167,24 +170,51 @@ function BaseCard({ alive, ageLabel, tone, error }: ReturnType<typeof baseCardMo
 
 function EngageAll({ platform }: { platform: PlatformStatus }) {
   const [isRunning, setIsRunning] = useState(false)
-  const [results, setResults] = useState<Record<string, ActionResult>>({})
+  const [inFlightArm, setInFlightArm] = useState<string | null>(null)
+  const [errors, setErrors] = useState<Record<string, string>>({})
 
   const onEngageAll = async () => {
     if (isRunning) return
     setIsRunning(true)
-    setResults({})
-    // Sequential, not Promise.all: a partial failure must stay attributable to its
-    // arm, and running one at a time keeps each result keyed as it lands rather
-    // than racing writes into the same state.
-    for (const arm of engageAllOrder(platform)) {
-      const body = new FormData()
-      body.set('arm', arm)
-      body.set('action', 'engage')
-      const response = await fetch('/api/arm-action', { method: 'POST', body })
-      const result = (await response.json()) as ActionResult
-      setResults((previous) => ({ ...previous, [arm]: result }))
+    setErrors({})
+    try {
+      // Sequential, not Promise.all: a partial failure must stay attributable to
+      // its arm. Each arm gets its own try/catch so a network failure (rejected
+      // fetch, not just a non-2xx response — see relayJsonAction, which always
+      // resolves an RR resource route's fetch to HTTP 200) on one arm doesn't
+      // abort the remaining arms in the sequence.
+      for (const arm of engageAllOrder(platform)) {
+        setInFlightArm(arm)
+        try {
+          const body = new FormData()
+          body.set('arm', arm)
+          body.set('action', 'engage')
+          const response = await fetch('/api/arm-action', { method: 'POST', body })
+          // Error detection reads the BODY, not response.ok/status: a plain fetch to
+          // an RR resource route resolves data(payload, {status}) as HTTP 200
+          // regardless of the status react-router was asked for.
+          const result = (await response.json().catch(() => null)) as ActionResult | null
+          const message = actionErrorMessage(result)
+          if (message) setErrors((previous) => ({ ...previous, [arm]: message }))
+        } catch (err) {
+          setErrors((previous) => ({
+            ...previous,
+            [arm]: err instanceof Error ? err.message : 'Request failed',
+          }))
+        }
+      }
+    } finally {
+      setInFlightArm(null)
+      setIsRunning(false)
     }
-    setIsRunning(false)
+  }
+
+  const dismiss = (arm: string) => {
+    setErrors((previous) => {
+      const next = { ...previous }
+      delete next[arm]
+      return next
+    })
   }
 
   return (
@@ -192,14 +222,20 @@ function EngageAll({ platform }: { platform: PlatformStatus }) {
       <button type='button' data-vr-control onClick={onEngageAll} disabled={isRunning} className={BUTTON_CLASS}>
         Engage All
       </button>
-      {Object.entries(results).map(
-        ([arm, result]) =>
-          result.status === 'error' && (
-            <span key={arm} role='alert' className='text text-negative-600 truncate'>
-              {arm}: {result.message}
-            </span>
-          ),
-      )}
+      {inFlightArm && <span className='text text-adriatic-200'>Engaging {inFlightArm}…</span>}
+      {Object.entries(errors).map(([arm, message]) => (
+        <span key={arm} role='alert' className='text text-negative-600 flex items-center gap-1 truncate'>
+          {arm}: {message}
+          <button
+            type='button'
+            onClick={() => dismiss(arm)}
+            aria-label={`Dismiss ${arm} error`}
+            className='text-adriatic-200 keyboard-focus cursor-pointer px-1 hover:text-white'
+          >
+            ×
+          </button>
+        </span>
+      ))}
     </div>
   )
 }

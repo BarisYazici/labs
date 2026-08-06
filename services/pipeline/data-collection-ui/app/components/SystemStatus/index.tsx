@@ -40,6 +40,12 @@ type SystemStatusProps = StatusDevices & {
   healthAvailable?: boolean
 }
 
+// A typed tuple, not a widening `as` cast on the array literal: this keeps each
+// [title, devices] pair checked against StatusDevices' actual element type, so
+// swapping a label/array pair (or handing it a mismatched device list) is still a
+// compile error.
+type DeviceSection = [string, StatusDevices[AcceptedKeys][number][]]
+
 export default function SystemStatus({
   cameras,
   teleop,
@@ -49,6 +55,12 @@ export default function SystemStatus({
   healthAvailable = true,
 }: SystemStatusProps) {
   const labels = { ...DEFAULT_SECTION_LABELS, ...sectionLabels }
+
+  const sections: DeviceSection[] = [
+    [labels.teleop, teleop],
+    [labels.cameras, cameras],
+    [labels.robots, robots],
+  ]
 
   return (
     <Container spacing='compact' title='System status'>
@@ -66,11 +78,7 @@ export default function SystemStatus({
         </div>
       )}
       <div className='screen:gap-9 flex flex-row gap-5'>
-        {visibleDeviceSections([
-          [labels.teleop, teleop],
-          [labels.cameras, cameras],
-          [labels.robots, robots],
-        ] as Array<[string, StatusDevices[AcceptedKeys][number][]]>).map(([title, devices]) => (
+        {visibleDeviceSections(sections).map(([title, devices]) => (
           <div key={title} className='screen:gap-3 flex h-full w-full flex-col gap-2'>
             <span className='text font-bold'>{title}</span>
             <div className='grid h-full w-full grid-flow-row grid-cols-2 gap-2'>

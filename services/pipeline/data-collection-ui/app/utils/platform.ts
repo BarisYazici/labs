@@ -23,7 +23,7 @@ const MODE_LABEL: Record<string, string> = {
   mixed: 'Mixed',
 }
 
-function modeLabel(source: string): string {
+export function modeLabel(source: string): string {
   return MODE_LABEL[source] ?? 'Unknown'
 }
 
@@ -84,6 +84,19 @@ export function showPlatformPanel(platform: PlatformStatus): boolean {
   return Object.keys(platform.arms).length > 1 || platform.spine !== null || platform.base !== null
 }
 
+/**
+ * Whether the COLLECT route's standalone, parameterless RobotRecovery should render.
+ *
+ * True only for a genuine single-arm rig (fr3_droid), whose backend resolves the
+ * bare `/api/v1/robot/{recover,gravity-comp}` request via resolve_arm_namespace().
+ * An EMPTY registry (0 arms — e.g. the platform fetch failing) must NOT fall back to
+ * this: that would render a parameterless button that 404s outright on a rig that
+ * actually has multiple arms declared. Failure fails closed, not open.
+ */
+export function showStandaloneRobotRecovery(platform: PlatformStatus): boolean {
+  return Object.keys(platform.arms).length === 1
+}
+
 export function showInferenceNav(platform: PlatformStatus): boolean {
   return platform.inference_enabled
 }
@@ -128,7 +141,10 @@ export function spineCardModel(spine: SpineStatus): { state: string; heightMm: s
     state: spine.state,
     heightMm: spine.position_mm === null ? '—' : `${spine.position_mm.toFixed(1)} mm`,
     tone: spineTone(spine),
-    error: spine.error,
+    // Matches spineChip's title: error first, then error_description — a reachable
+    // spine can still be reporting a fault, and that must surface on the card too,
+    // not only in the "ROS unreachable" split-brain case.
+    error: spine.error ?? spine.error_description,
   }
 }
 
@@ -158,4 +174,22 @@ export function baseCardModel(base: BaseStatus): { alive: boolean; ageLabel: str
     tone: base.alive ? 'positive' : 'negative',
     error: base.error,
   }
+}
+
+/**
+ * The body shape a platform action route can return, in either of two failure forms:
+ * a normalized non-2xx HTTP error (`{error: {detail}}` — arm-action, spine-action,
+ * robot-recover and robot-gravity-comp all rewrap FastAPI's raw `{detail}` body into
+ * this, since that raw body carries no `status` field of its own to key off), or a
+ * 2xx `UnitActionResponse` whose multi-step sequence failed partway (`status:
+ * 'error'`, with `message` naming the failing step).
+ */
+export type ActionResult = { status?: string; message?: string; error?: { detail?: string } }
+
+/** The user-facing error string for one action's response body, or null on success/in-flight. */
+export function actionErrorMessage(result: ActionResult | null | undefined): string | null {
+  if (!result) return null
+  if (result.error?.detail) return result.error.detail
+  if (result.status === 'error') return result.message ?? 'Request failed'
+  return null
 }
