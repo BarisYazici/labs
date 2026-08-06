@@ -56,14 +56,15 @@ describe('healthChips', () => {
     expect(healthChips(syncing)[0].tone).toBe('warning')
   })
 
-  it('renders a unit error in place of the state and turns the chip negative', () => {
+  it('keeps the mode word visible and moves the error into the title, turning the chip negative', () => {
     const broken: PlatformStatus = {
       ...MOBILE,
       arms: { ...MOBILE.arms, right: { ...MOBILE.arms.right, error: 'controller_coordinator/state: no data (timeout)' } },
     }
     const chip = healthChips(broken)[1]
     expect(chip.tone).toBe('negative')
-    expect(chip.value).toContain('no data (timeout)')
+    expect(chip.value).toBe('Idle · IDLE')
+    expect(chip.title).toBe('controller_coordinator/state: no data (timeout)')
   })
 
   it('shows the spine ROS/REST split brain distinctly from a fault', () => {

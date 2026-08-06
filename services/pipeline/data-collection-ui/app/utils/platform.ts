@@ -35,9 +35,9 @@ function armChip(arm: ArmStatus): HealthChip {
   return {
     id: `arm:${arm.name}`,
     label: arm.name.toUpperCase(),
-    value: arm.error ? arm.error : `${modeLabel(arm.mux_source)} · ${arm.coordinator_state}`,
+    value: `${modeLabel(arm.mux_source)} · ${arm.coordinator_state}`,
     tone: armTone(arm),
-    title: arm.mux_status ?? '',
+    title: arm.error ?? arm.mux_status ?? '',
     ok: arm.error === null,
   }
 }
