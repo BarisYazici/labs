@@ -31,7 +31,8 @@ echo "== spine: fault_reset + switch_on =="
 bounded_probe "ros2 service call /franka_spine_node/fault_reset franka_spine_msgs/srv/FaultReset {}" 3 || \
   echo "  (spine not running or already clear)"
 bounded_probe "ros2 service call /franka_spine_node/switch_on franka_spine_msgs/srv/SwitchOn {}" 3 || true
-bounded_probe "ros2 service call /franka_spine_node/get_state franka_spine_msgs/srv/GetSpineState {}" 3 || true
+bounded_probe "ros2 service call /franka_spine_node/get_state franka_spine_msgs/srv/GetSpineState {}" 3 || \
+  echo "WARNING: spine get_state failed/timed out -- continuing with arm recovery; check the spine service" >&2
 
 for arm in "${ARMS[@]}"; do
   echo "== ${arm}: state before recovery =="
