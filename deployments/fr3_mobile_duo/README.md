@@ -76,6 +76,35 @@ architectural summary lives in `docs/ARCHITECTURE.md` §2.8.
 | `/right_joint_follower_controller/state` | `std_msgs/String` | `right_joint_follower_controller` (active only) | diagnostics |
 | `/left/follower/vr/joint_states` | `sensor_msgs/JointState` | Task 16 control-source mux | `left_joint_follower_controller` hardware target |
 | `/right/follower/vr/joint_states` | `sensor_msgs/JointState` | Task 16 control-source mux | `right_joint_follower_controller` hardware target |
+| `/<arm>_franka_robot_state_broadcaster/measured_joint_states` | `sensor_msgs/JointState` (best-effort QoS) | that arm's state broadcaster, 1000 Hz | diagnostics. Carries **exactly that arm's 7** `<arm>_fr3v2_jointN` — see "Per-arm robot_state scoping" below |
+| `/<arm>/source/vr/joint_states` | `sensor_msgs/JointState` | `franka-vr` arm pipeline, 15 Hz | that arm's `control_source_mux` |
+| `/<arm>/source/vr/engaged` | `std_msgs/Bool` | `franka-vr` arm pipeline, 15 Hz | that arm's `control_source_mux` — **also the gate on selecting `vr`**: the mux refuses the switch unless this flag is fresh (≤`max_source_age_s`) *and* false |
+| `/<arm>/source/policy/joint_states` | `sensor_msgs/JointState` | *(nothing — no `franka-policy` on this stack)* | that arm's mux; the freshness check makes `policy` permanently unselectable here |
+| `/<arm>/leader/gripper/gripper_client/target_gripper_width_percent` | `std_msgs/Float32` | `franka-vr` trigger | that arm's mux (VR gripper source) |
+| `/<arm>/follower/gripper/gripper_client/target_gripper_width_percent` | `std_msgs/Float32` | that arm's mux | `robotiq-gripper-<arm>` |
+| `/<arm>/follower/gripper/joint_states` | `sensor_msgs/JointState` | `robotiq-gripper-<arm>` | diagnostics |
+| `/<arm>/control_source_mux/status` | `std_msgs/String` | that arm's mux, 15 Hz | operator / diagnostics. `active_source=<idle\|vr\|policy> state=<idle\|switching\|active\|degraded> [reason=...]` |
+| `/<arm>/controller_coordinator/state` | `std_msgs/String` | `controller-coordinator-mobile` (one node per arm) | `franka-vr` base gate, operator. `IDLE`/`READY`/`SYNCING`/`FOLLOWING` |
+
+Services (one set per arm, all `std_srvs/srv/Trigger`):
+`/<arm>/controller_coordinator/get_ready`, `/<arm>/controller_coordinator/start_operating`,
+`/<arm>/controller_coordinator/stop`. `active_source` is a **parameter**, not a service:
+`ros2 param set /<arm>/control_source_mux active_source vr`.
+
+### Per-arm robot_state scoping
+
+`franka_robot_state_broadcaster` upstream builds its joint-name list from **every** revolute joint in
+`robot_description`. That is correct for a single-hardware-component model (`fr3_droid`) but wrong
+here: one `controller_manager` serves the combined `mobile_fr3_duo` URDF, which has 15 revolute
+joints (7 left + 7 right + `rocker_arm_joint`). Both arms then published all 15 as their own, reading
+8 doubles past the end of `franka::RobotState::q` — and the control-source mux, which requires
+"exactly seven finite positions", rejected **every** robot_state at 1 kHz, so `measured_q` never
+populated and the `/<arm>/follower/vr/joint_states` HOLD stream never published at all.
+
+`services/base/franka-ros2/patches/0003-scope-robot-state-joints-to-this-arm.patch` scopes the list to
+the component's own `<arm_prefix>_<robot_type>_jointN` joints and throws if the filter matches
+nothing. It is a no-op for `fr3_droid` (`fr3_joint1..7` already match). Rebuild
+`franka-ros2:jazzy-73a1501` **and** `franka-robot:mobile` after touching it.
 
 ## Tuned values
 
@@ -98,6 +127,13 @@ general rotation, which a signed permutation cannot express. Hardware validation
 refines these numbers only if they prove wrong; re-read `kinematics.yaml` rather than guessing if
 the description commit ever moves.
 
+**No values were re-tuned during the Task 20 phase-2 gate.** Steps 6-8, 10 and 11 of that gate
+(per-arm grip engage, motion direction, single-arm parity, base gate, drive-while-engaged) all need a
+physical Quest and could not run — `franka-vr-mobile` exits with `Device not found` and restart-loops
+without one, exactly as Tasks 11/13 recorded. `rmat_reorder` and `base_rotation_rpy` therefore still
+hold their shipped, description-derived values above; they are confirmed only by construction, not by
+observed motion. This is a **PENDING-HUMAN** item for Task 25 Stage 4.
+
 ## Known limitations (robot-day)
 
 - **Collision thresholds are unverified in sim.** `libfranka-sim`'s `SetCollisionBehavior` handler
@@ -106,3 +142,24 @@ the description commit ever moves.
   physics step — the sim will accept and report success for any values without actually reacting
   to a simulated collision. Collision-threshold behavior (FCI reflex stops, error codes) remains
   unverified until tested on real hardware.
+
+- **Standing down to `IDLE` drops the sim's arm connections.** `controller_coordinator/stop`
+  deactivates *both* the follower and the gravity-compensation controller, so nothing claims the
+  arm's torque interfaces any more. Against `libfranka-sim` the next `read()` then fails with
+  `libfranka: UDP receive: Timeout` on both arms, `controller_manager` reports
+  "Error while attempting mode switch when deactivating controllers in read cycle!", and both arm
+  hardware components fall to `unconfigured` (the state broadcasters and `joint_state_broadcaster`
+  go `inactive` with them). `docker restart franka-robot-mobile` fully recovers — all three
+  components return to `active` and all eight controllers come back. The sim does not implement
+  libfranka's active-control **stop** handshake, so this is believed to be a sim-fidelity gap
+  rather than a stack defect; real FCI behaviour on a full stand-down is unverified. Prefer the
+  documented "stand down without tearing down" recipe above (mux → `idle`, coordinator → `stop`)
+  only when you are about to tear the stack down anyway, or use `get_ready` (which keeps the
+  gravity-compensation controller claiming the arm) to park the arms instead.
+
+- **`docker compose down` is a silent no-op without `COMPOSE_PROFILES`.** Every service in this
+  deployment sits behind a profile, and Compose v2's `down` only touches services in the *enabled*
+  profiles — `--remove-orphans` does not change that. `docker compose down --remove-orphans` on its
+  own prints nothing and leaves the whole stack running, which looks exactly like a successful
+  teardown. Always tear down with the profiles set:
+  `COMPOSE_PROFILES=robot,teleop,spine docker compose down --remove-orphans`.
