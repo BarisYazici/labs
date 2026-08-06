@@ -1,0 +1,43 @@
+# fr3_mobile_duo full-platform recording. NO CAMERA TOPICS: this rig has none
+# configured, and COLLECT is designed to degrade to zero cameras (data-processor
+# runs with require_cameras: false on camera-less rigs).
+url: "0.0.0.0:3012"
+output_path: "/workspace/data/raw_episodes"
+ros_topics:
+  - '/parameter_events'
+  - '/rosout'
+  - '/tf'
+  - '/tf_static'
+  - '/joint_states'
+
+  # --- left arm + gripper ---
+  - '/left_franka_robot_state_broadcaster/current_pose'
+  - '/left_franka_robot_state_broadcaster/measured_joint_states'
+  - '/left_joint_follower_controller/state'
+  - '/left/follower/vr/joint_states'
+  - '/left/follower/gripper/joint_states'
+  - '/left/follower/gripper/gripper_client/target_gripper_width_percent'
+  - '/left/control_source_mux/status'
+  - '/left/controller_coordinator/state'
+
+  # --- right arm + gripper ---
+  - '/right_franka_robot_state_broadcaster/current_pose'
+  - '/right_franka_robot_state_broadcaster/measured_joint_states'
+  - '/right_joint_follower_controller/state'
+  - '/right/follower/vr/joint_states'
+  - '/right/follower/gripper/joint_states'
+  - '/right/follower/gripper/gripper_client/target_gripper_width_percent'
+  - '/right/control_source_mux/status'
+  - '/right/controller_coordinator/state'
+
+  # --- swerve base (always-active controller; diagnostics only) ---
+  - '/swerve_drive_controller/cmd_vel'
+  - '/swerve_drive_controller/cmd_vel_out'
+  - '/swerve_drive_controller/odom'
+
+  # --- spine lift ---
+  # The recorder's model is topic subscriptions only. The spine's position is
+  # published as MoveAbsolute action feedback (feedback.current_position, 10 Hz),
+  # which IS a topic, so no get_position polling bridge is needed.
+  - '/franka_spine_node/move_absolute/_action/feedback'
+  - '/franka_spine_node/move_absolute/_action/status'

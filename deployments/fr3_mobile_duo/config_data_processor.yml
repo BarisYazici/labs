@@ -1,0 +1,24 @@
+data_processor:
+  enabled: true
+  poll_interval_seconds: 5
+  episode_limit_per_poll: 5
+  raw_data_path: /workspace/data/raw_episodes
+  processed_data_path: /workspace/data/processed_episodes
+  av1_preset: 8
+  av1_gop_size: 2
+  av1_pixel_format: yuv420p
+  av1_threads: 0
+  av1_nice: 19
+  # No rig-specific CPU pinning known for this platform (unlike fr3_droid's
+  # hardcoded core list) -- auto-detect (upper quarter of available cores).
+  av1_cpu_affinity: null
+  # Raw and processed data temporarily overlap during conversion. Delete raw
+  # episodes only after the processed episode is written successfully.
+  delete_raw_episode: true
+  # This rig has no cameras configured (Quest teleop only): fail loudly by
+  # default would block the whole camera-less pipeline. See
+  # config_data_recorder.yml's header comment and Task 10's require_cameras flag.
+  require_cameras: false
+
+data_collection:
+  url: http://localhost:3011

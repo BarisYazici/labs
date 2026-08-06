@@ -1,5 +1,7 @@
 from pathlib import Path
 
+import yaml
+
 from configs.data_collection import DataCollectionConfig
 from configs.station import StationConfig
 from services.platform_registry import build_platform_registry
@@ -48,3 +50,54 @@ def test_mobile_data_collection_config_uses_the_non_colliding_ports():
 def test_mobile_data_collection_config_declares_no_inference_section():
     raw = (DEPLOYMENT / "config_data_collection.yml").read_text(encoding="utf-8")
     assert "\ninference:" not in raw
+
+
+def _recorder_config():
+    with open(DEPLOYMENT / "config_data_recorder.yml", encoding="utf-8") as handle:
+        return yaml.safe_load(handle)
+
+
+def test_recorder_binds_the_mobile_port_and_shares_the_data_root():
+    config = _recorder_config()
+    assert config["url"] == "0.0.0.0:3012"
+    assert config["output_path"] == "/workspace/data/raw_episodes"
+
+
+def test_recorder_records_both_arms_both_grippers_and_the_base():
+    topics = set(_recorder_config()["ros_topics"])
+    for arm in ("left", "right"):
+        assert f"/{arm}_franka_robot_state_broadcaster/measured_joint_states" in topics
+        assert f"/{arm}_franka_robot_state_broadcaster/current_pose" in topics
+        assert f"/{arm}/follower/gripper/joint_states" in topics
+        assert f"/{arm}/follower/gripper/gripper_client/target_gripper_width_percent" in topics
+        assert f"/{arm}/follower/vr/joint_states" in topics
+    assert "/joint_states" in topics
+    assert "/swerve_drive_controller/cmd_vel_out" in topics
+    assert "/swerve_drive_controller/odom" in topics
+
+
+def test_recorder_records_the_spine_via_the_action_feedback_topic():
+    # The recorder subscribes to topics only; the spine's position is available as
+    # the move_absolute action's feedback topic, so no polling bridge is needed.
+    topics = set(_recorder_config()["ros_topics"])
+    assert "/franka_spine_node/move_absolute/_action/feedback" in topics
+
+
+def test_recorder_declares_no_camera_topics():
+    topics = _recorder_config()["ros_topics"]
+    assert topics, "ros_topics must not be empty (data-recorder refuses to start)"
+    assert not [topic for topic in topics if "image" in topic or "ffmpeg" in topic or "zed" in topic]
+
+
+def _data_processor_config():
+    with open(DEPLOYMENT / "config_data_processor.yml", encoding="utf-8") as handle:
+        return yaml.safe_load(handle)
+
+
+def test_data_processor_config_disables_require_cameras():
+    # Carried requirement from Task 10's review: this rig has no cameras configured,
+    # so the data-processor's default fail-loud-on-no-cameras guard must be disabled
+    # here or the (camera-less) episode pipeline breaks before it starts.
+    config = _data_processor_config()
+    assert config["data_processor"]["require_cameras"] is False
+    assert config["data_processor"]["raw_data_path"] == "/workspace/data/raw_episodes"
