@@ -126,10 +126,16 @@ class ControlModeService:
         self,
         mux: MuxParameterClient,
         teleop_service: TeleopService,
-        inference_service: InferenceService,
+        inference_service: InferenceService | None,
         recording_state_machine: RecordingStateMachine,
     ) -> None:
-        """Initialize transition collaborators and the serialization lock."""
+        """Initialize transition collaborators and the serialization lock.
+
+        ``inference_service`` is ``None`` on a deployment that declares no policy
+        stack (``embodiment.platform.inference: false``, e.g. fr3_mobile_duo): no
+        ``InferenceService`` is ever constructed for such a deployment, and every
+        inference-touching operation below tolerates the absence.
+        """
         self._mux = mux
         self._teleop = teleop_service
         self._inference = inference_service
@@ -265,6 +271,8 @@ class ControlModeService:
                 raise ControlModeConflict(
                     f"Cannot change control mode while recording state is {recording_state}"
                 )
+            if target == ControlMode.INFERENCE and self._inference is None:
+                raise ControlModeConflict("Inference is not available on this deployment")
 
             current = self.status()
             if not current.available:
@@ -287,13 +295,13 @@ class ControlModeService:
                 self._mux.set_active_source("idle")
                 if target == ControlMode.IDLE:
                     self._stop_teleop_if_needed()
-                    self._inference.stop_inference()
+                    self._stop_inference_if_present()
                 elif target == ControlMode.INFERENCE:
                     self._stop_teleop_if_needed()
-                    self._inference.stop_inference()
+                    self._stop_inference_if_present()
                     self._mux.set_active_source("policy")
                 else:
-                    self._inference.stop_inference()
+                    self._stop_inference_if_present()
                     self._mux.set_active_source("vr")
             except Exception as exc:
                 self._rollback_idle()
@@ -317,6 +325,11 @@ class ControlModeService:
         self._refresh_cache_once()
         return self.status()
 
+    def _stop_inference_if_present(self) -> None:
+        """Stop inference, unless this deployment never constructed an InferenceService."""
+        if self._inference is not None:
+            self._inference.stop_inference()
+
     def _anything_active(self) -> bool:
         """Best-effort check for teleop/inference activity, independent of the mux.
 
@@ -327,8 +340,9 @@ class ControlModeService:
         with contextlib.suppress(Exception):
             teleop_active = self._teleop.get_teleop_status().is_active
         inference_active = False
-        with contextlib.suppress(Exception):
-            inference_active = self._inference.is_active()
+        if self._inference is not None:
+            with contextlib.suppress(Exception):
+                inference_active = self._inference.is_active()
         return bool(teleop_active or inference_active)
 
     def _stop_teleop_if_needed(self) -> None:

@@ -36,6 +36,22 @@ from services.vr_ui_event_relay import UiEventRelay
 from state_machine.franka_workflow import FrankaWorkflowStateMachine
 
 
+def _init_platform_service_or_warn(robot_service: FrankaRobotService) -> None:
+    """Build the platform service at startup, tolerating a degraded ROS start.
+
+    ``robot_service.node`` can be ``None`` (deliberately tolerated by
+    ``BaseRobotService._initialize_ros2``); a lifespan exception is fatal to app
+    startup, unlike a request-time exception, so this must not let
+    ``get_platform_service``'s ``RuntimeError`` propagate. Leave the platform
+    service unbuilt: the platform handler retries per request and reports a
+    clean 503 (``get_platform_service_or_503``) until ROS becomes available.
+    """
+    try:
+        get_platform_service(robot_service=robot_service)
+    except RuntimeError as e:
+        logger.warning(f"Platform service unavailable at startup, will retry per request: {e}")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     """Async lifespan context manager for FastAPI."""
@@ -45,7 +61,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     get_teleop_service(state_machine=workflow_state_machine, robot_service=robot_service)
     if get_platform_registry().inference_enabled:
         get_inference_service(robot_service=robot_service)
-    get_platform_service(robot_service=robot_service)
+    _init_platform_service_or_warn(robot_service)
     ui_event_service = get_ui_event_service()
 
     logger.info("Waiting for database to be available before startup")

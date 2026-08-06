@@ -7,6 +7,15 @@ mobile base's drive-controller topics (``RosBaseClient``). All ROS I/O here
 follows the same patterns already proven in ``control_mode.py`` (parameter
 service clients under a lock) and ``franka_robot.py`` (TRANSIENT_LOCAL
 state subscriptions).
+
+Construction order matters: the shared node is already spun by a live executor
+thread, and the state/status topics are TRANSIENT_LOCAL, so a latched sample can
+be delivered the instant ``create_subscription`` returns — before the rest of
+``__init__`` runs. Every client below initializes its locks/conditions/caches
+*before* creating any subscription, so a callback firing mid-``__init__`` never
+touches an attribute that doesn't exist yet (that would raise inside the
+executor's spin loop and take every subscription on the shared node down with
+it).
 """
 
 from __future__ import annotations
@@ -25,21 +34,29 @@ from rcl_interfaces.srv import GetParameters, SetParametersAtomically  # type: i
 from std_msgs.msg import String  # type: ignore
 from std_srvs.srv import Trigger  # type: ignore
 
+from services.control_mode import MUX_RESPONSE_TIMEOUT_S, MUX_SERVICE_TIMEOUT_S
 from services.franka_robot import FrankaRobotService
 from services.platform import ArmClient, BaseClient, PlatformService, SpineClient, SpineReading, SpineTransition
 from services.platform_registry import BASE_CMD_VEL_OUT_TOPIC, BASE_ODOM_TOPIC, SPINE_NODE, ArmUnit, PlatformRegistry
 
-# Controller-coordinator / control-source-mux service calls: same pattern as
-# franka_robot.py's trigger_controller_coordinator (wait_for_service then a
-# generous response timeout for the coordinator's own multi-step transitions).
+# Controller-coordinator Trigger calls (get_ready/start_operating/stop): these are
+# user-initiated, possibly multi-step transitions, not on the status poll path, so a
+# generous response timeout is fine — matches franka_robot.py's
+# trigger_controller_coordinator.
 ARM_SERVICE_TIMEOUT_S = 1.0
 ARM_RESPONSE_TIMEOUT_S = 7.0
 
-# Spine service calls: short service-wait, short response timeout — a slow or
-# unreachable spine must surface as ros_reachable=False quickly, not stack a
-# multi-second stall onto the platform status poll.
-SPINE_SERVICE_TIMEOUT_S = 1.0
-SPINE_RESPONSE_TIMEOUT_S = 5.0
+# Spine action calls (switch_on/fault_reset): also user-initiated transitions, not on
+# the poll path.
+SPINE_ACTION_SERVICE_TIMEOUT_S = 1.0
+SPINE_ACTION_RESPONSE_TIMEOUT_S = 5.0
+
+# Spine poll-path calls (get_state/get_position, read by PlatformService.status() on
+# every GET /api/v1/platform): reuse the mux's short poll timeouts so an unreachable
+# spine surfaces as ros_reachable=False quickly instead of stacking a multi-second
+# stall onto the status poll.
+SPINE_POLL_SERVICE_TIMEOUT_S = MUX_SERVICE_TIMEOUT_S
+SPINE_POLL_RESPONSE_TIMEOUT_S = MUX_RESPONSE_TIMEOUT_S
 
 
 def _call(
@@ -67,9 +84,13 @@ class RosArmClient:
         """Create subscriptions and service clients for one arm's ROS surfaces."""
         self._unit = unit
         self._node = node
+        # Locks/conditions/caches first: a TRANSIENT_LOCAL latched sample can invoke
+        # _on_state/_on_status the instant create_subscription() returns, below.
         self._io_lock = threading.Lock()
+        self._state_changed = threading.Condition()
         self._state = "UNKNOWN"
         self._status_text: str | None = None
+
         state_qos = rclpy.qos.QoSProfile(depth=1, durability=rclpy.qos.DurabilityPolicy.TRANSIENT_LOCAL)
         self._state_sub = node.create_subscription(String, unit.state_topic, self._on_state, state_qos)
         self._status_sub = node.create_subscription(String, unit.mux_status_topic, self._on_status, state_qos)
@@ -79,7 +100,6 @@ class RosArmClient:
         }
         self._get_params = node.create_client(GetParameters, f"{unit.mux_node}/get_parameters")
         self._set_params = node.create_client(SetParametersAtomically, f"{unit.mux_node}/set_parameters_atomically")
-        self._state_changed = threading.Condition()
 
     def _on_state(self, msg: String) -> None:
         with self._state_changed:
@@ -99,15 +119,16 @@ class RosArmClient:
     def trigger(self, action: str) -> None:
         """Invoke a controller-coordinator Trigger action, raising on failure/timeout."""
         client = self._triggers[action]
-        if not client.wait_for_service(timeout_sec=ARM_SERVICE_TIMEOUT_S):
-            raise RuntimeError(f"{action}: service unavailable ({client.srv_name})")
-        completed = threading.Event()
-        future = client.call_async(Trigger.Request())
-        future.add_done_callback(lambda _future: completed.set())
-        completed.wait(timeout=ARM_RESPONSE_TIMEOUT_S)
-        if not future.done():
-            raise RuntimeError(f"{action}: timed out")
-        result = future.result()
+        with self._io_lock:
+            if not client.wait_for_service(timeout_sec=ARM_SERVICE_TIMEOUT_S):
+                raise RuntimeError(f"{action}: service unavailable ({client.srv_name})")
+            completed = threading.Event()
+            future = client.call_async(Trigger.Request())
+            future.add_done_callback(lambda _future: completed.set())
+            completed.wait(timeout=ARM_RESPONSE_TIMEOUT_S)
+            if not future.done():
+                raise RuntimeError(f"{action}: timed out")
+            result = future.result()
         if not result.success:
             raise RuntimeError(f"{action}: {result.message}")
 
@@ -131,13 +152,16 @@ class RosArmClient:
                 self._state_changed.wait(remaining)
 
     def get_active_source(self) -> str:
-        """Read the mux's active_source parameter."""
+        """Read the mux's active_source parameter.
+
+        Uses the mux's short poll timeouts (same as ``control_mode.py``): this sits on
+        the platform status poll path and must fail fast, not stack a multi-second
+        stall onto ``GET /api/v1/platform``.
+        """
         request = GetParameters.Request()
         request.names = ["active_source"]
         with self._io_lock:
-            response = cast(
-                Any, _call(self._get_params, request, ARM_SERVICE_TIMEOUT_S, ARM_RESPONSE_TIMEOUT_S)
-            )
+            response = cast(Any, _call(self._get_params, request, MUX_SERVICE_TIMEOUT_S, MUX_RESPONSE_TIMEOUT_S))
         if len(response.values) != 1:
             raise RuntimeError("control_source_mux returned no active_source parameter")
         value = response.values[0]
@@ -155,9 +179,7 @@ class RosArmClient:
             )
         ]
         with self._io_lock:
-            response = cast(
-                Any, _call(self._set_params, request, ARM_SERVICE_TIMEOUT_S, ARM_RESPONSE_TIMEOUT_S)
-            )
+            response = cast(Any, _call(self._set_params, request, MUX_SERVICE_TIMEOUT_S, MUX_RESPONSE_TIMEOUT_S))
         if not response.result.successful:
             reason = response.result.reason or "mux rejected active_source"
             raise RuntimeError(f"mux rejected active_source {source!r}: {reason}")
@@ -177,6 +199,11 @@ class RosSpineClient:
 
     def __init__(self, node: rclpy.node.Node) -> None:
         """Create franka_spine_msgs service clients on the shared robot-service node."""
+        # No subscriptions here (only service clients, which don't fire callbacks on
+        # creation), but the lock is still established before anything that could call
+        # into this instance, for the same reason as RosArmClient/RosBaseClient.
+        self._io_lock = threading.Lock()
+
         from franka_spine_msgs.srv import FaultReset, GetPosition, GetSpineState, SwitchOn  # noqa: PLC0415
 
         self._node = node
@@ -186,37 +213,88 @@ class RosSpineClient:
         self._fault_reset = node.create_client(FaultReset, f"{SPINE_NODE}/fault_reset")
         self._types = (GetSpineState, GetPosition, SwitchOn, FaultReset)
 
-    def _call(self, client: rclpy.client.Client, request: object) -> Any:  # noqa: ANN401
-        return _call(client, request, SPINE_SERVICE_TIMEOUT_S, SPINE_RESPONSE_TIMEOUT_S)
-
     def get_state(self) -> SpineReading:
-        """Read the spine's current state over its ROS get-state service."""
+        """Read the spine's current state over its ROS get-state service.
+
+        Field names verified against the live franka_spine_msgs/srv/GetSpineState
+        response (``ros2 interface show``): ``state``, ``error_code``,
+        ``error_description``, ``success`` — all already ``string``/``bool``, no
+        numeric-enum coercion needed.
+        """
         get_spine_state = self._types[0]
-        response = cast(Any, self._call(self._get_state, get_spine_state.Request()))
+        with self._io_lock:
+            response = cast(
+                Any,
+                _call(
+                    self._get_state,
+                    get_spine_state.Request(),
+                    SPINE_POLL_SERVICE_TIMEOUT_S,
+                    SPINE_POLL_RESPONSE_TIMEOUT_S,
+                ),
+            )
         return SpineReading(
-            state=response.state,
-            error_code=response.error_code,
-            error_description=response.error_description,
-            success=response.success,
+            state=str(response.state),
+            error_code=str(response.error_code),
+            error_description=str(response.error_description),
+            success=bool(response.success),
         )
 
     def get_position_m(self) -> float:
-        """Read the spine's current position in meters."""
+        """Read the spine's current position in meters.
+
+        The live franka_spine_msgs/srv/GetPosition response field is ``position``
+        (verified via ``ros2 interface show``), not ``position_m``. ``success``
+        indicates whether the underlying REST call to the spine actually succeeded;
+        when ``False`` the ``position`` field is not trustworthy, so this raises
+        instead of silently returning it as truth.
+
+        Raises:
+            RuntimeError: If ``response.success`` is ``False``.
+        """
         get_position = self._types[1]
-        response = cast(Any, self._call(self._get_position, get_position.Request()))
-        return float(response.position_m)
+        with self._io_lock:
+            response = cast(
+                Any,
+                _call(
+                    self._get_position,
+                    get_position.Request(),
+                    SPINE_POLL_SERVICE_TIMEOUT_S,
+                    SPINE_POLL_RESPONSE_TIMEOUT_S,
+                ),
+            )
+        if not response.success:
+            raise RuntimeError("spine get_position REST call failed")
+        return float(response.position)
 
     def switch_on(self) -> SpineTransition:
         """Command the spine into the ``SwitchedOn`` state."""
         switch_on = self._types[2]
-        response = cast(Any, self._call(self._switch_on, switch_on.Request()))
-        return SpineTransition(state=response.state, success=response.success, message=response.message)
+        with self._io_lock:
+            response = cast(
+                Any,
+                _call(
+                    self._switch_on,
+                    switch_on.Request(),
+                    SPINE_ACTION_SERVICE_TIMEOUT_S,
+                    SPINE_ACTION_RESPONSE_TIMEOUT_S,
+                ),
+            )
+        return SpineTransition(state=str(response.state), success=bool(response.success), message=str(response.message))
 
     def fault_reset(self) -> SpineTransition:
         """Clear a fault and command the spine into the ``SwitchedOff`` state."""
         fault_reset = self._types[3]
-        response = cast(Any, self._call(self._fault_reset, fault_reset.Request()))
-        return SpineTransition(state=response.state, success=response.success, message=response.message)
+        with self._io_lock:
+            response = cast(
+                Any,
+                _call(
+                    self._fault_reset,
+                    fault_reset.Request(),
+                    SPINE_ACTION_SERVICE_TIMEOUT_S,
+                    SPINE_ACTION_RESPONSE_TIMEOUT_S,
+                ),
+            )
+        return SpineTransition(state=str(response.state), success=bool(response.success), message=str(response.message))
 
 
 class RosBaseClient:
@@ -224,13 +302,17 @@ class RosBaseClient:
 
     def __init__(self, node: rclpy.node.Node) -> None:
         """Subscribe to the swerve drive controller's cmd_vel_out and odom topics."""
+        # Locks/caches first: see the module docstring — a fresh message could arrive
+        # the instant create_subscription() returns, below.
         self._lock = threading.Lock()
         self._last_twist_at: float | None = None
         self._last_odom_at: float | None = None
+        # Publisher QoS verified live (docker exec ... ros2 topic info -v): both
+        # /swerve_drive_controller/cmd_vel_out and .../odom are RELIABLE, KEEP_LAST(1),
+        # VOLATILE — the default QoSProfile(depth=1) reliability is RELIABLE, so no
+        # BEST_EFFORT mismatch here.
         qos = rclpy.qos.QoSProfile(depth=1)
-        self._twist_sub = node.create_subscription(
-            TwistStamped, BASE_CMD_VEL_OUT_TOPIC, self._on_twist, qos
-        )
+        self._twist_sub = node.create_subscription(TwistStamped, BASE_CMD_VEL_OUT_TOPIC, self._on_twist, qos)
         self._odom_sub = node.create_subscription(Odometry, BASE_ODOM_TOPIC, self._on_odom, qos)
 
     def _on_twist(self, _msg: TwistStamped) -> None:

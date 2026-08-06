@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 
-from fastapi import Depends
+from fastapi import Depends, HTTPException
 from loguru import logger
 from sqlalchemy.orm import Session
 
@@ -133,6 +133,22 @@ def get_inference_service(
     return _inference_service_instance
 
 
+def get_inference_service_if_enabled(
+    robot_service: FrankaRobotService = Depends(get_robot_service),
+) -> InferenceService | None:
+    """Get the inference service singleton, or ``None`` on a deployment with no policy stack.
+
+    Dependents that must work on every deployment (e.g. ``ControlModeService``) should
+    depend on this instead of :func:`get_inference_service` directly: when
+    ``embodiment.platform.inference`` is ``False`` (fr3_mobile_duo), this returns ``None``
+    without ever constructing an ``InferenceService`` — resolving the control-mode
+    dependency chain must not build inference machinery on a deployment that declares none.
+    """
+    if not get_platform_registry().inference_enabled:
+        return None
+    return get_inference_service(robot_service=robot_service)
+
+
 @lru_cache
 def get_platform_registry() -> PlatformRegistry:
     """Get the process-wide platform registry derived from station config."""
@@ -142,12 +158,39 @@ def get_platform_registry() -> PlatformRegistry:
 def get_platform_service(
     robot_service: FrankaRobotService = Depends(get_robot_service),
 ) -> PlatformService:
-    """Get the process-wide platform service singleton."""
+    """Get the process-wide platform service singleton.
+
+    Raises:
+        RuntimeError: If ``robot_service.node`` is ``None`` (ROS not connected yet).
+            Callers on the request path should prefer ``get_platform_service_or_503``,
+            which turns this into a clean per-request error instead of an unhandled
+            exception; the lifespan startup call wraps this one directly so a
+            degraded ROS start logs a warning instead of aborting the app.
+    """
     global _platform_service_instance  # noqa: PLW0603
     if _platform_service_instance is None:
         _platform_service_instance = build_platform_service(get_platform_registry(), robot_service)
         logger.info("Initialized PlatformService")
     return _platform_service_instance
+
+
+def get_platform_service_or_503(
+    robot_service: FrankaRobotService = Depends(get_robot_service),
+) -> PlatformService:
+    """Resolve the platform service, or fail this one request with a clean 503.
+
+    ``get_platform_service`` raises ``RuntimeError`` when the ROS node isn't
+    connected (degraded start, or a later disconnect). That raise happens during
+    dependency resolution, before a route's own function body would run, so a
+    route can't catch it with its own try/except — it must be translated here
+    instead. Raising ``HTTPException`` from inside a dependency function is a
+    standard FastAPI pattern (e.g. auth dependencies) and is handled the same as
+    raising it from the route itself.
+    """
+    try:
+        return get_platform_service(robot_service=robot_service)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=f"Platform service unavailable: {exc}") from exc
 
 
 def get_control_mux(
@@ -202,7 +245,7 @@ def get_recording_state_machine(
 def get_control_mode_service(
     mux: MuxParameterClient = Depends(get_control_mux),
     teleop_service: TeleopService = Depends(get_teleop_service),
-    inference_service: InferenceService = Depends(get_inference_service),
+    inference_service: InferenceService | None = Depends(get_inference_service_if_enabled),
     recording_state_machine: RecordingStateMachine = Depends(get_recording_state_machine),
 ) -> ControlModeService:
     """Get the serialized runtime control-mode service."""

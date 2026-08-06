@@ -1,8 +1,11 @@
+from unittest.mock import MagicMock
+
 from fastapi.testclient import TestClient
 
 from fastapi import FastAPI
 
-from dependencies import get_platform_service
+import dependencies
+from dependencies import get_platform_service_or_503
 from handlers import platform as platform_handler
 from services.platform import PlatformService
 
@@ -14,7 +17,10 @@ from test_platform_service import FakeArm, FakeBase, FakeSpine, make_registry
 def build_app(service: PlatformService) -> TestClient:
     app = FastAPI()
     app.include_router(platform_handler.router)
-    app.dependency_overrides[get_platform_service] = lambda: service
+    # The route depends on get_platform_service_or_503 (a thin 503-translating
+    # wrapper around get_platform_service, see the I4 fix report) — override that,
+    # not the raising get_platform_service it wraps.
+    app.dependency_overrides[get_platform_service_or_503] = lambda: service
     return TestClient(app)
 
 
@@ -50,3 +56,27 @@ def test_get_platform_is_200_even_when_a_unit_is_down():
     assert body["arms"]["left"]["error"]
     assert body["spine"]["ros_reachable"] is False
     assert body["base"]["alive"] is False
+
+
+def test_get_platform_is_503_not_an_unhandled_500_when_the_ros_node_is_unavailable(monkeypatch):
+    """I4 regression: a degraded ROS start must not 500 the platform route.
+
+    build_platform_service raises RuntimeError when robot_service.node is None
+    (deliberately tolerated by BaseRobotService._initialize_ros2). That raise
+    happens inside get_platform_service, which get_platform_service_or_503 (the
+    route's real dependency, left un-overridden here) must translate into a
+    clean 503 rather than letting it escape as an unhandled exception.
+    """
+    monkeypatch.setattr(dependencies, "_platform_service_instance", None, raising=False)
+    monkeypatch.setattr(dependencies, "get_platform_registry", make_registry)
+    robot_service = MagicMock()
+    robot_service.node = None
+
+    app = FastAPI()
+    app.include_router(platform_handler.router)
+    app.dependency_overrides[dependencies.get_robot_service] = lambda: robot_service
+
+    response = TestClient(app).get("/api/v1/platform")
+
+    assert response.status_code == 503
+    assert "unavailable" in response.json()["detail"].lower()

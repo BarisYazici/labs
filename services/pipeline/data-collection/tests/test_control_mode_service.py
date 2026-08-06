@@ -28,8 +28,11 @@ class FakeMux:
 
 
 def make_service(
-    source: str = "idle", recording_state: str = "IDLE", fail_on: str | None = None
-) -> tuple[ControlModeService, FakeMux, MagicMock, MagicMock]:
+    source: str = "idle",
+    recording_state: str = "IDLE",
+    fail_on: str | None = None,
+    inference_enabled: bool = True,
+) -> tuple[ControlModeService, FakeMux, MagicMock, MagicMock | None]:
     events: list[str] = []
     mux = FakeMux(source, fail_on)
     mux.events = events
@@ -37,8 +40,10 @@ def make_service(
     teleop.get_teleop_status.return_value = SimpleNamespace(is_active=source == "vr")
     teleop.stop_teleop.side_effect = lambda: events.append("teleop:stop")
     teleop.shutdown.side_effect = lambda: events.append("teleop:shutdown")
-    inference = MagicMock()
-    inference.stop_inference.side_effect = lambda: events.append("policy:stop")
+    inference: MagicMock | None = None
+    if inference_enabled:
+        inference = MagicMock()
+        inference.stop_inference.side_effect = lambda: events.append("policy:stop")
     recording = MagicMock()
     recording.current_state.name = recording_state
     return ControlModeService(mux, teleop, inference, recording), mux, teleop, inference
@@ -167,6 +172,37 @@ def test_set_mode_updates_cache_directly_on_success() -> None:
     calls = mux.get_calls
     assert service.status().mode == ControlMode.INFERENCE
     assert mux.get_calls == calls
+
+
+def test_set_mode_inference_is_rejected_with_a_clear_error_when_inference_is_none() -> None:
+    """I3: a deployment with no policy stack must reject INFERENCE, not crash.
+
+    ``inference_service=None`` mirrors what ``get_inference_service_if_enabled``
+    hands ControlModeService when ``embodiment.platform.inference`` is False
+    (fr3_mobile_duo). set_mode(INFERENCE) must never touch the mux in that case.
+    """
+    service, mux, _, _ = make_service("idle", inference_enabled=False)
+    service.shutdown()
+
+    with pytest.raises(ControlModeConflict, match="Inference is not available"):
+        service.set_mode(ControlMode.INFERENCE)
+
+    assert mux.events == []  # rejected before any mux I/O
+
+
+def test_idle_and_teleop_transitions_tolerate_no_inference_service() -> None:
+    """I3: IDLE/TELEOP transitions must not crash when inference_service is None
+    (they used to unconditionally call self._inference.stop_inference())."""
+    service, mux, teleop, _ = make_service("vr", inference_enabled=False)
+    service.shutdown()
+
+    result = service.set_mode(ControlMode.IDLE)
+
+    assert result.mode == ControlMode.IDLE
+    # mux.events is the shared event log (mux + teleop both append to it); no
+    # "policy:stop" appears since there is no InferenceService to call.
+    assert mux.events == ["mux:idle", "teleop:stop"]
+    teleop.stop_teleop.assert_called_once()
 
 
 def test_concurrent_transitions_are_serialized() -> None:
