@@ -6,6 +6,7 @@ export default [
   route('/episodes', 'routes/episodes/index.tsx', [route(':episode_id', 'routes/episodes/episode/index.tsx')]),
   route('/inference', 'routes/inference/index.tsx'),
   ...prefix('/api', [
+    route('platform', 'routes/api/platform.ts'),
     route('control-mode', 'routes/api/control-mode.ts'),
     route('episode', 'routes/api/episode.ts'),
     route('teleop', 'routes/api/teleop.ts'),

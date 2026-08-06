@@ -1,0 +1,125 @@
+import type { ArmStatus, BaseStatus, PlatformStatus, SpineStatus } from '@/api/data-collection/platform'
+
+export type ChipTone = 'positive' | 'warning' | 'negative' | 'neutral'
+
+export type HealthChip = {
+  id: string
+  label: string
+  value: string
+  tone: ChipTone
+  title: string
+  ok: boolean
+}
+
+const MODE_LABEL: Record<string, string> = {
+  idle: 'Idle',
+  vr: 'Teleop',
+  policy: 'Inference',
+  mixed: 'Mixed',
+}
+
+function modeLabel(source: string): string {
+  return MODE_LABEL[source] ?? 'Unknown'
+}
+
+function armTone(arm: ArmStatus): ChipTone {
+  if (arm.error !== null) return 'negative'
+  if (arm.coordinator_state === 'FOLLOWING') return 'positive'
+  if (arm.coordinator_state === 'SYNCING' || arm.coordinator_state === 'READY') return 'warning'
+  return 'neutral'
+}
+
+function armChip(arm: ArmStatus): HealthChip {
+  return {
+    id: `arm:${arm.name}`,
+    label: arm.name.toUpperCase(),
+    value: arm.error ? arm.error : `${modeLabel(arm.mux_source)} · ${arm.coordinator_state}`,
+    tone: armTone(arm),
+    title: arm.mux_status ?? '',
+    ok: arm.error === null,
+  }
+}
+
+function spineTone(spine: SpineStatus): ChipTone {
+  if (!spine.ros_reachable || spine.state === 'Fault' || spine.state === 'FaultReactionActive') return 'negative'
+  if (spine.state === 'SwitchedOn') return 'positive'
+  return 'warning'
+}
+
+function spineChip(spine: SpineStatus): HealthChip {
+  return {
+    id: 'spine',
+    label: 'SPINE',
+    value: !spine.ros_reachable ? 'ROS unreachable' : spine.state,
+    tone: spineTone(spine),
+    title: spine.error ?? spine.error_description ?? '',
+    ok: spine.error === null,
+  }
+}
+
+function baseChip(base: BaseStatus): HealthChip {
+  return {
+    id: 'base',
+    label: 'BASE',
+    value: base.alive ? 'Alive' : 'Stale',
+    tone: base.alive ? 'positive' : 'negative',
+    title: base.error ?? '',
+    ok: base.error === null,
+  }
+}
+
+export function healthChips(platform: PlatformStatus): HealthChip[] {
+  const chips: HealthChip[] = Object.values(platform.arms).map(armChip)
+  if (platform.spine !== null) chips.push(spineChip(platform.spine))
+  if (platform.base !== null) chips.push(baseChip(platform.base))
+  return chips
+}
+
+export function showPlatformPanel(platform: PlatformStatus): boolean {
+  return Object.keys(platform.arms).length > 1 || platform.spine !== null || platform.base !== null
+}
+
+export function showInferenceNav(platform: PlatformStatus): boolean {
+  return platform.inference_enabled
+}
+
+export function armCardModel(arm: ArmStatus): {
+  name: string
+  state: string
+  source: string
+  tone: ChipTone
+  error: string | null
+  canEngage: boolean
+  canStop: boolean
+} {
+  return {
+    name: arm.name,
+    state: arm.coordinator_state,
+    source: arm.mux_source,
+    tone: armTone(arm),
+    error: arm.error,
+    canEngage: arm.coordinator_state === 'IDLE',
+    canStop: arm.coordinator_state === 'FOLLOWING' || arm.coordinator_state === 'SYNCING' || arm.coordinator_state === 'READY',
+  }
+}
+
+export function spineCardModel(spine: SpineStatus): { state: string; heightMm: string; tone: ChipTone; error: string | null } {
+  return {
+    state: spine.state,
+    heightMm: spine.position_mm === null ? '—' : `${spine.position_mm.toFixed(1)} mm`,
+    tone: spineTone(spine),
+    error: spine.error,
+  }
+}
+
+export function baseCardModel(base: BaseStatus): { alive: boolean; ageLabel: string; tone: ChipTone; error: string | null } {
+  const ages = [base.last_twist_age_s, base.last_odom_age_s].filter((age): age is number => age !== null)
+  const ageLabel = ages.length === 0 ? 'no data' : `${Math.min(...ages).toFixed(2)} s`
+
+  return {
+    alive: base.alive,
+    ageLabel,
+    tone: base.alive ? 'positive' : 'negative',
+    error: base.error,
+  }
+}
