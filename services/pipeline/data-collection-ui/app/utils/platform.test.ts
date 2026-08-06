@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 
 import type { PlatformStatus } from '@/api/data-collection/platform'
 
-import { armCardModel, baseCardModel, healthChips, showInferenceNav, showPlatformPanel, spineCardModel } from './platform'
+import { armCardModel, baseCardModel, chipClassName, healthChips, showInferenceNav, showPlatformPanel, spineCardModel } from './platform'
 
 const MOBILE: PlatformStatus = {
   arms: {
@@ -167,5 +167,36 @@ describe('card models', () => {
   it('mirrors base aliveness in the card tone', () => {
     expect(baseCardModel(MOBILE.base!).tone).toBe('positive')
     expect(baseCardModel({ ...MOBILE.base!, alive: false }).tone).toBe('negative')
+  })
+})
+
+describe('chip styling', () => {
+  it('maps every tone to a distinct class set', () => {
+    const tones = ['positive', 'warning', 'negative', 'neutral'] as const
+    const classes = tones.map(chipClassName)
+    expect(new Set(classes).size).toBe(tones.length)
+    expect(chipClassName('negative')).toContain('bg-negative')
+    expect(chipClassName('positive')).toContain('bg-positive')
+    expect(chipClassName('warning')).toContain('bg-critical-lemon')
+  })
+})
+
+describe('availability dot', () => {
+  it('is driven by the unit error, not by the tone', () => {
+    // An IDLE arm is reachable (dot green) even though its chip tone is neutral.
+    const idle = healthChips(MOBILE)[1]
+    expect(idle.tone).toBe('neutral')
+    expect(idle.ok).toBe(true)
+
+    // A Fault spine is reachable too — the fault is the value, not an outage.
+    expect(healthChips({ ...MOBILE, spine: { ...MOBILE.spine!, state: 'Fault' } })[2].ok).toBe(true)
+  })
+
+  it('goes false as soon as the unit reports an error', () => {
+    const broken: PlatformStatus = {
+      ...MOBILE,
+      arms: { ...MOBILE.arms, right: { ...MOBILE.arms.right, error: 'controller_coordinator/state: no data (timeout)' } },
+    }
+    expect(healthChips(broken)[1].ok).toBe(false)
   })
 })

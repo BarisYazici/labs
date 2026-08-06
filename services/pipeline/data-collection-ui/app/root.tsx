@@ -10,6 +10,7 @@ import {
   type ShouldRevalidateFunctionArgs,
 } from 'react-router'
 
+import { EMPTY_PLATFORM, fetchPlatform, type PlatformStatus } from '@/api/data-collection/platform'
 import usePollLoader from '@/api/polling/usePollLoader'
 import AnimatedRunningGirl from '@/components/AnimatedRunningGirl'
 import Container from '@/components/Container'
@@ -20,8 +21,14 @@ import fontStyles from '@/styles/fonts.css?url'
 
 import type { Route } from './+types/root'
 
-export async function loader({ context: { DATA_COLLECTION_CLIENT: client } }: Route.LoaderArgs) {
+export async function loader({ context: { DATA_COLLECTION_CLIENT: client, DATA_COLLECTION_URL } }: Route.LoaderArgs) {
   const { data: controlMode, error } = await client.GET('/api/v1/control-mode')
+  let platform: PlatformStatus = EMPTY_PLATFORM
+  try {
+    platform = await fetchPlatform(DATA_COLLECTION_URL)
+  } catch {
+    // Leave EMPTY_PLATFORM: the header renders no chips until the poll succeeds.
+  }
   return {
     controlMode:
       controlMode ??
@@ -31,6 +38,7 @@ export async function loader({ context: { DATA_COLLECTION_CLIENT: client } }: Ro
         available: false,
         message: error ? 'Control mode unavailable' : null,
       } as const),
+    platform,
   }
 }
 

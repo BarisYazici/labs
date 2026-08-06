@@ -1,3 +1,5 @@
+import clsx from 'clsx'
+
 import type { ArmStatus, BaseStatus, PlatformStatus, SpineStatus } from '@/api/data-collection/platform'
 
 export type ChipTone = 'positive' | 'warning' | 'negative' | 'neutral'
@@ -81,6 +83,15 @@ export function showPlatformPanel(platform: PlatformStatus): boolean {
 
 export function showInferenceNav(platform: PlatformStatus): boolean {
   return platform.inference_enabled
+}
+
+export function chipClassName(tone: ChipTone): string {
+  return clsx('rounded-sm px-3 py-2 text-sm font-bold', {
+    'bg-positive text-black': tone === 'positive',
+    'bg-critical-lemon text-black': tone === 'warning',
+    'bg-negative text-white': tone === 'negative',
+    'bg-franka-blue-500 text-white': tone === 'neutral',
+  })
 }
 
 export function armCardModel(arm: ArmStatus): {
