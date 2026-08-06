@@ -16,6 +16,7 @@ from std_msgs.msg import String  # type: ignore
 from std_srvs.srv import Trigger  # type: ignore
 
 from configs.station import StationConfig
+from services.platform_registry import DEFAULT_ROBOT_STATE_BROADCASTER
 from services.robot import BaseRobotService
 
 
@@ -421,7 +422,13 @@ class FrankaRobotService(BaseRobotService):
         resp = self._call_sync(clients[action], Trigger.Request())
         return bool(resp and resp.success)
 
-    def recover_robot(self, namespace: str) -> dict[str, bool]:
+    def recover_robot(
+        self,
+        namespace: str,
+        *,
+        controller_manager_namespace: str | None = None,
+        robot_state_broadcaster: str = DEFAULT_ROBOT_STATE_BROADCASTER,
+    ) -> dict[str, bool]:
         """Recover the FR3 after a reflex / hardware deactivation.
 
         franka_ros2 deactivates the hardware component to ``unconfigured`` on a
@@ -435,13 +442,21 @@ class FrankaRobotService(BaseRobotService):
 
         Args:
             namespace: The ROS2 namespace of the arm to recover.
+            controller_manager_namespace: The arm's controller_manager node namespace
+                (``ArmUnit.controller_manager_namespace``). Defaults to the stock
+                franka_ros2 per-arm layout ``/{namespace}/controller_manager``, which is
+                what fr3_droid runs; a rig with ONE root controller_manager for several
+                arms (fr3_mobile_duo) must pass its own.
+            robot_state_broadcaster: The arm's franka_robot_state_broadcaster controller
+                name (``ArmUnit.robot_state_broadcaster``). Defaults to the unprefixed
+                stock name; a single-controller_manager rig prefixes it per arm.
 
         Returns a per-step status mapping.
         """
         if self.node is None:
             raise RuntimeError("ROS2 node not available")
         prefix = f"/{namespace}" if namespace else ""
-        cm = f"{prefix}/controller_manager"
+        cm = controller_manager_namespace or f"{prefix}/controller_manager"
         hw_name = f"{namespace}_FrankaHardwareInterface"
         results: dict[str, bool] = {}
 
@@ -455,12 +470,12 @@ class FrankaRobotService(BaseRobotService):
 
         # 2) re-activate the state broadcasters (franka_robot_state_broadcaster
         #    occasionally needs a second nudge — call it again, best-effort).
+        #    joint_state_broadcaster is never per-arm prefixed: a single-CM rig runs one
+        #    shared joint_state_broadcaster over the whole combined URDF.
         sw_client = self._get_cm_client(f"{cm}/switch_controller", SwitchController)
-        sw_resp = self._switch_activate(
-            sw_client, ["joint_state_broadcaster", "franka_robot_state_broadcaster"]
-        )
+        sw_resp = self._switch_activate(sw_client, ["joint_state_broadcaster", robot_state_broadcaster])
         results["broadcasters_active"] = bool(sw_resp)
-        self._switch_activate(sw_client, ["franka_robot_state_broadcaster"])
+        self._switch_activate(sw_client, [robot_state_broadcaster])
 
         logger.info(f"recover_robot({namespace!r}) -> {results}")
         return results
@@ -475,7 +490,13 @@ class FrankaRobotService(BaseRobotService):
         resp = self._call_sync(client, req)
         return bool(resp and resp.ok)
 
-    def engage_gravity_comp(self, namespace: str) -> dict[str, object]:
+    def engage_gravity_comp(
+        self,
+        namespace: str,
+        *,
+        controller_manager_namespace: str | None = None,
+        robot_state_broadcaster: str = DEFAULT_ROBOT_STATE_BROADCASTER,
+    ) -> dict[str, object]:
         """Recover the arm, then put it in gravity-compensation (compliant) mode.
 
         Fast path: ask the controller coordinator to stop the operating controller
@@ -487,6 +508,9 @@ class FrankaRobotService(BaseRobotService):
 
         Args:
             namespace: The ROS2 namespace of the arm to make compliant.
+            controller_manager_namespace: Forwarded to ``recover_robot`` on the fallback
+                path (see there).
+            robot_state_broadcaster: Forwarded to ``recover_robot`` on the fallback path.
 
         Returns ``{"stop": bool, "recover": {...}, "gravity_comp": bool}``.
         """
@@ -494,7 +518,11 @@ class FrankaRobotService(BaseRobotService):
         gravity_ok = self._trigger_coordinator_one(namespace, "get_ready")
         recover: dict[str, bool] = {}
         if not gravity_ok:
-            recover = self.recover_robot(namespace)
+            recover = self.recover_robot(
+                namespace,
+                controller_manager_namespace=controller_manager_namespace,
+                robot_state_broadcaster=robot_state_broadcaster,
+            )
             self._trigger_coordinator_one(namespace, "stop")
             gravity_ok = self._trigger_coordinator_one(namespace, "get_ready")
         logger.info(f"engage_gravity_comp({namespace!r}) -> gravity_comp={gravity_ok}")

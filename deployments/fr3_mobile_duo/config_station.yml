@@ -70,6 +70,13 @@ embodiment:
     base: true
     # No franka-policy container and no config_policy.yml in this stack.
     inference: false
+    # Controller layout of THIS rig (see config_controller_coordinator.yml and
+    # franka_follower_controllers/config/mobile_follower_controllers.yaml): one root
+    # controller_manager over the combined mobile_fr3_duo URDF, which forces globally
+    # unique controller names, hence the left_/right_ prefix on the state broadcasters.
+    # "{arm}" expands to each declared arm's namespace.
+    controller_manager_namespace: /controller_manager
+    robot_state_broadcaster: "{arm}_franka_robot_state_broadcaster"
 
   observer_devices:
     - id: left_robot

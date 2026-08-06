@@ -19,6 +19,12 @@ def test_mobile_station_config_parses_into_the_expected_registry():
     assert registry.inference_enabled is False
     assert registry.arm("left").mux_node == "/left/control_source_mux"
     assert registry.arm("right").state_topic == "/right/controller_coordinator/state"
+    # ONE root controller_manager over the combined URDF (config_controller_coordinator.yml
+    # sets the same override for both coordinators), hence globally unique controller
+    # names (mobile_follower_controllers.yaml's left_/right_ prefixed broadcasters).
+    for name in ("left", "right"):
+        assert registry.arm(name).controller_manager_namespace == "/controller_manager"
+        assert registry.arm(name).robot_state_broadcaster == f"{name}_franka_robot_state_broadcaster"
     # The mux is the authoritative publisher of the arm hardware target, so every
     # entry keeps its bridge off and names the mux's real output topic.
     for robot in station.embodiment.teleop_robots:

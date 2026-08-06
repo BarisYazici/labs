@@ -16,13 +16,17 @@ from loguru import logger
 from dependencies import get_platform_registry, get_robot_service
 from models.robot import RobotActionResponse
 from services.franka_robot import FrankaRobotService
-from services.platform_registry import PlatformRegistry, UnknownUnitError
+from services.platform_registry import ArmUnit, PlatformRegistry, UnknownUnitError
 
 router: APIRouter = APIRouter()
 
 
-def resolve_arm_namespace(registry: PlatformRegistry, arm: str | None) -> str:
+def resolve_arm_namespace(registry: PlatformRegistry, arm: str | None) -> ArmUnit:
     """Resolve the arm a robot-control action targets.
+
+    Returns the whole ``ArmUnit``, not just its name: recovery has to address the arm's
+    controller_manager and its franka_robot_state_broadcaster, and those two names are
+    rig *layout* — not a convention derivable from the namespace (see ``ArmUnit``).
 
     With exactly one declared arm the parameter is optional (fr3_droid keeps its
     parameterless buttons). With more than one, it is mandatory.
@@ -31,9 +35,9 @@ def resolve_arm_namespace(registry: PlatformRegistry, arm: str | None) -> str:
         UnknownUnitError: If ``arm`` is undeclared, or omitted on a multi-arm rig.
     """
     if arm is not None:
-        return registry.arm(arm).name
+        return registry.arm(arm)
     if len(registry.arms) == 1:
-        return registry.arms[0].name
+        return registry.arms[0]
     raise UnknownUnitError(
         f"This deployment declares more than one arm; pass ?arm=<name>. Declared arms: {', '.join(registry.arm_names)}"
     )
@@ -56,11 +60,16 @@ def recover_robot(
     """
     logger.info(f"[POST] /api/v1/robot/recover arm={arm!r}")
     try:
-        namespace = resolve_arm_namespace(registry, arm)
+        unit = resolve_arm_namespace(registry, arm)
     except UnknownUnitError as e:
         raise HTTPException(status_code=404, detail=str(e)) from e
+    namespace = unit.name
     try:
-        res = robot_service.recover_robot(namespace)
+        res = robot_service.recover_robot(
+            namespace,
+            controller_manager_namespace=unit.controller_manager_namespace,
+            robot_state_broadcaster=unit.robot_state_broadcaster,
+        )
         ok = all(res.values())
         return RobotActionResponse(
             status="success" if ok else "partial",
@@ -93,11 +102,16 @@ def gravity_comp(
     """
     logger.info(f"[POST] /api/v1/robot/gravity-comp arm={arm!r}")
     try:
-        namespace = resolve_arm_namespace(registry, arm)
+        unit = resolve_arm_namespace(registry, arm)
     except UnknownUnitError as e:
         raise HTTPException(status_code=404, detail=str(e)) from e
+    namespace = unit.name
     try:
-        res = robot_service.engage_gravity_comp(namespace)
+        res = robot_service.engage_gravity_comp(
+            namespace,
+            controller_manager_namespace=unit.controller_manager_namespace,
+            robot_state_broadcaster=unit.robot_state_broadcaster,
+        )
         ok = bool(res.get("gravity_comp"))
         return RobotActionResponse(
             status="success" if ok else "partial",

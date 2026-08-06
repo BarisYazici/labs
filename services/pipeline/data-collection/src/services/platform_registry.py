@@ -16,6 +16,14 @@ SPINE_NODE: str = "/franka_spine_node"
 BASE_CMD_VEL_OUT_TOPIC: str = "/swerve_drive_controller/cmd_vel_out"
 BASE_ODOM_TOPIC: str = "/swerve_drive_controller/odom"
 
+#: Default ``controller_manager`` node namespace per arm. franka_ros2's stock layout
+#: gives every arm its own controller_manager under the arm's namespace, which is what
+#: fr3_droid runs. ``{arm}`` expands to the arm's bare namespace.
+DEFAULT_CONTROLLER_MANAGER_NAMESPACE: str = "/{arm}/controller_manager"
+#: Default ``franka_robot_state_broadcaster`` controller name. Unprefixed, because with
+#: one controller_manager per arm the name only has to be unique inside that arm's CM.
+DEFAULT_ROBOT_STATE_BROADCASTER: str = "franka_robot_state_broadcaster"
+
 
 class RegistryConfigError(RuntimeError):
     """The station configuration cannot produce a usable platform registry."""
@@ -25,19 +33,51 @@ class UnknownUnitError(RuntimeError):
     """A request referenced a unit this deployment does not declare."""
 
 
+def _expand(template: str, ns: str, key: str) -> str:
+    """Substitute ``{arm}`` in a station-config name template.
+
+    Raises:
+        RegistryConfigError: If the template references anything other than ``{arm}``.
+    """
+    try:
+        return template.format(arm=ns)
+    except (KeyError, IndexError, ValueError) as e:
+        raise RegistryConfigError(
+            f"embodiment.platform.{key} = {template!r} is not a valid name template; "
+            "the only supported placeholder is '{arm}'"
+        ) from e
+
+
 @dataclass(frozen=True)
 class ArmUnit:
-    """One arm's ROS surfaces, derived by naming convention from its namespace."""
+    """One arm's ROS surfaces, derived by naming convention from its namespace.
+
+    ``controller_manager_namespace`` and ``robot_state_broadcaster`` are the two
+    surfaces a rig can lay out differently: fr3_droid runs one controller_manager
+    per arm namespace with unprefixed controller names, while fr3_mobile_duo runs a
+    single root controller_manager over one combined URDF, which forces globally
+    unique (``left_``/``right_`` prefixed) controller names. Both are name templates
+    from ``embodiment.platform``; the defaults reproduce the franka_ros2 stock layout
+    byte-for-byte, so fr3_droid needs no configuration for them.
+    """
 
     name: str
     coordinator_namespace: str
     mux_node: str
     state_topic: str
     mux_status_topic: str
+    controller_manager_namespace: str
+    robot_state_broadcaster: str
 
     @classmethod
-    def from_namespace(cls, namespace: str) -> ArmUnit:
-        """Build the arm's four surface names from its bare namespace."""
+    def from_namespace(
+        cls,
+        namespace: str,
+        *,
+        controller_manager_namespace: str = DEFAULT_CONTROLLER_MANAGER_NAMESPACE,
+        robot_state_broadcaster: str = DEFAULT_ROBOT_STATE_BROADCASTER,
+    ) -> ArmUnit:
+        """Build the arm's surface names from its bare namespace."""
         ns = namespace.strip("/")
         if not ns:
             raise RegistryConfigError("teleop_robots entry has an empty namespace")
@@ -47,6 +87,10 @@ class ArmUnit:
             mux_node=f"/{ns}/control_source_mux",
             state_topic=f"/{ns}/controller_coordinator/state",
             mux_status_topic=f"/{ns}/control_source_mux/status",
+            controller_manager_namespace=_expand(
+                controller_manager_namespace, ns, "controller_manager_namespace"
+            ),
+            robot_state_broadcaster=_expand(robot_state_broadcaster, ns, "robot_state_broadcaster"),
         )
 
 
@@ -104,8 +148,17 @@ def build_platform_registry(station_config: StationConfig) -> PlatformRegistry:
         )
 
     platform = station_config.embodiment.platform
+    cm_namespace = platform.controller_manager_namespace if platform else DEFAULT_CONTROLLER_MANAGER_NAMESPACE
+    state_broadcaster = platform.robot_state_broadcaster if platform else DEFAULT_ROBOT_STATE_BROADCASTER
     return PlatformRegistry(
-        arms=tuple(ArmUnit.from_namespace(ns) for ns in namespaces),
+        arms=tuple(
+            ArmUnit.from_namespace(
+                ns,
+                controller_manager_namespace=cm_namespace,
+                robot_state_broadcaster=state_broadcaster,
+            )
+            for ns in namespaces
+        ),
         has_spine=bool(platform.spine) if platform else False,
         has_base=bool(platform.base) if platform else False,
         inference_enabled=bool(platform.inference) if platform else True,

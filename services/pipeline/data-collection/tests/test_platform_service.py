@@ -9,7 +9,14 @@ from services.platform import PlatformService, SpineReading, SpineTransition
 from services.platform_registry import build_platform_registry
 
 
-def make_registry(arms=("left", "right"), spine=True, base=True, inference=False):
+def make_registry(
+    arms=("left", "right"),
+    spine=True,
+    base=True,
+    inference=False,
+    controller_manager_namespace=None,
+    robot_state_broadcaster=None,
+):
     teleop_robots = [
         {
             "id": f"{name}_arm",
@@ -26,7 +33,14 @@ def make_registry(arms=("left", "right"), spine=True, base=True, inference=False
         for name in arms
     ]
     embodiment = {"teleop_robots": teleop_robots}
-    embodiment["platform"] = {"spine": spine, "base": base, "inference": inference}
+    platform = {"spine": spine, "base": base, "inference": inference}
+    # Omitted (not None-valued) so the schema defaults apply — passing None would fail
+    # validation and would not exercise the fr3_droid "no layout keys declared" path.
+    if controller_manager_namespace is not None:
+        platform["controller_manager_namespace"] = controller_manager_namespace
+    if robot_state_broadcaster is not None:
+        platform["robot_state_broadcaster"] = robot_state_broadcaster
+    embodiment["platform"] = platform
     return build_platform_registry(
         StationConfig(metadata={"station_id": "t"}, embodiment=embodiment)
     )

@@ -176,14 +176,27 @@ class ObserverDevice(BaseModel):
 class PlatformConfig(BaseModel):
     """Non-arm platform units declared for this deployment.
 
-    Arms are never declared here — they are derived from ``teleop_robots``.
-    Absent block == no spine, no base, inference available (fr3_droid).
+    Arms are never declared here — they are derived from ``teleop_robots``. The two
+    name templates below are *layout* facts that apply to every declared arm, not arm
+    declarations: they say how this rig's controller_manager and state broadcasters are
+    named, with ``{arm}`` standing in for each arm's namespace.
+
+    Absent block == no spine, no base, inference available, franka_ros2 stock
+    controller layout (fr3_droid).
     """
 
     spine: bool = False
     base: bool = False
     #: Whether this deployment has a policy/inference stack at all.
     inference: bool = True
+    #: ``controller_manager`` node namespace, ``{arm}`` = the arm's namespace. The stock
+    #: franka_ros2 layout gives every arm its own CM (``/fr3/controller_manager``);
+    #: fr3_mobile_duo runs ONE root ``/controller_manager`` over a combined URDF.
+    controller_manager_namespace: str = "/{arm}/controller_manager"
+    #: ``franka_robot_state_broadcaster`` controller name, ``{arm}`` = the arm's
+    #: namespace. A single controller_manager requires globally unique controller names,
+    #: so fr3_mobile_duo sets ``{arm}_franka_robot_state_broadcaster``.
+    robot_state_broadcaster: str = "franka_robot_state_broadcaster"
 
 
 class Embodiment(BaseModel):

@@ -83,6 +83,54 @@ def test_unknown_arm_lookup_raises():
         registry.arm("right")
 
 
+def test_controller_layout_defaults_reproduce_the_stock_franka_ros2_names():
+    """fr3_droid declares no layout keys and must keep the per-arm CM + bare broadcaster."""
+    arm = build_platform_registry(_station([_arm("fr3_arm", "fr3")])).arm("fr3")
+    assert arm.controller_manager_namespace == "/fr3/controller_manager"
+    assert arm.robot_state_broadcaster == "franka_robot_state_broadcaster"
+
+
+def test_controller_layout_defaults_hold_when_a_platform_block_exists_without_them():
+    """Declaring a spine/base must not silently change the controller layout."""
+    arm = build_platform_registry(
+        _station([_arm("fr3_arm", "fr3")], platform={"spine": True, "base": True})
+    ).arm("fr3")
+    assert arm.controller_manager_namespace == "/fr3/controller_manager"
+    assert arm.robot_state_broadcaster == "franka_robot_state_broadcaster"
+
+
+def test_single_controller_manager_layout_is_taken_from_station_config():
+    """fr3_mobile_duo: ONE root CM, so controller names must carry the arm prefix."""
+    registry = build_platform_registry(
+        _station(
+            [_arm("left_arm", "left"), _arm("right_arm", "right")],
+            platform={
+                "spine": True,
+                "base": True,
+                "inference": False,
+                "controller_manager_namespace": "/controller_manager",
+                "robot_state_broadcaster": "{arm}_franka_robot_state_broadcaster",
+            },
+        )
+    )
+    assert registry.arm("left").controller_manager_namespace == "/controller_manager"
+    assert registry.arm("right").controller_manager_namespace == "/controller_manager"
+    assert registry.arm("left").robot_state_broadcaster == "left_franka_robot_state_broadcaster"
+    assert registry.arm("right").robot_state_broadcaster == "right_franka_robot_state_broadcaster"
+    # The coordinator/mux surfaces are unaffected by the controller layout.
+    assert registry.arm("left").coordinator_namespace == "/left/controller_coordinator"
+
+
+def test_unsupported_placeholder_in_a_layout_template_fails_loudly():
+    with pytest.raises(RegistryConfigError, match="robot_state_broadcaster"):
+        build_platform_registry(
+            _station(
+                [_arm("fr3_arm", "fr3")],
+                platform={"robot_state_broadcaster": "{namespace}_franka_robot_state_broadcaster"},
+            )
+        )
+
+
 def test_registry_is_hashable_and_frozen():
     registry = build_platform_registry(_station([_arm("fr3_arm", "fr3")]))
     assert isinstance(registry, PlatformRegistry)
