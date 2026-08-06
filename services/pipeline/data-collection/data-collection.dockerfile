@@ -36,12 +36,22 @@ WORKDIR /workspace
 # See services/pipeline/data-collection/src/services/platform_ros.py's RosSpineClient,
 # which imports franka_spine_msgs.srv lazily (not at module scope) precisely because
 # it's absent from the vanilla-ROS layer above and only exists once this stage runs.
+#
+# This step needs NETWORK ACCESS to github.com. Set --build-arg WITH_SPINE_MSGS=0 to skip
+# it and build the image offline / behind a firewall. The cost of skipping is exactly the
+# spine: RosSpineClient's lazy import then fails, build_platform_service degrades to no
+# spine client (GET /api/v1/platform reports the spine as unreachable instead of
+# crash-looping the service) and every spine action 503s. fr3_droid declares no spine, so
+# for it WITH_SPINE_MSGS=0 costs nothing; fr3_mobile_duo needs the default (=1).
+ARG WITH_SPINE_MSGS=1
 ARG FRANKA_ROS2_VERSION=73a1501d76efa2bc4bf09cb2af9c2b72c2c642da
 # "tag" (branch/tag name) or "commit" (raw SHA); mirrors franka-vr.dockerfile.
 ARG FRANKA_ROS2_REF_KIND=commit
 ARG FRANKA_MSG_PACKAGES=franka_spine_msgs
 SHELL ["/bin/bash", "-c"]
-RUN if [ "${FRANKA_ROS2_REF_KIND}" = "commit" ]; then \
+RUN if [ "${WITH_SPINE_MSGS}" != "1" ]; then \
+      echo "WITH_SPINE_MSGS=${WITH_SPINE_MSGS}: skipping franka_spine_msgs; the spine client will degrade"; \
+    elif [ "${FRANKA_ROS2_REF_KIND}" = "commit" ]; then \
       mkdir -p /workspace/franka_ros2_src && cd /workspace/franka_ros2_src && \
       git init -q && \
       git remote add origin https://github.com/frankarobotics/franka_ros2.git && \
@@ -51,8 +61,10 @@ RUN if [ "${FRANKA_ROS2_REF_KIND}" = "commit" ]; then \
       git clone --depth 1 -b ${FRANKA_ROS2_VERSION} \
         https://github.com/frankarobotics/franka_ros2.git /workspace/franka_ros2_src; \
     fi && \
-    source /opt/ros/jazzy/setup.bash && \
-    cd /workspace/franka_ros2_src && colcon build --packages-up-to ${FRANKA_MSG_PACKAGES}
+    if [ "${WITH_SPINE_MSGS}" = "1" ]; then \
+      source /opt/ros/jazzy/setup.bash && \
+      cd /workspace/franka_ros2_src && colcon build --packages-up-to ${FRANKA_MSG_PACKAGES}; \
+    fi
 
 WORKDIR /workspace
 
