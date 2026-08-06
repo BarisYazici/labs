@@ -19,7 +19,12 @@ from repos.devices import DeviceRepo
 from repos.episode_metadata import EpisodeMetadataRepo
 from repos.episodes import EpisodeRepo
 from repos.tasks import TaskRepo
-from services.control_mode import ControlModeService, MuxParameterClient, RosMuxParameterClient
+from services.control_mode import (
+    ControlModeService,
+    MultiMuxParameterClient,
+    MuxParameterClient,
+    RosMuxParameterClient,
+)
 from services.device import DeviceService
 from services.episode import EpisodeService
 from services.franka_robot import FrankaRobotService
@@ -196,11 +201,33 @@ def get_platform_service_or_503(
 def get_control_mux(
     robot_service: FrankaRobotService = Depends(get_robot_service),
 ) -> MuxParameterClient:
-    """Get the process-wide ROS mux parameter client."""
+    """Get the process-wide mux client, fanned out across every declared arm."""
     global _control_mux_instance  # noqa: PLW0603
     if _control_mux_instance is None:
-        _control_mux_instance = RosMuxParameterClient(robot_service)
+        registry = get_platform_registry()
+        _control_mux_instance = MultiMuxParameterClient(
+            {arm.name: RosMuxParameterClient(robot_service, arm.mux_node) for arm in registry.arms}
+        )
     return _control_mux_instance
+
+
+def reset_control_mux_to_idle(robot_service: FrankaRobotService) -> None:
+    """Force every declared arm's mux to idle at startup, tolerating a degraded start.
+
+    A backend restart must never inherit an armed source, so this is attempted for
+    every arm the registry declares. It is best-effort in exactly the way
+    :func:`main._init_platform_service_or_warn` is: a lifespan exception is fatal to
+    app startup (unlike a request-time one), and both building the clients (ROS node
+    not connected yet) and reaching a mux that hasn't come up yet raise. Aborting the
+    whole backend because one arm's mux is slow would be worse than serving degraded:
+    ``MultiMuxParameterClient`` has already driven every reachable arm to idle by the
+    time it raises, and ``ControlModeService`` fails closed (``available=False``) for
+    as long as it cannot read a mux, so no operation can act on an unconfirmed one.
+    """
+    try:
+        get_control_mux(robot_service=robot_service).set_active_source("idle")
+    except Exception as e:
+        logger.error("Could not force every arm's control mux to idle at startup: {}", e)
 
 
 def get_ui_event_service() -> UiEventService:

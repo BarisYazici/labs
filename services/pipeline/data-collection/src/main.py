@@ -16,7 +16,6 @@ from configs.logger import LoggerConfig, load_logger_config
 from configs.station import StationConfig, load_station_config
 from db import wait_for_db
 from dependencies import (
-    get_control_mux,
     get_inference_service,
     get_platform_registry,
     get_platform_service,
@@ -24,6 +23,7 @@ from dependencies import (
     get_teleop_service,
     get_ui_event_service,
     get_workflow_state_machine,
+    reset_control_mux_to_idle,
     shutdown_control_mode_service,
 )
 from helpers.logging import setup_logging
@@ -74,9 +74,10 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         logger.error("Failed to initialize rclpy during app startup: {}", e)
         raise
 
-    # A backend restart must never inherit an armed source. The mux is the
-    # authority, so force its parameter to idle before serving requests.
-    get_control_mux(robot_service=robot_service).set_active_source("idle")
+    # A backend restart must never inherit an armed source. Each arm's mux is the
+    # authority for that arm, so force every declared arm's parameter to idle before
+    # serving requests (best-effort; see reset_control_mux_to_idle).
+    reset_control_mux_to_idle(robot_service)
 
     ui_event_relay = UiEventRelay(ui_event_service)
     monitor: DeviceMonitor | None = None

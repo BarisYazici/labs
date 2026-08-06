@@ -21,13 +21,15 @@ if TYPE_CHECKING:
     from services.teleop import TeleopService
     from state_machine.recording import RecordingStateMachine
 
-MUX_NODE = "/fr3/control_source_mux"
 MODE_TO_SOURCE: dict[ControlMode, str] = {
     ControlMode.IDLE: "idle",
     ControlMode.TELEOP: "vr",
     ControlMode.INFERENCE: "policy",
 }
 SOURCE_TO_MODE = {source: mode for mode, source in MODE_TO_SOURCE.items()}
+# Reported when a multi-arm deployment's muxes disagree. Deliberately absent from
+# SOURCE_TO_MODE so ControlModeService.status() fails closed (available=False).
+MIXED_SOURCE: str = "mixed"
 T = TypeVar("T")
 
 # The mux services are local DDS endpoints; healthy round-trips are milliseconds,
@@ -57,16 +59,24 @@ class MuxParameterClient(Protocol):
 class RosMuxParameterClient:
     """ROS implementation of the mux parameter interface."""
 
-    def __init__(self, robot_service: FrankaRobotService) -> None:
-        """Create parameter clients on the robot service's persistent ROS node."""
+    def __init__(self, robot_service: FrankaRobotService, mux_node: str) -> None:
+        """Create parameter clients on the robot service's persistent ROS node.
+
+        ``mux_node`` is the arm's fully-qualified mux node name, supplied by the
+        platform registry (e.g. ``/fr3/control_source_mux``) — never hardcoded, so
+        a left/right deployment reaches each arm's own mux.
+        """
         if robot_service.node is None:
-            raise RuntimeError("ROS2 node unavailable; cannot connect to control source mux")
+            raise RuntimeError(
+                f"ROS2 node unavailable; cannot connect to control source mux {mux_node}"
+            )
         self._node = robot_service.node
+        self._mux_node = mux_node
         self._get_client: rclpy.client.Client = self._node.create_client(
-            GetParameters, f"{MUX_NODE}/get_parameters"
+            GetParameters, f"{mux_node}/get_parameters"
         )
         self._set_client: rclpy.client.Client = self._node.create_client(
-            SetParametersAtomically, f"{MUX_NODE}/set_parameters_atomically"
+            SetParametersAtomically, f"{mux_node}/set_parameters_atomically"
         )
         # Serialize all mux I/O: the background status refresher (reads) and mode
         # transitions (writes + read-back) run on different threads, and rclpy
@@ -97,10 +107,12 @@ class RosMuxParameterClient:
         with self._io_lock:
             response = cast(Any, self._call(self._get_client, request))
         if len(response.values) != 1:
-            raise RuntimeError("Control source mux returned no active_source parameter")
+            raise RuntimeError(
+                f"Control source mux {self._mux_node} returned no active_source parameter"
+            )
         value = response.values[0]
         if value.type != ParameterType.PARAMETER_STRING:
-            raise RuntimeError("Control source mux active_source is not a string")
+            raise RuntimeError(f"Control source mux {self._mux_node} active_source is not a string")
         return str(value.string_value)
 
     def set_active_source(self, source: str) -> None:
@@ -116,7 +128,43 @@ class RosMuxParameterClient:
             response = cast(Any, self._call(self._set_client, request))
         if not response.result.successful:
             reason = response.result.reason or "mux rejected active_source"
-            raise RuntimeError(f"Failed to select mux source {source!r}: {reason}")
+            raise RuntimeError(
+                f"Failed to select mux source {source!r} on {self._mux_node}: {reason}"
+            )
+
+
+class MultiMuxParameterClient:
+    """Treat every arm's mux as one logical control source.
+
+    A one-entry mapping is byte-equivalent to talking to that mux directly,
+    which is what keeps fr3_droid unchanged.
+    """
+
+    def __init__(self, clients: dict[str, MuxParameterClient]) -> None:
+        """Store the per-arm clients in registry (declaration) order."""
+        if not clients:
+            raise RuntimeError("MultiMuxParameterClient requires at least one arm mux client")
+        self._clients = clients
+
+    def get_active_source(self) -> str:
+        """Return the source every arm agrees on, or ``MIXED_SOURCE``."""
+        sources = {name: client.get_active_source() for name, client in self._clients.items()}
+        distinct = set(sources.values())
+        if len(distinct) == 1:
+            return distinct.pop()
+        logger.warning("Arm muxes disagree on active_source: {}", sources)
+        return MIXED_SOURCE
+
+    def set_active_source(self, source: str) -> None:
+        """Set ``source`` on every arm's mux; raise naming every arm that refused."""
+        failures: list[str] = []
+        for name, client in self._clients.items():
+            try:
+                client.set_active_source(source)
+            except Exception as exc:
+                failures.append(f"{name}: {exc}")
+        if failures:
+            raise RuntimeError(f"Failed to select mux source {source!r} on {'; '.join(failures)}")
 
 
 class ControlModeService:
