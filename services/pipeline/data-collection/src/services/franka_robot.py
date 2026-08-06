@@ -275,7 +275,7 @@ class FrankaRobotService(BaseRobotService):
             self._policy_param_clients[service_name] = client
         return client
 
-    def trigger_policy_inference(self, action: str, namespace: str = "fr3") -> None:
+    def trigger_policy_inference(self, action: str, namespace: str) -> None:
         """Trigger the franka_policy node start/stop via a ROS2 Trigger service call.
 
         Mirrors :meth:`trigger_controller_coordinator`: it waits for the service,
@@ -283,7 +283,7 @@ class FrankaRobotService(BaseRobotService):
 
         Args:
             action: Either ``"start"`` or ``"stop"``.
-            namespace: The ROS2 namespace of the franka_policy node (default ``"fr3"``).
+            namespace: The ROS2 namespace of the franka_policy node.
 
         Raises:
             ValueError: If ``action`` is not ``"start"`` or ``"stop"``.
@@ -310,11 +310,14 @@ class FrankaRobotService(BaseRobotService):
         done_event.wait(timeout=timeout_s)
         self._check_trigger_results([(service_name, future)])
 
-    def is_policy_service_ready(self, namespace: str = "fr3") -> bool:
+    def is_policy_service_ready(self, namespace: str) -> bool:
         """Non-blocking check that the franka_policy start_policy service exists.
 
         Uses the cached client's graph query (no service call, no wait), so it is
         safe on the 200 ms status poll path.
+
+        Args:
+            namespace: The ROS2 namespace of the franka_policy node.
         """
         if self.node is None:
             return False
@@ -322,7 +325,7 @@ class FrankaRobotService(BaseRobotService):
         client = self._get_policy_trigger_client(f"{prefix}/franka_policy/start_policy")
         return bool(client.service_is_ready())
 
-    def set_policy_params(self, endpoint: str, task: str, namespace: str = "fr3") -> dict[str, bool]:
+    def set_policy_params(self, endpoint: str, task: str, namespace: str) -> dict[str, bool]:
         """Set the franka_policy node's ``endpoint`` and ``task`` ROS2 parameters.
 
         Mirrors :meth:`trigger_controller_coordinator` but uses the node's
@@ -334,7 +337,7 @@ class FrankaRobotService(BaseRobotService):
         Args:
             endpoint: Value for the ``endpoint`` parameter (target endpoint).
             task: Value for the ``task`` parameter (language instruction).
-            namespace: The ROS2 namespace of the franka_policy node (default ``"fr3"``).
+            namespace: The ROS2 namespace of the franka_policy node.
 
         Returns:
             A mapping of parameter name to whether it was set successfully.
@@ -418,7 +421,7 @@ class FrankaRobotService(BaseRobotService):
         resp = self._call_sync(clients[action], Trigger.Request())
         return bool(resp and resp.success)
 
-    def recover_robot(self, namespace: str = "fr3") -> dict[str, bool]:
+    def recover_robot(self, namespace: str) -> dict[str, bool]:
         """Recover the FR3 after a reflex / hardware deactivation.
 
         franka_ros2 deactivates the hardware component to ``unconfigured`` on a
@@ -429,6 +432,9 @@ class FrankaRobotService(BaseRobotService):
         step. NOTE: it cannot clear a Desk-side **user-stop** or a dropped **FCI**
         connection (``Poco::Net::NetException``); those need a Desk re-enable or a
         franka-robot restart and will show up as a failed step here.
+
+        Args:
+            namespace: The ROS2 namespace of the arm to recover.
 
         Returns a per-step status mapping.
         """
@@ -469,7 +475,7 @@ class FrankaRobotService(BaseRobotService):
         resp = self._call_sync(client, req)
         return bool(resp and resp.ok)
 
-    def engage_gravity_comp(self, namespace: str = "fr3") -> dict[str, object]:
+    def engage_gravity_comp(self, namespace: str) -> dict[str, object]:
         """Recover the arm, then put it in gravity-compensation (compliant) mode.
 
         Fast path: ask the controller coordinator to stop the operating controller
@@ -478,6 +484,9 @@ class FrankaRobotService(BaseRobotService):
         deactivated hardware/state interfaces), fall back to hardware recovery and
         retry READY. The normal UI button path must not block on controller_manager
         recovery while the coordinator can switch cleanly.
+
+        Args:
+            namespace: The ROS2 namespace of the arm to make compliant.
 
         Returns ``{"stop": bool, "recover": {...}, "gravity_comp": bool}``.
         """
