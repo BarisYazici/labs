@@ -1,0 +1,25 @@
+tasks:
+  - id: 0198a7c1-2e2b-7d64-a5f8-0b1c2d3e4f50
+    name: Mobile pick and place
+    description: Drive the base to the table, pick the red box with either arm, place it in the goal area.
+    version: v0.1
+    language_instructions:
+      - Drive to the table, pick up the red box and place it in the goal area
+    metadata:
+      difficulty: beginner
+      required_objects:
+        - red_box
+      success_criteria: box_placed_in_goal_area
+      estimated_duration_sec: 90
+  - id: 0198a7c1-2e2b-7d64-a5f8-0b1c2d3e4f51
+    name: Bimanual handover
+    description: Pick the object with the left arm and hand it to the right arm.
+    version: v0.1
+    language_instructions:
+      - Pick up the object with the left arm and hand it over to the right arm
+    metadata:
+      difficulty: intermediate
+      required_objects:
+        - red_box
+      success_criteria: object_held_by_right_arm
+      estimated_duration_sec: 60

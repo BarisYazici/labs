@@ -1,0 +1,23 @@
+# fr3_mobile_duo runs alongside a possibly-present fr3_droid stack on host
+# networking, so every port is shifted: data-collection 3011, data-recorder 3012,
+# UI 4001, postgres 5434. (episode-viz is not deployed on this rig.)
+data_collection:
+  url: "0.0.0.0:3011"
+  database_url: "postgresql+psycopg2://postgres:postgres@localhost:5434/labs"
+  restart_containers:
+    - data-collection-mobile
+    - data-recorder-mobile
+    - franka-robot-mobile
+    - robotiq-gripper-left
+    - robotiq-gripper-right
+    - franka-spine
+  restart_excluded_containers:
+    - postgres-mobile
+    - migrate-mobile
+    - data-collection-ui-mobile
+
+data_recorder:
+  url: "http://localhost:3012"
+
+# NO `inference:` section: this stack has no franka-policy container. The platform
+# registry (embodiment.platform.inference: false) is what hides the INFERENCE tab.

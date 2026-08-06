@@ -1,0 +1,94 @@
+metadata:
+  station_id: fr3_mobile_duo
+
+# TMR base + spine lift + two FR3v2 arms with Robotiq grippers. NO CAMERAS on this
+# rig yet: observer_devices declares only ROBOT_OBSERVER topic groups, so COLLECT
+# runs camera-less (see docs/superpowers/plans/2026-08-06-mobile-duo-operator-ui.md).
+embodiment:
+  teleop_robots:
+    - id: left_arm
+      type: TELEOP_ROBOT
+      config:
+        namespace: left
+        ros_message_type: geometry_msgs/PoseStamped
+        leader_topic: /left/leader/vr/cartesian_pose
+        leader_device: franka_vr
+        monitor_topic: /left/source/vr/joint_states
+        # The mux owns the follower hardware command; keep metadata, skip the bridge.
+        # /left/follower/vr/joint_states is the mux's arm_output_topic
+        # (config_control_source_mux_left.yml:18) and the joint follower
+        # controller's target — there is NO /left/follower/vr/cartesian_pose on
+        # this stack, so the bridge would publish into a topic nobody consumes
+        # and race the mux. ros_message_type describes the leader stream only.
+        follower_topic: /left/follower/vr/joint_states
+        follower_device: franka_fr3
+        bridge_enabled: false
+
+    - id: left_gripper
+      type: TELEOP_ROBOT
+      config:
+        namespace: left
+        ros_message_type: std_msgs/Float32
+        leader_topic: /left/leader/gripper/gripper_client/target_gripper_width_percent
+        leader_device: franka_vr
+        monitor_topic: /left/follower/gripper/gripper_client/target_gripper_width_percent
+        follower_topic: /left/follower/gripper/gripper_client/target_gripper_width_percent
+        follower_device: robotiq_2f_85
+        # The mux owns the follower hardware command; keep metadata, skip the bridge.
+        bridge_enabled: false
+
+    - id: right_arm
+      type: TELEOP_ROBOT
+      config:
+        namespace: right
+        ros_message_type: geometry_msgs/PoseStamped
+        leader_topic: /right/leader/vr/cartesian_pose
+        leader_device: franka_vr
+        monitor_topic: /right/source/vr/joint_states
+        # Same as left_arm: the mux publishes /right/follower/vr/joint_states
+        # (config_control_source_mux_right.yml:14); no cartesian_pose follower
+        # topic exists on this stack, so the bridge stays off.
+        follower_topic: /right/follower/vr/joint_states
+        follower_device: franka_fr3
+        bridge_enabled: false
+
+    - id: right_gripper
+      type: TELEOP_ROBOT
+      config:
+        namespace: right
+        ros_message_type: std_msgs/Float32
+        leader_topic: /right/leader/gripper/gripper_client/target_gripper_width_percent
+        leader_device: franka_vr
+        monitor_topic: /right/follower/gripper/gripper_client/target_gripper_width_percent
+        follower_topic: /right/follower/gripper/gripper_client/target_gripper_width_percent
+        follower_device: robotiq_2f_85
+        bridge_enabled: false
+
+  # Non-arm units. Arms are NEVER declared here — they come from teleop_robots.
+  platform:
+    spine: true
+    base: true
+    # No franka-policy container and no config_policy.yml in this stack.
+    inference: false
+
+  observer_devices:
+    - id: left_robot
+      type: ROBOT_OBSERVER
+      config:
+        topics:
+          - /left_franka_robot_state_broadcaster/current_pose
+          - /left_franka_robot_state_broadcaster/measured_joint_states
+          - /left/follower/gripper/joint_states
+    - id: right_robot
+      type: ROBOT_OBSERVER
+      config:
+        topics:
+          - /right_franka_robot_state_broadcaster/current_pose
+          - /right_franka_robot_state_broadcaster/measured_joint_states
+          - /right/follower/gripper/joint_states
+    - id: mobile_base
+      type: ROBOT_OBSERVER
+      config:
+        topics:
+          - /swerve_drive_controller/odom
+          - /swerve_drive_controller/cmd_vel_out
