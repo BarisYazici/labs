@@ -33,7 +33,16 @@ export type PlatformStatus = {
   inference_enabled: boolean
 }
 
-export const EMPTY_PLATFORM: PlatformStatus = { arms: {}, spine: null, base: null, inference_enabled: true }
+/**
+ * The platform state to show when the backend has not answered (yet).
+ *
+ * `inference_enabled: false` is a fail-closed default, not a neutral one: this value is
+ * used whenever `/api/v1/platform` fails or has not returned, and defaulting it to `true`
+ * makes an INFERENCE nav item flicker into the header on `fr3_mobile_duo` — a rig whose
+ * backend does not even mount `/api/v1/inference/*`, so the tab leads to a dead page.
+ * The nav item appearing one poll late on `fr3_droid` is the cheaper of the two errors.
+ */
+export const EMPTY_PLATFORM: PlatformStatus = { arms: {}, spine: null, base: null, inference_enabled: false }
 
 export async function fetchPlatform(baseUrl: URL): Promise<PlatformStatus> {
   const response = await fetch(new URL('/api/v1/platform', baseUrl), { signal: AbortSignal.timeout(5_000) })

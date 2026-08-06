@@ -69,7 +69,12 @@ function baseChip(base: BaseStatus): HealthChip {
     value: base.alive ? 'Alive' : 'Stale',
     tone: base.alive ? 'positive' : 'negative',
     title: base.error ?? '',
-    ok: base.error === null,
+    // The base has no service to fail, so `error` stays null even when the drive
+    // controller has gone quiet — aliveness (a recent cmd_vel_out/odom sample) is
+    // the only real reachability signal it has. A green dot over a "Stale" chip
+    // would read as "the base is fine", which is exactly the wrong thing to say
+    // about a base that stopped publishing.
+    ok: base.error === null && base.alive,
   }
 }
 
@@ -125,10 +130,14 @@ export function armCardModel(arm: ArmStatus): {
     source: arm.mux_source,
     tone: armTone(arm),
     error: arm.error,
-    // Engage truth table: IDLE/READY/SYNCING all make real progress (READY/SYNCING resume a
-    // stalled sequence); FOLLOWING is excluded because engaging an already-following arm is a
-    // no-op the button would just confuse the operator with; UNKNOWN is refused by the backend.
-    canEngage: arm.coordinator_state === 'IDLE' || arm.coordinator_state === 'READY' || arm.coordinator_state === 'SYNCING',
+    // Engage truth table, stated as what engaging can't achieve rather than as a state
+    // allowlist: UNKNOWN is refused by the backend, and a FOLLOWING arm that already has
+    // the VR source selected is the one genuine no-op. Every other combination makes real
+    // progress — including FOLLOWING with mux_source idle, which is exactly the state a
+    // backend restart leaves behind (the startup reset forces every mux to idle while the
+    // coordinators keep following). The backend handles it: the engage sequence appends
+    // only the select_vr step it still needs.
+    canEngage: arm.coordinator_state !== 'UNKNOWN' && !(arm.coordinator_state === 'FOLLOWING' && arm.mux_source === 'vr'),
     // stop_arm has NO state precondition on the backend (transition_to_idle is a no-op when
     // already IDLE), so Stop must stay available in every state, including UNKNOWN — that is
     // exactly when the operator most needs the control.
@@ -184,11 +193,16 @@ export function baseCardModel(base: BaseStatus): { alive: boolean; ageLabel: str
  * 2xx `UnitActionResponse` whose multi-step sequence failed partway (`status:
  * 'error'`, with `message` naming the failing step).
  */
-export type ActionResult = { status?: string; message?: string; error?: { detail?: string } }
+export type ActionResult = { status?: string; message?: string; error?: string | { detail?: string } }
 
 /** The user-facing error string for one action's response body, or null on success/in-flight. */
 export function actionErrorMessage(result: ActionResult | null | undefined): string | null {
   if (!result) return null
+  // `error` as a bare string is the older hand-rolled form still used by
+  // /api/follower-reset, which composes its own operator-facing sentences rather than
+  // relaying a backend detail. Both shapes reach the same shared TeleoperationActions
+  // fetcher, so both have to be understood here or one of them gets swallowed.
+  if (typeof result.error === 'string') return result.error || null
   if (result.error?.detail) return result.error.detail
   if (result.status === 'error') return result.message ?? 'Request failed'
   return null

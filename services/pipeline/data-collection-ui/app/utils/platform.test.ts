@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import type { PlatformStatus } from '@/api/data-collection/platform'
+import { EMPTY_PLATFORM, type PlatformStatus } from '@/api/data-collection/platform'
 
 import {
   actionErrorMessage,
@@ -176,6 +176,21 @@ describe('actionErrorMessage', () => {
     expect(actionErrorMessage(httpError)).toBe('Unknown arm left2')
   })
 
+  it('reads a bare string error, the hand-rolled form /api/follower-reset still returns', () => {
+    // Both shapes reach the same shared TeleoperationActions fetcher (useErrorFeedback),
+    // so understanding only one of them means silently swallowing the other.
+    expect(actionErrorMessage({ error: 'Engaging the arm timed out, teleoperation restarted' })).toBe(
+      'Engaging the arm timed out, teleoperation restarted',
+    )
+    expect(actionErrorMessage({ error: '' })).toBeNull()
+  })
+
+  it('reads the detail /api/teleop now relays instead of dropping FastAPI 500s on the floor', () => {
+    expect(actionErrorMessage({ error: { detail: 'Failed to start teleoperation: get_ready failed' } })).toBe(
+      'Failed to start teleoperation: get_ready failed',
+    )
+  })
+
   it('is null while the request is still in flight (fetcher.data undefined) or absent', () => {
     expect(actionErrorMessage(undefined)).toBeNull()
     expect(actionErrorMessage(null)).toBeNull()
@@ -188,13 +203,31 @@ describe('card models', () => {
     expect(armCardModel(MOBILE.arms.left).canStop).toBe(true)
   })
 
-  it('gates engage on the full coordinator_state truth table', () => {
+  it('gates engage on the full (coordinator_state, mux_source) truth table', () => {
+    // MOBILE.arms.right has mux_source 'idle'.
     const withState = (coordinator_state: string) => armCardModel({ ...MOBILE.arms.right, coordinator_state })
     expect(withState('IDLE').canEngage).toBe(true)
     expect(withState('READY').canEngage).toBe(true)
     expect(withState('SYNCING').canEngage).toBe(true)
-    expect(withState('FOLLOWING').canEngage).toBe(false)
+    // UNKNOWN is refused by the backend (it will not run the sequence blind).
     expect(withState('UNKNOWN').canEngage).toBe(false)
+  })
+
+  it('re-enables engage for a FOLLOWING arm whose mux is idle — the post-backend-restart state', () => {
+    // The startup reset forces every arm's mux to idle while the coordinators keep
+    // following, so after a backend restart both arms sit FOLLOWING+idle: still holding
+    // the hardware, but taking no VR target. Engage is exactly the recovery, and the
+    // backend handles it by appending only the select_vr step (services/platform.py's
+    // engage_arm). Disabling the button here stranded the operator.
+    const followingIdle = { ...MOBILE.arms.left, coordinator_state: 'FOLLOWING', mux_source: 'idle' }
+    expect(armCardModel(followingIdle).canEngage).toBe(true)
+  })
+
+  it('keeps engage disabled only for the one genuine no-op: FOLLOWING with the VR source already selected', () => {
+    const followingVr = { ...MOBILE.arms.left, coordinator_state: 'FOLLOWING', mux_source: 'vr' }
+    expect(armCardModel(followingVr).canEngage).toBe(false)
+    // A FOLLOWING arm on the policy source is not that no-op — engaging switches it to VR.
+    expect(armCardModel({ ...followingVr, mux_source: 'policy' }).canEngage).toBe(true)
   })
 
   it('keeps stop available in every coordinator_state, including UNKNOWN, since stop_arm has no state precondition', () => {
@@ -258,6 +291,26 @@ describe('availability dot', () => {
       arms: { ...MOBILE.arms, right: { ...MOBILE.arms.right, error: 'controller_coordinator/state: no data (timeout)' } },
     }
     expect(healthChips(broken)[1].ok).toBe(false)
+  })
+
+  it('folds base aliveness into the base dot, since a silent base reports no error', () => {
+    // The base has no service to fail, so `error` stays null even when the drive
+    // controller has gone quiet — a green dot over a "Stale" chip would read as
+    // "the base is fine", which is the opposite of what a stale base means.
+    const baseChipOf = (platform: PlatformStatus) => healthChips(platform).find((chip) => chip.id === 'base')!
+    expect(baseChipOf(MOBILE).ok).toBe(true)
+    expect(baseChipOf({ ...MOBILE, base: { ...MOBILE.base!, alive: false } }).ok).toBe(false)
+    // An explicit error still wins, alive or not.
+    expect(baseChipOf({ ...MOBILE, base: { ...MOBILE.base!, error: 'odom subscription failed' } }).ok).toBe(false)
+  })
+})
+
+describe('EMPTY_PLATFORM', () => {
+  it('fails closed on inference so a transient platform failure cannot show the INFERENCE nav', () => {
+    // fr3_mobile_duo does not mount /api/v1/inference/* at all, so a nav item flickering
+    // in while the platform fetch is failing leads straight to a dead page.
+    expect(EMPTY_PLATFORM.inference_enabled).toBe(false)
+    expect(showInferenceNav(EMPTY_PLATFORM)).toBe(false)
   })
 })
 

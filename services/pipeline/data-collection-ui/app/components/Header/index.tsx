@@ -1,8 +1,7 @@
 import clsx from 'clsx'
-import { NavLink, type NavLinkProps, useRouteLoaderData } from 'react-router'
+import { NavLink, type NavLinkProps } from 'react-router'
 
-import { EMPTY_PLATFORM, type PlatformStatus } from '@/api/data-collection/platform'
-import usePlatform from '@/api/polling/usePlatform'
+import usePlatformContext from '@/api/polling/PlatformProvider'
 import { chipClassName, healthChips, showInferenceNav } from '@/utils/platform'
 
 import FrankaLogo from './running_girl.svg?react'
@@ -28,8 +27,7 @@ export function FrankaLink({ children, ...props }: FrankaLinkProps) {
 }
 
 export default function Header() {
-  const rootData = useRouteLoaderData<{ platform: PlatformStatus }>('root')
-  const platform = usePlatform(rootData?.platform ?? EMPTY_PLATFORM)
+  const platform = usePlatformContext()
   const chips = healthChips(platform)
 
   return (

@@ -11,6 +11,7 @@ import {
 } from 'react-router'
 
 import { EMPTY_PLATFORM, fetchPlatform, type PlatformStatus } from '@/api/data-collection/platform'
+import { PlatformProvider } from '@/api/polling/PlatformProvider'
 import usePollLoader from '@/api/polling/usePollLoader'
 import AnimatedRunningGirl from '@/components/AnimatedRunningGirl'
 import Container from '@/components/Container'
@@ -105,8 +106,13 @@ export function Layout({ children }: { children: React.ReactNode }) {
         <Links />
       </head>
       <body className='flex h-screen flex-col items-start justify-start overflow-hidden'>
-        <Header />
-        <ToastProvider>{children}</ToastProvider>
+        {/* One /api/platform poller for the whole tab: Header and the COLLECT route's
+            Platform panel are both consumers, and running a poller each doubled the
+            request rate on COLLECT for one piece of state (see PlatformProvider). */}
+        <PlatformProvider>
+          <Header />
+          <ToastProvider>{children}</ToastProvider>
+        </PlatformProvider>
         <ScrollRestoration />
         <Scripts />
       </body>
