@@ -19,6 +19,7 @@ def _make_processor() -> DataProcessor:
         av1_threads=0,
         av1_nice=19,
         av1_cpu_affinity=None,
+        require_cameras=True,
     )
     return processor
 

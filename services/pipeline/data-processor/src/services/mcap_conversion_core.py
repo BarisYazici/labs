@@ -85,6 +85,7 @@ def convert_mcap(  # noqa: C901, PLR0913
     *,
     camera_topics: list[str] | None = None,
     episode_context: dict[str, Any] | None = None,
+    allow_no_cameras: bool = False,
 ) -> MCAPConversionResult:
     """Run the shared stage-1 conversion against already-constructed service instances.
 
@@ -106,13 +107,17 @@ def convert_mcap(  # noqa: C901, PLR0913
         camera_topics: Optional whitelist restricting which discovered topics are
             converted. ``None`` converts every discovered topic.
         episode_context: Optional episode/task provenance metadata to embed.
+        allow_no_cameras: When True, a MCAP with no camera topics of either kind converts
+            as a valid, completable camera-less episode instead of raising. Set for
+            deployments with no cameras (e.g. fr3_mobile_duo).
 
     Returns:
         MCAPConversionResult with the converted video data and bookkeeping needed by
         callers to build their own metadata/return types.
 
     Raises:
-        ValueError: No camera topics of either kind were found in the MCAP.
+        ValueError: No camera topics of either kind were found in the MCAP and
+            ``allow_no_cameras`` is False.
     """
     original_metadata: dict[str, Any] = mcap_reader.read_original_metadata()
 
@@ -133,12 +138,16 @@ def convert_mcap(  # noqa: C901, PLR0913
     if discovered_image_topics:
         logger.info("Discovered raw Image camera topics from MCAP: {}", discovered_image_topics)
     if not ffmpeg_topics and not discovered_image_topics:
-        # Zero camera topics of either kind means a silent-camera bag: fail loudly so
-        # the caller can mark the episode ERROR (and, for the service, retain the raw copy).
-        raise ValueError(
-            f"No camera topics discovered in MCAP {input_mcap} "
-            "(neither FFMPEGPacket nor sensor_msgs/Image topics found)"
-        )
+        if not allow_no_cameras:
+            # Zero camera topics of either kind means a silent-camera bag: fail loudly so
+            # the caller can mark the episode ERROR (and, for the service, retain the raw copy).
+            raise ValueError(
+                f"No camera topics discovered in MCAP {input_mcap} "
+                "(neither FFMPEGPacket nor sensor_msgs/Image topics found)"
+            )
+        # Camera-less rig (e.g. fr3_mobile_duo): an episode with no video streams is a
+        # valid, completable episode whose exported dataset has no observation.image* keys.
+        logger.info("No camera topics in {}; converting a camera-less episode", input_mcap)
 
     # Read raw Image frames (excluding ffmpeg topics, which are repackaged separately
     # and must not be preserved verbatim in the processed MCAP).

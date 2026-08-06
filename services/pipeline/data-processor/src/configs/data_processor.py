@@ -33,6 +33,9 @@ class DataProcessorConfig(BaseModel):
     # If True, delete raw (original) episode data after conversion succeeds.
     delete_raw_episode: bool = True
 
+    #: Fail loudly when a bag contains no camera topics. Set false on camera-less rigs.
+    require_cameras: bool = True
+
     @classmethod
     def from_yaml(cls, file_path: Path = _CONFIG_FILE) -> "DataProcessorConfig":
         """Load DataProcessorConfig from the data_processor section of a YAML file.

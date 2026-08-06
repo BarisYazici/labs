@@ -271,6 +271,7 @@ class DataProcessor:
                 input_mcap,
                 {"codec_settings": av1_settings},
                 episode_context=episode_context,
+                allow_no_cameras=not self.config.require_cameras,
             )
 
         except Exception as e:
