@@ -60,6 +60,23 @@ SPINE_POLL_SERVICE_TIMEOUT_S = MUX_SERVICE_TIMEOUT_S
 SPINE_POLL_RESPONSE_TIMEOUT_S = MUX_RESPONSE_TIMEOUT_S
 
 
+def _drop_pending_request(client: rclpy.client.Client, future: object) -> None:
+    """Evict an abandoned service call from the client's pending-request map.
+
+    ``rclpy`` files every ``call_async`` future in ``Client._pending_requests`` keyed by
+    sequence number and only evicts it when the response is taken. A call that times out
+    is therefore retained forever: on a spine or mux that has stopped answering, the
+    status poll leaks one future (plus its request message) per tick for the lifetime of
+    the process. Called from a ``finally`` and guarded on ``future.done()`` so a normal
+    completed call is left alone; failure to evict is never worth failing the call over.
+    """
+    try:
+        if not future.done():  # type: ignore[attr-defined]
+            client.remove_pending_request(future)
+    except Exception as e:  # pragma: no cover - defensive; rclpy version drift
+        logger.debug(f"Could not drop pending request on {client.srv_name}: {e}")
+
+
 def _call(
     client: rclpy.client.Client,
     request: object,
@@ -72,10 +89,13 @@ def _call(
     completed = threading.Event()
     future = client.call_async(request)
     future.add_done_callback(lambda _future: completed.set())
-    completed.wait(timeout=response_timeout_s)
-    if not future.done():
-        raise RuntimeError(f"Service timed out: {client.srv_name}")
-    return future.result()
+    try:
+        completed.wait(timeout=response_timeout_s)
+        if not future.done():
+            raise RuntimeError(f"Service timed out: {client.srv_name}")
+        return future.result()
+    finally:
+        _drop_pending_request(client, future)
 
 
 class RosArmClient:
@@ -126,10 +146,13 @@ class RosArmClient:
             completed = threading.Event()
             future = client.call_async(Trigger.Request())
             future.add_done_callback(lambda _future: completed.set())
-            completed.wait(timeout=ARM_RESPONSE_TIMEOUT_S)
-            if not future.done():
-                raise RuntimeError(f"{action}: timed out")
-            result = future.result()
+            try:
+                completed.wait(timeout=ARM_RESPONSE_TIMEOUT_S)
+                if not future.done():
+                    raise RuntimeError(f"{action}: timed out")
+                result = future.result()
+            finally:
+                _drop_pending_request(client, future)
         if not result.success:
             raise RuntimeError(f"{action}: {result.message}")
 

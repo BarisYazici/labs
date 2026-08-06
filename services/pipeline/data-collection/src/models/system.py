@@ -22,6 +22,10 @@ class SystemGetResponse(BaseModel):
     control_mode: ControlMode
     control_mode_available: bool
     control_mode_message: str | None = None
+    #: Why the workflow last stopped on its own (a controller coordinator dropping takes
+    #: the whole workflow down with it). ``None`` when it did not, or once the operator
+    #: has engaged again. See ``FrankaWorkflowStateMachine.last_stop_reason``.
+    workflow_stop_reason: str | None = None
     system_status: str
     station_id: str
     active_episode: ActiveEpisode | None = None

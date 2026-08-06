@@ -25,8 +25,9 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from services import platform_ros
 from services.platform_registry import BASE_ODOM_TOPIC, ArmUnit, PlatformRegistry
-from services.platform_ros import RosArmClient, RosBaseClient, build_platform_service
+from services.platform_ros import RosArmClient, RosBaseClient, _call, build_platform_service
 
 
 def make_unit(name: str = "left") -> ArmUnit:
@@ -151,3 +152,54 @@ def test_build_platform_service_degrades_gracefully_when_franka_spine_msgs_missi
     assert status.spine.ros_reachable is False
     assert status.spine.error is not None
     assert "franka_spine_msgs not installed" in status.spine.error
+
+
+def _timing_out_client() -> MagicMock:
+    """A service client whose call_async future never completes."""
+    client = MagicMock()
+    client.srv_name = "/left/controller_coordinator/stop"
+    client.wait_for_service.return_value = True
+    future = MagicMock()
+    future.done.return_value = False
+    client.call_async.return_value = future
+    return client
+
+
+def test_call_evicts_the_pending_request_when_the_service_times_out() -> None:
+    """rclpy files every call_async future in the client's pending-request map and only
+    evicts it when the response is taken. A spine/mux that stops answering is polled on
+    every GET /api/v1/platform, so without this eviction each tick leaks one future for
+    the lifetime of the process."""
+    client = _timing_out_client()
+
+    with pytest.raises(RuntimeError, match="Service timed out"):
+        _call(client, MagicMock(), service_timeout_s=0.01, response_timeout_s=0.01)
+
+    client.remove_pending_request.assert_called_once_with(client.call_async.return_value)
+
+
+def test_call_does_not_evict_a_request_that_completed() -> None:
+    """A completed call is already evicted by rclpy when its response is taken; calling
+    remove_pending_request again would be at best pointless bookkeeping."""
+    client = _timing_out_client()
+    client.call_async.return_value.done.return_value = True
+
+    _call(client, MagicMock(), service_timeout_s=0.01, response_timeout_s=0.01)
+
+    client.remove_pending_request.assert_not_called()
+
+
+def test_arm_trigger_evicts_the_pending_request_when_the_coordinator_times_out(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Same leak on the arm-action path: a coordinator that stops answering is triggered
+    by every Engage/Stop press."""
+    monkeypatch.setattr(platform_ros, "ARM_RESPONSE_TIMEOUT_S", 0.01)
+    client = RosArmClient(make_node(), make_unit())
+    stop = _timing_out_client()
+    client._triggers["stop"] = stop
+
+    with pytest.raises(RuntimeError, match="stop: timed out"):
+        client.trigger("stop")
+
+    stop.remove_pending_request.assert_called_once_with(stop.call_async.return_value)

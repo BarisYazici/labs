@@ -71,6 +71,7 @@ class SystemService:
             control_mode=control_mode.mode,
             control_mode_available=control_mode.available,
             control_mode_message=control_mode.message,
+            workflow_stop_reason=self.workflow_sm.last_stop_reason,
             system_status="HEALTHY",
             station_id=self.station_config.metadata.station_id,
             active_episode=active_episode,
