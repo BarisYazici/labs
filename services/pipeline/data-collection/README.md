@@ -50,6 +50,19 @@ derives one `ArmUnit` per distinct namespace among `teleop_robots` entries whose
 (`coordinator_namespace`, `mux_node`, `state_topic`, `mux_status_topic`) by naming
 convention from the namespace alone — there is no separate per-arm config block.
 
+Two surfaces are **not** derivable that way, because they are rig *layout* rather than
+convention, and they come from `embodiment.platform` as name templates in which `{arm}`
+expands to each arm's namespace:
+
+| Key | Default | Why a rig overrides it |
+|---|---|---|
+| `controller_manager_namespace` | `/{arm}/controller_manager` | `fr3_droid` runs franka_ros2's stock per-arm controller_manager. `fr3_mobile_duo` runs **one** root `/controller_manager` over a single combined URDF (see its `config_controller_coordinator.yml`). |
+| `robot_state_broadcaster` | `franka_robot_state_broadcaster` | A single controller_manager requires globally unique controller names, so `fr3_mobile_duo` sets `{arm}_franka_robot_state_broadcaster` (matching `mobile_follower_controllers.yaml`). |
+
+The defaults reproduce the stock layout exactly, so `fr3_droid` declares neither. They
+are what `POST /api/v1/robot/{recover,gravity-comp}` addresses; deriving them from the
+namespace targeted nonexistent ROS names on a single-controller_manager rig.
+
 **A missing or empty `embodiment.teleop_robots` is a fatal configuration error**
 (`RegistryConfigError`), not an optional feature falling back to zero arms — every
 deployment has at least one arm, so an empty list means the config is broken, not that
@@ -63,6 +76,9 @@ embodiment:
     spine: true       # this deployment has a lift spine (franka-spine)
     base: true         # this deployment has a mobile base (TMR)
     inference: false   # this deployment has no franka-policy container
+    # Controller layout (see the table above); omit both on a stock franka_ros2 rig.
+    controller_manager_namespace: /controller_manager
+    robot_state_broadcaster: "{arm}_franka_robot_state_broadcaster"
 ```
 
 - `platform.spine` / `platform.base` (bool, default `false` when the whole `platform`
@@ -121,4 +137,28 @@ arm it is optional and resolves to that arm (so `fr3_droid`'s parameterless butt
 scripts keep working unmodified). Once more than one arm is declared, **`?arm=` becomes
 mandatory** — recovering an unnamed "the robot" on a multi-arm rig would silently
 address the wrong one, so an omitted `arm` on a multi-arm deployment 404s instead of
-guessing.
+guessing. `resolve_arm_namespace` returns the whole `ArmUnit`, and the handler passes the
+arm's `controller_manager_namespace` and `robot_state_broadcaster` (see the registry
+table above) into `FrankaRobotService` — recovery talks to the controller_manager
+directly, so it needs the rig's real names, not namespace-derived guesses.
+
+### Workflow stop reason
+
+One controller coordinator dropping out of `FOLLOWING` forces the **whole** workflow down
+with it (`FrankaWorkflowStateMachine._on_follower_state_changed`) — by design on a duo
+rig, where one arm losing its controller must not leave the other one following, but
+silent from the operator's side. `GET /api/v1/system/info` therefore carries
+`workflow_stop_reason`: the sentence naming the arm that dropped and where the workflow
+was forced to, set when the forced transition runs (and kept even if that transition
+itself fails) and cleared when the operator drives the workflow themselves. The COLLECT
+UI renders it as a persistent line by the teleop controls.
+
+### Building without `franka_spine_msgs`
+
+`data-collection.dockerfile` fetches `franka_spine_msgs` from GitHub, which needs network
+access at build time. `--build-arg WITH_SPINE_MSGS=0` skips that step for an offline or
+firewalled build; the default (`1`) is unchanged. The cost is exactly the spine:
+`RosSpineClient`'s lazy import fails, `build_platform_service` degrades to no spine client
+(`GET /api/v1/platform` reports the spine unreachable rather than crash-looping the
+service) and the spine actions 503. `fr3_droid` declares no spine, so it pays nothing;
+`fr3_mobile_duo` needs the default.

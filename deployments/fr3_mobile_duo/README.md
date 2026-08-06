@@ -448,7 +448,11 @@ observed motion. This is a **PENDING-HUMAN** item for Task 25 Stage 4.
     always includes every field. The prior checked-in `types.d.ts` was stale (built
     against an inference-focused backend); the regenerated one correctly has no
     `Inference*` schemas or `/api/v1/inference/*` paths, corroborating the negative
-    check below.
+    check below. **Superseded — do not repeat this command.** Regenerating from *this*
+    deployment's backend is what broke `npm run typecheck` for the whole shared UI
+    codebase: `fr3_droid`'s `app/routes/inference/*` needs those very paths. The
+    canonical regeneration runs against the `fr3_droid` config (the schema superset);
+    see "Regenerating API Types" in the data-collection-ui README.
   - **Engage all** — PASSED. Both arms reached `FOLLOWING` with `mux_source: vr`;
     `ros2 topic echo --once /left/controller_coordinator/state` independently
     confirmed `data: FOLLOWING`. A repeat `Engage All` returned `already_engaged` for
