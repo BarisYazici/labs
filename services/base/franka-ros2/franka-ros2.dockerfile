@@ -79,6 +79,21 @@ RUN mkdir -p /workspace/src && cd /workspace/src && \
 #   0002: RealtimeBuffer RT hardening -- drop the 500 us polling sleep in
 #         writeFromNonRT and use a priority-inheriting mutex (matters when
 #         is_async=true puts franka_hardware's read() on a SCHED_FIFO thread).
+#   0003: franka_robot_state_broadcaster's FrankaRobotState scopes
+#         measured_joint_state (and friends) to THIS component's own joints
+#         instead of every revolute joint in the URDF -- upstream is only
+#         correct for a single-hardware-component model (fr3_droid: exactly 7
+#         fr3_jointN, so the filter is a no-op there). On the combined
+#         fr3_mobile_duo URDF one controller_manager serves 15 revolute joints
+#         (7 left + 7 right + rocker_arm_joint), so joint_names.size() exceeded
+#         franka::RobotState::q's fixed 7 elements and the unfiltered
+#         std::copy_n() read 8 doubles past the end of q/dq/tau_J/q_d/... --
+#         each arm published the OTHER arm's joints as its own, with values
+#         that look plausible at the ready pose. Found live during the
+#         fr3_mobile_duo Phase-2 dual-arm gate (Task 20). The patch also throws
+#         if the filter matches nothing, so an arm_prefix/robot_type that
+#         disagrees with the URDF fails loudly instead of publishing empty
+#         joint arrays.
 # --check first so an upstream bump that invalidates a patch fails the build loudly.
 COPY patches/ /workspace/patches/
 RUN cd /workspace/src/franka_ros2 && \

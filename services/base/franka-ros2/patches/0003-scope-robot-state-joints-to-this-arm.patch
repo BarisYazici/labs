@@ -1,0 +1,47 @@
+diff --git a/franka_semantic_components/src/franka_robot_state.cpp b/franka_semantic_components/src/franka_robot_state.cpp
+--- a/franka_semantic_components/src/franka_robot_state.cpp
++++ b/franka_semantic_components/src/franka_robot_state.cpp
+@@ -131,12 +131,42 @@ auto FrankaRobotState::set_links_from_urdf() -> void {
+ }
+ 
+ auto FrankaRobotState::set_joints_from_urdf() -> void {
++  // labs: filter to THIS component's own revolute joints. Upstream iterates every
++  // revolute joint in the URDF unconditionally, which is correct for a
++  // single-hardware-component model (fr3_droid: exactly 7 fr3_jointN) but silently
++  // pulls in every OTHER arm's joints too when one controller_manager serves a
++  // combined multi-arm URDF (fr3_mobile_duo: 7 left + 7 right + rocker_arm_joint).
++  // joint_names.size() then exceeds franka::RobotState::q's fixed 7-element array,
++  // so get_values_as_message()'s std::copy_n(robot_state_ptr->q.cbegin(), n_joints,
++  // ...) below reads past the end of q/dq/tau_J/q_d/... -- undefined behaviour that
++  // publishes adjacent struct members as if they were joint 8..15 of this arm, i.e.
++  // each arm's robot_state silently claims to know the OTHER arm's joints.
++  //
++  // robot_name_ is already this component's own prefix: the broadcaster passes
++  // "<arm_prefix>_<robot_type>/robot_state" as `name` and the constructor above
++  // takes the part before the '/'. Every deployment names its joints
++  // "<robot_name_>_jointN" (fr3_droid: robot_type "fr3" + fr3_jointN;
++  // fr3_mobile_duo: arm_prefix "left"/"right" + robot_type "fr3v2" +
++  // left_fr3v2_jointN/right_fr3v2_jointN), so filter on that prefix. model_->joints_
++  // is a std::map, so the surviving names stay sorted joint1..joint7 -- the order
++  // franka::RobotState's arrays are indexed in.
++  const std::string joint_prefix = robot_name_ + "_joint";
+   auto& joints = model_->joints_;
+   for (const auto& [name, joint] : joints) {
+-    if (joint->type == urdf::Joint::REVOLUTE) {
++    if (joint->type == urdf::Joint::REVOLUTE && name.rfind(joint_prefix, 0) == 0) {
+       joint_names.push_back(name);
+     }
+   }
++  // Fail loudly rather than publish empty joint arrays: an empty result means the
++  // broadcaster's arm_prefix/robot_type does not match the URDF's joint naming, and
++  // every consumer of measured_joint_state (e.g. the control-source-mux HOLD stream)
++  // would otherwise degrade silently.
++  if (joint_names.empty()) {
++    throw std::runtime_error(
++        "FrankaRobotState: the URDF has no revolute joint named '" + joint_prefix +
++        "N'. Check the franka_robot_state_broadcaster arm_prefix/robot_type parameters "
++        "against the joint names in robot_description.");
++  }
+ }
+ 
+ auto FrankaRobotState::initialize_robot_state_msg(franka_msgs::msg::FrankaRobotState& message)
