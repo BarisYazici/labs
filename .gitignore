@@ -224,6 +224,7 @@ output/
 # Data folders
 data/*
 !data/.gitkeep
+data-mobile/
 
 # Deployments folders
 deployments/*

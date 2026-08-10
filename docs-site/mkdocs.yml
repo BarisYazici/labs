@@ -60,6 +60,7 @@ nav:
   - Connect the cameras: connect-cameras.md
   - Connect the VR headset: connect-vr-headset.md
   - Start teleoperation: start-teleop.md
+  - Run the mobile duo station: fr3-mobile-duo.md
   - Operator UI Guide: operator-ui.md
   - Review recorded episodes: review-recorded-episodes.md
   - Run policy inference: run-policy-inference.md
