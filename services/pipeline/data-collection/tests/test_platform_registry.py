@@ -88,6 +88,9 @@ def test_controller_layout_defaults_reproduce_the_stock_franka_ros2_names():
     arm = build_platform_registry(_station([_arm("fr3_arm", "fr3")])).arm("fr3")
     assert arm.controller_manager_namespace == "/fr3/controller_manager"
     assert arm.robot_state_broadcaster == "franka_robot_state_broadcaster"
+    # No hardware component is guessed: the fault-reset flow skips the
+    # re-activation step entirely rather than address a name nobody vouched for.
+    assert arm.hardware_component is None
 
 
 def test_controller_layout_defaults_hold_when_a_platform_block_exists_without_them():
@@ -97,6 +100,7 @@ def test_controller_layout_defaults_hold_when_a_platform_block_exists_without_th
     ).arm("fr3")
     assert arm.controller_manager_namespace == "/fr3/controller_manager"
     assert arm.robot_state_broadcaster == "franka_robot_state_broadcaster"
+    assert arm.hardware_component is None
 
 
 def test_single_controller_manager_layout_is_taken_from_station_config():
@@ -110,6 +114,7 @@ def test_single_controller_manager_layout_is_taken_from_station_config():
                 "inference": False,
                 "controller_manager_namespace": "/controller_manager",
                 "robot_state_broadcaster": "{arm}_franka_robot_state_broadcaster",
+                "hardware_component": "{arm}_FrankaHardwareInterface",
             },
         )
     )
@@ -117,6 +122,8 @@ def test_single_controller_manager_layout_is_taken_from_station_config():
     assert registry.arm("right").controller_manager_namespace == "/controller_manager"
     assert registry.arm("left").robot_state_broadcaster == "left_franka_robot_state_broadcaster"
     assert registry.arm("right").robot_state_broadcaster == "right_franka_robot_state_broadcaster"
+    assert registry.arm("left").hardware_component == "left_FrankaHardwareInterface"
+    assert registry.arm("right").hardware_component == "right_FrankaHardwareInterface"
     # The coordinator/mux surfaces are unaffected by the controller layout.
     assert registry.arm("left").coordinator_namespace == "/left/controller_coordinator"
 
@@ -129,6 +136,24 @@ def test_unsupported_placeholder_in_a_layout_template_fails_loudly():
                 platform={"robot_state_broadcaster": "{namespace}_franka_robot_state_broadcaster"},
             )
         )
+
+
+def test_unsupported_placeholder_in_the_hardware_component_template_fails_loudly():
+    with pytest.raises(RegistryConfigError, match="hardware_component"):
+        build_platform_registry(
+            _station(
+                [_arm("fr3_arm", "fr3")],
+                platform={"hardware_component": "{namespace}_FrankaHardwareInterface"},
+            )
+        )
+
+
+def test_an_unprefixed_hardware_component_name_needs_no_placeholder():
+    """A single-arm rig can name its component literally, {arm} is optional."""
+    registry = build_platform_registry(
+        _station([_arm("fr3_arm", "fr3")], platform={"hardware_component": "FrankaHardwareInterface"})
+    )
+    assert registry.arm("fr3").hardware_component == "FrankaHardwareInterface"
 
 
 def test_registry_is_hashable_and_frozen():

@@ -203,3 +203,105 @@ def test_arm_trigger_evicts_the_pending_request_when_the_coordinator_times_out(
         client.trigger("stop")
 
     stop.remove_pending_request.assert_called_once_with(stop.call_async.return_value)
+
+
+# -- hardware-component recovery (fault-reset path) ---------------------------
+
+
+def make_mobile_unit(name: str = "left") -> ArmUnit:
+    """fr3_mobile_duo's layout: one root CM, per-arm prefixed hardware component."""
+    return ArmUnit.from_namespace(
+        name,
+        controller_manager_namespace="/controller_manager",
+        robot_state_broadcaster="{arm}_franka_robot_state_broadcaster",
+        hardware_component="{arm}_FrankaHardwareInterface",
+    )
+
+
+def _component(name: str, label: str) -> MagicMock:
+    entry = MagicMock()
+    entry.name = name
+    entry.state.label = label
+    return entry
+
+
+def _responding_client(response: Any) -> MagicMock:
+    """A service client whose call_async resolves immediately with ``response``."""
+    client = MagicMock()
+    client.wait_for_service.return_value = True
+    future = MagicMock()
+    future.done.return_value = True
+    future.result.return_value = response
+    future.add_done_callback.side_effect = lambda cb: cb(future)
+    client.call_async.return_value = future
+    return client
+
+
+def test_hardware_clients_are_only_created_for_a_rig_that_declares_a_component() -> None:
+    """fr3_droid declares none: no controller_manager client is created at all, so the
+    fault-reset flow cannot accidentally address a guessed component name."""
+    droid = RosArmClient(make_node(), make_unit())
+    assert droid._list_hardware is None
+    assert droid._set_hardware_state is None
+    with pytest.raises(RuntimeError, match="declares no ros2_control hardware component"):
+        droid.hardware_component_state()
+    with pytest.raises(RuntimeError, match="declares no ros2_control hardware component"):
+        droid.activate_hardware_component()
+
+
+def test_hardware_clients_are_created_on_the_arm_s_controller_manager() -> None:
+    node = make_node()
+    RosArmClient(node, make_mobile_unit())
+    created = [call.args[1] for call in node.create_client.call_args_list]
+    assert "/controller_manager/list_hardware_components" in created
+    assert "/controller_manager/set_hardware_component_state" in created
+
+
+def test_hardware_component_state_picks_this_arm_s_component_out_of_the_list() -> None:
+    client = RosArmClient(make_node(), make_mobile_unit())
+    response = MagicMock()
+    response.component = [
+        _component("TmrHardware", "active"),
+        _component("right_FrankaHardwareInterface", "active"),
+        _component("left_FrankaHardwareInterface", "inactive"),
+    ]
+    client._list_hardware = _responding_client(response)
+
+    assert client.hardware_component_state() == "inactive"
+
+
+def test_hardware_component_state_fails_loudly_on_an_unknown_component_name() -> None:
+    """A misconfigured name must not read as 'inactive' and trigger a pointless
+    activation of nothing — it names the components the CM actually loaded."""
+    client = RosArmClient(make_node(), make_mobile_unit())
+    response = MagicMock()
+    response.component = [_component("TmrHardware", "active")]
+    client._list_hardware = _responding_client(response)
+
+    with pytest.raises(RuntimeError, match="knows no hardware component"):
+        client.hardware_component_state()
+
+
+def test_activate_hardware_component_requests_the_active_lifecycle_state() -> None:
+    client = RosArmClient(make_node(), make_mobile_unit())
+    response = MagicMock()
+    response.ok = True
+    set_client = _responding_client(response)
+    client._set_hardware_state = set_client
+
+    client.activate_hardware_component()
+
+    request = set_client.call_async.call_args.args[0]
+    assert request.name == "left_FrankaHardwareInterface"
+
+
+def test_activate_hardware_component_raises_when_the_controller_manager_refuses() -> None:
+    """No silent retry: a refused transition surfaces as the failing fault-reset step."""
+    client = RosArmClient(make_node(), make_mobile_unit())
+    response = MagicMock()
+    response.ok = False
+    response.state.label = "unconfigured"
+    client._set_hardware_state = _responding_client(response)
+
+    with pytest.raises(RuntimeError, match="refused"):
+        client.activate_hardware_component()

@@ -16,6 +16,7 @@ def make_registry(
     inference=False,
     controller_manager_namespace=None,
     robot_state_broadcaster=None,
+    hardware_component=None,
 ):
     teleop_robots = [
         {
@@ -40,6 +41,8 @@ def make_registry(
         platform["controller_manager_namespace"] = controller_manager_namespace
     if robot_state_broadcaster is not None:
         platform["robot_state_broadcaster"] = robot_state_broadcaster
+    if hardware_component is not None:
+        platform["hardware_component"] = hardware_component
     embodiment["platform"] = platform
     return build_platform_registry(
         StationConfig(metadata={"station_id": "t"}, embodiment=embodiment)
@@ -47,8 +50,20 @@ def make_registry(
 
 
 class FakeArm:
-    def __init__(self, state="IDLE", source="idle", status="active_source=idle state=idle", raises=None):
+    def __init__(  # noqa: PLR0913
+        self,
+        state="IDLE",
+        source="idle",
+        status="active_source=idle state=idle",
+        raises=None,
+        hardware_state="active",
+        hardware_activation="ok",
+    ):
         self.state, self.source, self.status_text, self.raises = state, source, status, raises
+        # hardware_activation: "ok" -> activating lands in active; "stuck" -> the call
+        # succeeds but the component stays where it was (ok=true, still not active);
+        # "refuse" -> the set_hardware_component_state call itself fails.
+        self.hardware_state, self.hardware_activation = hardware_state, hardware_activation
         self.calls: list[str] = []
 
     def coordinator_state(self):
@@ -85,6 +100,19 @@ class FakeArm:
 
     def mux_status(self):
         return self.status_text
+
+    def hardware_component_state(self):
+        self.calls.append("hw:state")
+        if self.raises == "hw_state":
+            raise RuntimeError("list_hardware_components: service unavailable (/controller_manager)")
+        return self.hardware_state
+
+    def activate_hardware_component(self):
+        self.calls.append("hw:activate")
+        if self.hardware_activation == "refuse":
+            raise RuntimeError("set_hardware_component_state refused 'left_FrankaHardwareInterface' -> active")
+        if self.hardware_activation == "ok":
+            self.hardware_state = "active"
 
 
 class FakeSpine:
@@ -411,6 +439,114 @@ def test_fault_reset_names_the_failing_step():
     assert result.status == "error"
     assert [step.step for step in result.steps] == ["stop", "get_ready"]
     assert result.steps[-1].ok is False
+
+
+def _mobile_registry():
+    """fr3_mobile_duo's layout: one root CM, per-arm prefixed hardware components."""
+    return make_registry(
+        controller_manager_namespace="/controller_manager",
+        robot_state_broadcaster="{arm}_franka_robot_state_broadcaster",
+        hardware_component="{arm}_FrankaHardwareInterface",
+    )
+
+
+def test_fault_reset_reactivates_a_deactivated_hardware_component_before_the_cycle():
+    # A libfranka reflex makes read() return ERROR, so the controller_manager
+    # deactivates the whole hardware component; until it is active again every
+    # controller switch below fails on "command interface ... is not available".
+    arm = FakeArm(state="FOLLOWING", hardware_state="inactive")
+    service = make_service(
+        arms={"left": arm, "right": FakeArm()}, registry=_mobile_registry()
+    )
+    result = service.fault_reset_arm("left")
+    assert result.status == "success"
+    assert [step.step for step in result.steps] == [
+        "activate_hardware", "stop", "get_ready", "wait_ready", "start_operating",
+        "wait_following", "select_vr",
+    ]
+    # Activated first, then confirmed active, and only then the coordinator cycle.
+    assert arm.calls == [
+        "hw:state", "hw:activate", "hw:state",
+        "stop", "get_ready", "wait:['READY']", "start_operating", "wait:['FOLLOWING']", "mux:vr",
+    ]
+    assert arm.hardware_state == "active"
+
+
+def test_fault_reset_does_not_touch_an_already_active_hardware_component():
+    arm = FakeArm(state="FOLLOWING", hardware_state="active")
+    service = make_service(
+        arms={"left": arm, "right": FakeArm()}, registry=_mobile_registry()
+    )
+    result = service.fault_reset_arm("left")
+    assert result.status == "success"
+    assert result.steps[0].step == "activate_hardware"
+    # Idempotent: the state is read, no set_hardware_component_state call is issued.
+    assert "hw:activate" not in arm.calls
+    assert arm.calls[0] == "hw:state"
+
+
+def test_fault_reset_surfaces_a_refused_hardware_activation_and_stops_there():
+    arm = FakeArm(state="FOLLOWING", hardware_state="inactive", hardware_activation="refuse")
+    service = make_service(
+        arms={"left": arm, "right": FakeArm()}, registry=_mobile_registry()
+    )
+    result = service.fault_reset_arm("left")
+    assert result.status == "error"
+    # Fails loudly at the named step; the coordinator cycle that could never have
+    # succeeded is never attempted (no silent retry loop).
+    assert [step.step for step in result.steps] == ["activate_hardware"]
+    assert result.steps[-1].ok is False
+    assert "left_FrankaHardwareInterface" in result.message
+    assert "command interface" in result.message
+    assert arm.calls == ["hw:state", "hw:activate"]
+
+
+def test_fault_reset_fails_when_the_component_stays_inactive_despite_a_successful_call():
+    # set_hardware_component_state can report ok while the component lands somewhere
+    # other than active; the command interfaces are still missing, so this must fail.
+    arm = FakeArm(state="FOLLOWING", hardware_state="unconfigured", hardware_activation="stuck")
+    service = make_service(
+        arms={"left": arm, "right": FakeArm()}, registry=_mobile_registry()
+    )
+    result = service.fault_reset_arm("left")
+    assert result.status == "error"
+    assert [step.step for step in result.steps] == ["activate_hardware"]
+    assert "still 'unconfigured'" in result.steps[-1].detail
+    assert arm.calls == ["hw:state", "hw:activate", "hw:state"]
+
+
+def test_fault_reset_surfaces_an_unreadable_hardware_component_state():
+    arm = FakeArm(state="FOLLOWING", hardware_state="inactive", raises="hw_state")
+    service = make_service(
+        arms={"left": arm, "right": FakeArm()}, registry=_mobile_registry()
+    )
+    result = service.fault_reset_arm("left")
+    assert result.status == "error"
+    assert [step.step for step in result.steps] == ["activate_hardware"]
+    assert "list_hardware_components" in result.steps[-1].detail
+
+
+def test_fault_reset_skips_the_hardware_step_when_no_component_is_declared():
+    """fr3_droid declares no platform.hardware_component -- behaviour unchanged."""
+    arm = FakeArm(state="FOLLOWING", hardware_state="inactive")
+    service = make_service(arms={"left": arm, "right": FakeArm()})
+    result = service.fault_reset_arm("left")
+    assert result.status == "success"
+    assert [step.step for step in result.steps] == [
+        "stop", "get_ready", "wait_ready", "start_operating", "wait_following", "select_vr",
+    ]
+    assert not any(call.startswith("hw:") for call in arm.calls)
+
+
+def test_engage_and_stop_never_touch_the_hardware_component():
+    # Only fault-reset owns hardware recovery: engage/stop stay the cheap, frequent
+    # operator paths and must not add controller_manager round-trips.
+    registry = _mobile_registry()
+    engaged = FakeArm(state="IDLE", hardware_state="inactive")
+    service = make_service(arms={"left": engaged, "right": FakeArm()}, registry=registry)
+    service.engage_arm("left")
+    service.stop_arm("left")
+    assert not any(call.startswith("hw:") for call in engaged.calls)
 
 
 def test_spine_switch_on_calls_the_service():

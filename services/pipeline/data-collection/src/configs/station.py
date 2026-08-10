@@ -176,10 +176,11 @@ class ObserverDevice(BaseModel):
 class PlatformConfig(BaseModel):
     """Non-arm platform units declared for this deployment.
 
-    Arms are never declared here — they are derived from ``teleop_robots``. The two
+    Arms are never declared here — they are derived from ``teleop_robots``. The
     name templates below are *layout* facts that apply to every declared arm, not arm
-    declarations: they say how this rig's controller_manager and state broadcasters are
-    named, with ``{arm}`` standing in for each arm's namespace.
+    declarations: they say how this rig's controller_manager, state broadcasters and
+    ros2_control hardware components are named, with ``{arm}`` standing in for each
+    arm's namespace.
 
     Absent block == no spine, no base, inference available, franka_ros2 stock
     controller layout (fr3_droid).
@@ -197,6 +198,14 @@ class PlatformConfig(BaseModel):
     #: namespace. A single controller_manager requires globally unique controller names,
     #: so fr3_mobile_duo sets ``{arm}_franka_robot_state_broadcaster``.
     robot_state_broadcaster: str = "franka_robot_state_broadcaster"
+    #: ``ros2_control`` hardware component name for each arm, ``{arm}`` = the arm's
+    #: namespace (fr3_mobile_duo: ``{arm}_FrankaHardwareInterface``, matching
+    #: franka_description's ``<ros2_control name="${arm_prefix}FrankaHardwareInterface">``).
+    #: Unset means "this deployment does not declare one", and the fault-reset flow's
+    #: hardware-component re-activation step is skipped entirely — a wrong component
+    #: name would turn every fault-reset into a hard failure, so this is opt-in per rig
+    #: rather than guessed from the namespace.
+    hardware_component: str | None = None
 
 
 class Embodiment(BaseModel):

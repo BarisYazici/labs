@@ -25,6 +25,11 @@ def test_mobile_station_config_parses_into_the_expected_registry():
     for name in ("left", "right"):
         assert registry.arm(name).controller_manager_namespace == "/controller_manager"
         assert registry.arm(name).robot_state_broadcaster == f"{name}_franka_robot_state_broadcaster"
+        # franka_description common/franka_arm.ros2_control.xacro:
+        # <ros2_control name="${arm_prefix}FrankaHardwareInterface"> with arm_prefix
+        # "left_"/"right_". This is the component a reflex deactivates, and the arm
+        # fault-reset re-activates it before touching the coordinator.
+        assert registry.arm(name).hardware_component == f"{name}_FrankaHardwareInterface"
     # The mux is the authoritative publisher of the arm hardware target, so every
     # entry keeps its bridge off and names the mux's real output topic.
     for robot in station.embodiment.teleop_robots:

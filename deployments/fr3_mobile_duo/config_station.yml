@@ -77,6 +77,14 @@ embodiment:
     # "{arm}" expands to each declared arm's namespace.
     controller_manager_namespace: /controller_manager
     robot_state_broadcaster: "{arm}_franka_robot_state_broadcaster"
+    # ros2_control hardware component per arm, from franka_description's
+    # common/franka_arm.ros2_control.xacro: <ros2_control
+    # name="${arm_prefix}FrankaHardwareInterface">, with arm_prefix = "left_"/"right_"
+    # in mobile_fr3_duo.urdf.xacro. A libfranka reflex deactivates exactly this
+    # component ("Deactivating following hardware components ... [
+    # left_FrankaHardwareInterface ]"), after which no controller can be activated
+    # until it is put back to active — which is what the arm fault-reset now does first.
+    hardware_component: "{arm}_FrankaHardwareInterface"
 
   observer_devices:
     - id: left_robot

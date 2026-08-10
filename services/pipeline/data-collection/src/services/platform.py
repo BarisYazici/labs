@@ -18,6 +18,17 @@ from services.platform_registry import PlatformRegistry, UnknownUnitError
 BASE_STALE_AFTER_S: float = 2.0
 ENGAGE_STATE_TIMEOUT_S: float = 20.0
 
+#: ``lifecycle_msgs/State`` label a ros2_control hardware component reports while it is
+#: running its read/write cycle and exporting its command interfaces.
+HARDWARE_ACTIVE_STATE: str = "active"
+
+HARDWARE_STUCK_HINT: str = (
+    "While the component is not active its command interfaces stay unavailable, so "
+    'every controller activation fails with "command interface ... is not available". '
+    "Check franka-robot's log: a Desk user-stop or a dropped FCI connection needs a "
+    "Desk re-enable / a franka-robot restart, not a fault-reset."
+)
+
 SPINE_SPLIT_BRAIN_HINT: str = (
     "The spine's ROS services can hang while its REST API still answers "
     "(observed 2026-08-06) — check https://<SPINE_IP>/spine/api/state before "
@@ -73,6 +84,14 @@ class ArmClient(Protocol):
 
     def mux_status(self) -> str | None:
         """Return the control-source mux's free-form status text, if any."""
+        ...
+
+    def hardware_component_state(self) -> str:
+        """Return the ``lifecycle_msgs/State`` label of this arm's hardware component."""
+        ...
+
+    def activate_hardware_component(self) -> None:
+        """Drive this arm's hardware component to ``active``, raising if refused."""
         ...
 
 
@@ -328,6 +347,20 @@ class PlatformService:
         back on ``vr``. Never short-circuits on state: a latched FAULT_HOLD is not
         visible in the coordinator state, so the cycle always runs.
 
+        ``activate_hardware`` runs *first*, before ``stop``, when the rig declares a
+        hardware component name. A libfranka reflex (``joint_velocity_violation``,
+        ``communication_constraints_violation``) makes ``FrankaHardwareInterface::read``
+        return ERROR, which makes the controller_manager deactivate the whole hardware
+        component and pause its async thread. Its command interfaces then stop being
+        exported, so *every* controller switch below fails ("command interface
+        'left_fr3v2_joint1/effort' is not available") no matter how often it is retried
+        — nothing in the coordinator path reactivates a hardware component. Re-activating
+        it is enough on its own: ``on_deactivate`` only drops libfranka's *active
+        control* (``Robot::stopRobot``), keeping the ``franka::Robot`` connection and
+        loaded model, and the reflex itself is cleared by ``automaticErrorRecovery()``
+        inside ``Robot::initialize*Interface()`` when the first controller's
+        ``perform_command_mode_switch`` restarts control.
+
         Held under the same per-arm lock as ``engage_arm``/``stop_arm`` for the
         whole sequence span, for the same reason: the coordinator rejects actions
         from unexpected states, so a concurrent call for the same arm must not
@@ -337,8 +370,14 @@ class PlatformService:
             UnknownUnitError: If ``name`` is not a declared arm.
         """
         client = self._client_for(name)
+        component = self._registry.arm(name).hardware_component
         with self._arm_locks[name]:
-            steps: list[tuple[str, Callable[[], None]]] = [
+            steps: list[tuple[str, Callable[[], None]]] = []
+            if component:
+                steps.append(
+                    ("activate_hardware", lambda: self._ensure_hardware_active(client, component))
+                )
+            steps += [
                 ("stop", lambda: client.trigger("stop")),
                 ("get_ready", lambda: client.trigger("get_ready")),
                 ("wait_ready", lambda: client.wait_for_state({"READY"}, ENGAGE_STATE_TIMEOUT_S)),
@@ -347,6 +386,42 @@ class PlatformService:
                 ("select_vr", lambda: client.set_active_source("vr")),
             ]
             return self._run_sequence(name, steps, success_message=f"Arm {name!r} fault-reset and re-engaged")
+
+    def _ensure_hardware_active(self, client: ArmClient, component: str) -> None:
+        """Re-activate ``component`` if the controller_manager deactivated it.
+
+        Idempotent: an already-``active`` component issues no
+        ``set_hardware_component_state`` call at all, so the normal fault-reset of a
+        healthy arm does not needlessly cycle the hardware (and does not risk a
+        transient interface drop under the operator).
+
+        Reads the state back after activating rather than trusting ``ok``: the point
+        of the step is that the command interfaces are exported again, and a component
+        that reports success but lands somewhere other than ``active`` must fail this
+        step loudly instead of handing the next step an interface that still isn't
+        there.
+
+        Raises:
+            RuntimeError: If the state cannot be read, activation is refused, or the
+                component is still not ``active`` afterwards. ``_run_sequence`` turns
+                that into a named failing step for the operator — never a silent retry.
+        """
+        state = client.hardware_component_state()
+        if state == HARDWARE_ACTIVE_STATE:
+            return
+        try:
+            client.activate_hardware_component()
+        except Exception as exc:
+            raise RuntimeError(
+                f"could not activate hardware component {component!r} (it is {state!r}): {exc}. "
+                f"{HARDWARE_STUCK_HINT}"
+            ) from exc
+        state = client.hardware_component_state()
+        if state != HARDWARE_ACTIVE_STATE:
+            raise RuntimeError(
+                f"hardware component {component!r} is still {state!r} after activating it. "
+                f"{HARDWARE_STUCK_HINT}"
+            )
 
     def _require_spine(self) -> SpineClient:
         if self._spine is None:

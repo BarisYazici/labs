@@ -23,6 +23,11 @@ DEFAULT_CONTROLLER_MANAGER_NAMESPACE: str = "/{arm}/controller_manager"
 #: Default ``franka_robot_state_broadcaster`` controller name. Unprefixed, because with
 #: one controller_manager per arm the name only has to be unique inside that arm's CM.
 DEFAULT_ROBOT_STATE_BROADCASTER: str = "franka_robot_state_broadcaster"
+#: Default ``ros2_control`` hardware component name per arm: none. A rig must opt in
+#: (``embodiment.platform.hardware_component``) before the fault-reset flow will try to
+#: re-activate a reflex-deactivated hardware component, because addressing the wrong
+#: component name would fail every fault-reset instead of only the recovery step.
+DEFAULT_HARDWARE_COMPONENT: str | None = None
 
 
 class RegistryConfigError(RuntimeError):
@@ -59,6 +64,14 @@ class ArmUnit:
     unique (``left_``/``right_`` prefixed) controller names. Both are name templates
     from ``embodiment.platform``; the defaults reproduce the franka_ros2 stock layout
     byte-for-byte, so fr3_droid needs no configuration for them.
+
+    ``hardware_component`` is the arm's ``ros2_control`` hardware component name, the
+    thing the controller_manager deactivates when a libfranka reflex makes the read
+    cycle error out ("Deactivating following hardware components ... [
+    left_FrankaHardwareInterface ]"). It is ``None`` unless the rig declares one:
+    every controller activation fails while that component is inactive, so the
+    fault-reset flow must re-activate it first, but only against a name the rig
+    actually vouched for.
     """
 
     name: str
@@ -68,6 +81,7 @@ class ArmUnit:
     mux_status_topic: str
     controller_manager_namespace: str
     robot_state_broadcaster: str
+    hardware_component: str | None = None
 
     @classmethod
     def from_namespace(
@@ -76,6 +90,7 @@ class ArmUnit:
         *,
         controller_manager_namespace: str = DEFAULT_CONTROLLER_MANAGER_NAMESPACE,
         robot_state_broadcaster: str = DEFAULT_ROBOT_STATE_BROADCASTER,
+        hardware_component: str | None = DEFAULT_HARDWARE_COMPONENT,
     ) -> ArmUnit:
         """Build the arm's surface names from its bare namespace."""
         ns = namespace.strip("/")
@@ -91,6 +106,9 @@ class ArmUnit:
                 controller_manager_namespace, ns, "controller_manager_namespace"
             ),
             robot_state_broadcaster=_expand(robot_state_broadcaster, ns, "robot_state_broadcaster"),
+            hardware_component=(
+                _expand(hardware_component, ns, "hardware_component") if hardware_component else None
+            ),
         )
 
 
@@ -150,12 +168,14 @@ def build_platform_registry(station_config: StationConfig) -> PlatformRegistry:
     platform = station_config.embodiment.platform
     cm_namespace = platform.controller_manager_namespace if platform else DEFAULT_CONTROLLER_MANAGER_NAMESPACE
     state_broadcaster = platform.robot_state_broadcaster if platform else DEFAULT_ROBOT_STATE_BROADCASTER
+    hardware_component = platform.hardware_component if platform else DEFAULT_HARDWARE_COMPONENT
     return PlatformRegistry(
         arms=tuple(
             ArmUnit.from_namespace(
                 ns,
                 controller_manager_namespace=cm_namespace,
                 robot_state_broadcaster=state_broadcaster,
+                hardware_component=hardware_component,
             )
             for ns in namespaces
         ),

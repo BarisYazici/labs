@@ -27,7 +27,9 @@ from typing import Any, cast
 import rclpy.client  # type: ignore
 import rclpy.node  # type: ignore
 import rclpy.qos  # type: ignore
+from controller_manager_msgs.srv import ListHardwareComponents, SetHardwareComponentState  # type: ignore
 from geometry_msgs.msg import TwistStamped  # type: ignore
+from lifecycle_msgs.msg import State  # type: ignore
 from loguru import logger
 from nav_msgs.msg import Odometry  # type: ignore
 from rcl_interfaces.msg import Parameter, ParameterType, ParameterValue  # type: ignore
@@ -37,7 +39,15 @@ from std_srvs.srv import Trigger  # type: ignore
 
 from services.control_mode import MUX_RESPONSE_TIMEOUT_S, MUX_SERVICE_TIMEOUT_S
 from services.franka_robot import FrankaRobotService
-from services.platform import ArmClient, BaseClient, PlatformService, SpineClient, SpineReading, SpineTransition
+from services.platform import (
+    HARDWARE_ACTIVE_STATE,
+    ArmClient,
+    BaseClient,
+    PlatformService,
+    SpineClient,
+    SpineReading,
+    SpineTransition,
+)
 from services.platform_registry import BASE_CMD_VEL_OUT_TOPIC, BASE_ODOM_TOPIC, SPINE_NODE, ArmUnit, PlatformRegistry
 
 # Controller-coordinator Trigger calls (get_ready/start_operating/stop): these are
@@ -58,6 +68,15 @@ SPINE_ACTION_RESPONSE_TIMEOUT_S = 5.0
 # stall onto the status poll.
 SPINE_POLL_SERVICE_TIMEOUT_S = MUX_SERVICE_TIMEOUT_S
 SPINE_POLL_RESPONSE_TIMEOUT_S = MUX_RESPONSE_TIMEOUT_S
+
+# controller_manager hardware-lifecycle calls, on the fault-reset path only (never on
+# the status poll). list_hardware_components is a cheap read of the resource manager's
+# own bookkeeping; set_hardware_component_state runs the component's real lifecycle
+# transitions, and FrankaHardwareInterface::on_activate does a blocking libfranka
+# readOnce() against the arm inside it — hence the much longer response budget.
+HARDWARE_SERVICE_TIMEOUT_S = 1.0
+HARDWARE_LIST_RESPONSE_TIMEOUT_S = 3.0
+HARDWARE_ACTIVATE_RESPONSE_TIMEOUT_S = 15.0
 
 
 def _drop_pending_request(client: rclpy.client.Client, future: object) -> None:
@@ -121,6 +140,17 @@ class RosArmClient:
         }
         self._get_params = node.create_client(GetParameters, f"{unit.mux_node}/get_parameters")
         self._set_params = node.create_client(SetParametersAtomically, f"{unit.mux_node}/set_parameters_atomically")
+        # Hardware-lifecycle clients only exist for a rig that declares a component
+        # name (fr3_mobile_duo). fr3_droid declares none, so no client is created and
+        # the fault-reset flow skips the step outright -- see ArmUnit.hardware_component.
+        self._list_hardware: rclpy.client.Client | None = None
+        self._set_hardware_state: rclpy.client.Client | None = None
+        if unit.hardware_component:
+            cm = unit.controller_manager_namespace.rstrip("/")
+            self._list_hardware = node.create_client(ListHardwareComponents, f"{cm}/list_hardware_components")
+            self._set_hardware_state = node.create_client(
+                SetHardwareComponentState, f"{cm}/set_hardware_component_state"
+            )
 
     def _on_state(self, msg: String) -> None:
         with self._state_changed:
@@ -212,6 +242,79 @@ class RosArmClient:
         """Return the cached mux status string, if any."""
         with self._state_changed:
             return self._status_text
+
+    def _require_hardware(self, client: rclpy.client.Client | None) -> tuple[str, rclpy.client.Client]:
+        """Return (component name, client), raising if this arm declares no component."""
+        component = self._unit.hardware_component
+        if not component or client is None:
+            raise RuntimeError(
+                f"Arm {self._unit.name!r} declares no ros2_control hardware component "
+                "(embodiment.platform.hardware_component)"
+            )
+        return component, client
+
+    def hardware_component_state(self) -> str:
+        """Return this arm's hardware component's lifecycle state label.
+
+        Reads the whole component list rather than a per-component service: the
+        controller_manager exposes no "get one component's state" service, and
+        ``list_hardware_components`` is the same call ``ros2 control
+        list_hardware_components`` makes.
+
+        Raises:
+            RuntimeError: If the arm declares no component, the service is
+                unavailable/times out, or the controller_manager does not know a
+                component by that name (a wrong name in station config, which must
+                not masquerade as "inactive").
+        """
+        component, client = self._require_hardware(self._list_hardware)
+        with self._io_lock:
+            response = cast(
+                Any,
+                _call(
+                    client,
+                    ListHardwareComponents.Request(),
+                    HARDWARE_SERVICE_TIMEOUT_S,
+                    HARDWARE_LIST_RESPONSE_TIMEOUT_S,
+                ),
+            )
+        for entry in response.component:
+            if str(entry.name) == component:
+                return str(entry.state.label)
+        known = ", ".join(sorted(str(entry.name) for entry in response.component)) or "none"
+        raise RuntimeError(
+            f"{self._unit.controller_manager_namespace} knows no hardware component "
+            f"{component!r} (loaded components: {known})"
+        )
+
+    def activate_hardware_component(self) -> None:
+        """Drive this arm's hardware component to ``active``.
+
+        Raises:
+            RuntimeError: If the arm declares no component, the service is
+                unavailable/times out, or the controller_manager reports the
+                transition as failed.
+        """
+        component, client = self._require_hardware(self._set_hardware_state)
+        request = SetHardwareComponentState.Request()
+        request.name = component
+        request.target_state = State(id=State.PRIMARY_STATE_ACTIVE, label=HARDWARE_ACTIVE_STATE)
+        logger.info(f"Activating hardware component {component!r} on {self._unit.controller_manager_namespace}")
+        with self._io_lock:
+            response = cast(
+                Any,
+                _call(
+                    client,
+                    request,
+                    HARDWARE_SERVICE_TIMEOUT_S,
+                    HARDWARE_ACTIVATE_RESPONSE_TIMEOUT_S,
+                ),
+            )
+        if not response.ok:
+            raise RuntimeError(
+                f"set_hardware_component_state refused {component!r} -> active "
+                f"(it reports {str(response.state.label)!r})"
+            )
 
 
 class RosSpineClient:
