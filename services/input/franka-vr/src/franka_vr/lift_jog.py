@@ -11,7 +11,7 @@ All of that decision logic lives here, free of rclpy, so it can be unit tested.
 The node (vr_teleop_node.py) only translates the returned LiftCommand into an
 action call.
 
-Three layers, smallest first:
+Four layers, smallest first:
 
 ``LiftJogController``
     stick -> LiftCommand ("goal" / "cancel" / "none"). Pure arithmetic.
@@ -19,21 +19,38 @@ Three layers, smallest first:
     the in-flight goal's lifecycle (IDLE / PENDING / ACTIVE / CANCELLING) plus a
     fail-open watchdog. Pure state; no I/O, no clocks of its own.
 ``LiftJogDriver``
-    the two of them wired to injected, NON-BLOCKING send/cancel callables. This
-    is everything the 15 Hz tick thread does for the lift, which is why it lives
-    here rather than in the node: it can then be driven against a fake action
-    server that never completes a single future (tests/test_lift_jog.py).
+    the two of them wired to injected send/cancel callables, plus the accounting
+    that keeps at most ONE goal request on the wire at a time.
+``LiftJogWorker``
+    a dedicated thread that owns the whole thing, fed by a single-slot mailbox.
+    This is the only lift code the 15 Hz tick thread touches.
 
 WHY THE TICK THREAD MUST NEVER BLOCK (2026-08-06). franka_vr publishes BOTH arms'
-follower targets from one timer callback, and each arm's joint_follower_controller
-faults with "target joint states stale" once a target's header stamp is older than
-max_time_diff (0.5 s). So any single blocking call on the tick thread does not
-degrade the lift -- it drops both arms into FAULT_HOLD together. Everything below
-is therefore fire-and-track: no future is ever waited on, no rmw graph query is
-issued, and one tick does a bounded, constant amount of work.
+follower targets AND the mobile base's cmd_vel from one timer callback. Each arm's
+joint_follower_controller faults with "target joint states stale" once a target's
+header stamp is older than max_time_diff (0.5 s), and the TMR base trips
+"cartesian_motion_generator_velocity_discontinuity" on a frozen-then-jumping
+command stream. So any single blocking call on the tick thread does not degrade
+the lift -- it drops both arms into FAULT_HOLD and reflex-stops the base.
+
+WHY A THREAD AND NOT JUST "async calls" (2026-08-10, real hardware). The 707a5a7
+version ran LiftJogDriver.tick ON the tick thread on the grounds that
+send_goal_async / cancel_goal_async only publish a request and return. That is true
+of rclpy's own bookkeeping and false of what is underneath it: both take
+ActionClient._lock and then issue a RELIABLE DDS request write, and the real spine
+server blocks inside its execute callback for the entire physical motion (the TMR
+motion HTTP POST does not return until the lift arrives; motion_http_timeout is
+180 s). A server that is not servicing requests means unacknowledged samples, a
+full writer history and a write that blocks -- on the 15 Hz thread. Measured on the
+robot: cancel at t+0.00, both arms stale-faulted by t+1.0, base reflex at t+1.5.
+There is no way to bound rclpy/DDS latency from the caller, so the tick thread is
+taken out of that path entirely: it calls LiftJogWorker.submit, which writes one
+tuple under a lock held for a few instructions and returns. EVERY call that can
+reach DDS happens on the worker thread, where seconds cost nothing.
 """
 from dataclasses import dataclass
 import math
+import threading
 
 
 @dataclass(frozen=True)
@@ -298,17 +315,35 @@ class LiftGoalTracker:
 
 
 class LiftJogDriver:
-    """Everything the 15 Hz tick thread does for the lift, with the rclpy calls injected.
+    """The lift's whole decision path, with the rclpy calls injected.
 
     ``send_goal(position, velocity) -> bool`` and ``cancel_goal() -> bool`` are the
-    only I/O, and BOTH MUST BE NON-BLOCKING -- in the node they are exactly one
-    ``ActionClient.send_goal_async`` and one ``ClientGoalHandle.cancel_goal_async``,
-    each of which just publishes a request and returns a future. They return False
-    when the call could not be made at all (no server yet, handle already gone), in
-    which case the tracker is released so the next tick can retry rather than
-    wedging in PENDING.
+    only I/O -- in the node they resolve to one ``ActionClient.send_goal_async`` and
+    one ``ClientGoalHandle.cancel_goal_async``. They MAY BLOCK for as long as the
+    action server likes (see the module docstring); ``LiftJogWorker`` is what keeps
+    that off the publishing thread. They return False when the call could not be made
+    at all (no server yet, handle already gone), in which case the tracker is released
+    so the next tick can retry rather than wedging in PENDING.
 
-    ``tick`` is O(1): at most one send OR one cancel, never a loop, never a wait.
+    ``tick`` is O(1) in decisions: at most one send OR one cancel, never a loop.
+
+    AT MOST ONE GOAL REQUEST ON THE WIRE (2026-08-10). The tracker's fail-open
+    watchdog releases the JOG when the server does not answer, which is right -- but
+    on the real spine "does not answer" is the normal case, not a fault: goals
+    serialise behind a blocking execute callback and acceptances were observed 17 s
+    after the request, i.e. past the 15 s goal_timeout_s. Left to itself the watchdog
+    then hands the state machine back to the operator, who is still holding the
+    stick, and a SECOND request goes out while the first is still queued at the
+    server -- one stale increment per watchdog period, all of them computed from a
+    position the lift left long ago, and none of them cancellable (the TMR firmware
+    acknowledges a cancel but cannot stop the motion). ``_outstanding`` counts
+    requests that have been sent and not yet resolved (accepted-then-finished,
+    rejected, or failed) and blocks the send outright, so a held stick simply
+    re-computes its increment from the newest position on the next tick instead of
+    queueing the old one. The bound is structural, not a heuristic: it also makes it
+    impossible for two goal responses to be in flight and be mis-attributed to each
+    other. ``on_server_lost`` is the release valve for the one case the count cannot
+    resolve by itself -- a server that will never answer because it is gone.
     """
 
     def __init__(
@@ -323,10 +358,16 @@ class LiftJogDriver:
         self._cancel_goal = cancel_goal
         self._tracker = LiftGoalTracker(goal_timeout_s)
         self._position = None
+        self._outstanding = 0
 
     @property
     def tracker(self) -> LiftGoalTracker:
         return self._tracker
+
+    @property
+    def outstanding_requests(self) -> int:
+        """Goal requests published and not yet resolved. Never more than 1."""
+        return self._outstanding
 
     def is_idle(self) -> bool:
         return self._tracker.is_idle()
@@ -357,6 +398,12 @@ class LiftJogDriver:
         command = self._controller.update(axis, self._position, busy, enabled, now)
 
         if command.kind == 'goal':
+            if self._outstanding:
+                #  A previous request is still unanswered (the watchdog released the
+                #  jog, the server has not). Drop THIS increment rather than queue it:
+                #  the next tick recomputes it from the newest position.
+                self._controller.allow_retry()
+                return NO_COMMAND
             if not self._tracker.begin_send(now):
                 #  Unreachable while busy() and begin_send() agree; belt and braces.
                 return NO_COMMAND
@@ -365,6 +412,8 @@ class LiftJogDriver:
                 #  The send never happened, so do not make the operator wait out a
                 #  command period before the next attempt.
                 self._controller.allow_retry()
+            else:
+                self._outstanding += 1
         elif command.kind == 'cancel':
             decision = self._tracker.begin_cancel(now)
             if decision == CANCEL_NOW and not self._cancel_goal():
@@ -381,5 +430,112 @@ class LiftJogDriver:
         return self._tracker.on_accepted(now)
 
     def on_goal_finished(self) -> None:
-        """Result received, goal rejected, or the goal request itself failed."""
+        """Result received, goal rejected, or the goal request itself failed.
+
+        This is the ONLY thing that frees the next request -- including for a goal the
+        watchdog already stopped tracking, whose result still lands eventually.
+        """
+        if self._outstanding > 0:
+            self._outstanding -= 1
         self._tracker.on_finished()
+
+    def on_server_lost(self) -> None:
+        """The action server disappeared: nothing will ever resolve the request.
+
+        The fail-open of last resort, and the reason _outstanding can be a hard block
+        rather than a timeout: while the server is THERE, a request is always answered
+        eventually (up to the spine's 180 s motion_http_timeout), and while it is not,
+        this fires from the 2 Hz graph-query poll. A restarted or killed spine must
+        never disable the lift for the rest of the session.
+
+        Also the recovery for an action call that raised instead of going out: same
+        situation, nothing on the wire and nothing coming back.
+        """
+        self._outstanding = 0
+        self.reset()
+
+
+class LiftJogWorker:
+    """Runs one lift step per submission, on its own thread.
+
+    The tick thread calls ``submit`` and nothing else. ``submit`` takes a lock that is
+    only ever held for a tuple swap -- never across ``sink``, never across anything
+    that can reach rclpy or DDS -- so it cannot be delayed by a slow action server.
+
+    SINGLE SLOT, NEWEST WINS. While the worker sits inside a send that the spine is
+    taking seconds to answer, the tick thread keeps submitting at 15 Hz. Queueing
+    those would hand the worker a backlog of inputs describing a stick position and a
+    lift position that are both long gone; the mailbox holds ONE, so the worker always
+    resumes on the operator's current intent. This is the transport-level half of the
+    same "no stale increments" rule ``LiftJogDriver._outstanding`` enforces for goals.
+    """
+
+    def __init__(self, sink, on_error=None, name: str = 'lift-jog',
+                 idle_period_s: float = 0.5) -> None:
+        if not (math.isfinite(idle_period_s) and idle_period_s > 0.0):
+            raise ValueError('idle_period_s must be finite and positive')
+        self._sink = sink
+        self._on_error = on_error
+        self._name = name
+        self._idle_period_s = float(idle_period_s)
+        self._lock = threading.Lock()
+        self._wake = threading.Event()
+        self._stop = threading.Event()
+        self._pending = None
+        self._thread = None
+        self._dropped = 0
+
+    @property
+    def dropped(self) -> int:
+        """Submissions superseded before the worker got to them (server latency)."""
+        with self._lock:
+            return self._dropped
+
+    def submit(self, axis, enabled, now) -> None:
+        """Hand one tick's input to the worker. CALLED ON THE 15 Hz TICK THREAD.
+
+        Everything this does is a tuple build, a lock/unlock and an Event.set. No
+        rclpy, no rmw graph query, no future, no DDS write, no unbounded wait.
+        """
+        with self._lock:
+            if self._pending is not None:
+                self._dropped += 1
+            self._pending = (axis, enabled, now)
+        self._wake.set()
+
+    def start(self) -> None:
+        if self._thread is not None:
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._run, name=self._name, daemon=True)
+        self._thread.start()
+
+    def stop(self, timeout: float = 2.0) -> None:
+        """Shutdown only. Never called from the tick thread."""
+        self._stop.set()
+        self._wake.set()
+        thread, self._thread = self._thread, None
+        if thread is not None:
+            thread.join(timeout)
+
+    def run_pending(self) -> bool:
+        """Run the newest submission, if any. True when one ran. Worker thread only."""
+        with self._lock:
+            item, self._pending = self._pending, None
+        if item is None:
+            return False
+        try:
+            self._sink(*item)
+        except Exception as exc:  # noqa: BLE001 - a spine fault must not kill the thread
+            if self._on_error is not None:
+                self._on_error(exc)
+        return True
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            #  Timed wait, not a bare wait: stop() must be honoured even if the tick
+            #  thread has gone quiet, and a missed set() can only cost one period.
+            self._wake.wait(self._idle_period_s)
+            self._wake.clear()
+            while not self._stop.is_set() and self.run_pending():
+                pass

@@ -11,6 +11,7 @@ from rclpy.qos import (
     QoSProfile,
     ReliabilityPolicy,
 )
+from rclpy.serialization import deserialize_message
 from sensor_msgs.msg import JointState
 from std_msgs.msg import Bool, Float32, String
 
@@ -67,10 +68,21 @@ class ControlSourceMuxNode(Node):
             "target_gripper_width_percent",
         )
         self.declare_parameter("status_topic", "/fr3/control_source_mux/status")
+        self.declare_parameter("robot_state_sample_hz", 50.0)
 
         control_hz = float(self.get_parameter("control_hz").value)
         if control_hz <= 0.0:
             raise ValueError("control_hz must be positive")
+        robot_state_sample_hz = float(
+            self.get_parameter("robot_state_sample_hz").value
+        )
+        if robot_state_sample_hz < control_hz:
+            raise ValueError(
+                "robot_state_sample_hz must be at least control_hz so every "
+                "tick can HOLD on a measured pose newer than the tick period"
+            )
+        self._robot_state_period_s = 1.0 / robot_state_sample_hz
+        self._robot_state_sampled_at: float | None = None
         initial_source = str(self.get_parameter("active_source").value)
         if initial_source != "idle":
             raise ValueError(
@@ -121,11 +133,19 @@ class ControlSourceMuxNode(Node):
             lambda message: self._on_gripper("policy", message),
             10,
         )
+        # Taken raw (serialized bytes) and downsampled in the callback: the
+        # broadcaster publishes at the 1 kHz ros2_control rate, and letting
+        # rclpy convert that message into Python -- ~25 nested messages per
+        # sample -- cost ~0.9 ms each and pinned a full core, idle or not.
+        # measured_q only feeds the HOLD fallback emitted at control_hz, so
+        # robot_state_sample_hz samples are enough and the rest are dropped
+        # while still serialized. Topic, type and QoS are unchanged.
         self.create_subscription(
             FrankaRobotState,
             self._topic("robot_state_topic"),
             self._on_robot_state,
             RT_QOS,
+            raw=True,
         )
         self.create_subscription(
             Bool,
@@ -160,7 +180,15 @@ class ControlSourceMuxNode(Node):
                 f"rejected invalid {source} gripper command"
             )
 
-    def _on_robot_state(self, message: FrankaRobotState):
+    def _on_robot_state(self, data: bytes):
+        now = time.monotonic()
+        if (
+            self._robot_state_sampled_at is not None
+            and now - self._robot_state_sampled_at < self._robot_state_period_s
+        ):
+            return
+        self._robot_state_sampled_at = now
+        message = deserialize_message(data, FrankaRobotState)
         with self._lock:
             valid = self._core.update_measured_q(
                 message.measured_joint_state.position

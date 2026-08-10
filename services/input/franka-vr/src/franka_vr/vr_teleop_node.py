@@ -54,7 +54,12 @@ from franka_vr.arm_pipeline import (
 )
 from franka_vr.ui_events import QuestUIEventRepeater
 from franka_vr.base_twist import BaseTwistMapper, gate_open, worst_stick_age_s
-from franka_vr.lift_jog import DEFAULT_GOAL_TIMEOUT_S, LiftJogController, LiftJogDriver
+from franka_vr.lift_jog import (
+    DEFAULT_GOAL_TIMEOUT_S,
+    LiftJogController,
+    LiftJogDriver,
+    LiftJogWorker,
+)
 
 # RT-appropriate QoS for the streaming control + state loop: a late/duplicate
 # joint sample is worse than a dropped one, so BEST_EFFORT (no retransmit /
@@ -417,15 +422,18 @@ class VRTeleopNode(Node):
             )
 
         self._lift = None
+        self._lift_worker = None
         # ONE lock guards the whole lift lifecycle: the goal handle, the driver's
-        # tracker state and the cached position. LOCK ORDER (no cycle, checked against
-        # rclpy/action/client.py): the tick thread takes _lift_lock and then, inside
-        # send_goal_async / cancel_goal_async, ActionClient._lock. rclpy never runs a
-        # user callback while holding ActionClient._lock -- take_data() acquires and
-        # releases it, execute() does not hold it -- so the io thread only ever takes
-        # _lift_lock with no rclpy lock in hand.
+        # tracker state and the cached position. It is taken by the LIFT WORKER THREAD
+        # (which runs the driver and therefore the two action calls) and by the io
+        # thread's action callbacks. The 15 Hz tick thread NEVER takes it -- that is
+        # the whole point of the worker; see franka_vr.lift_jog.LiftJogWorker.
         self._lift_lock = threading.Lock()
         self._lift_goal_handle = None
+        # The ONE action call a lift step may produce, staged under _lift_lock by
+        # _send_lift_goal / _cancel_lift_goal and issued by _run_lift_tick after the
+        # lock is dropped. See _run_lift_tick for why it cannot be issued in place.
+        self._lift_pending_call = None
         # Cached ActionClient.server_is_ready(). Refreshed on the io thread by
         # _poll_lift_position; see _send_lift_goal for why the tick thread must not
         # call it itself. Plain attribute: a bool store/load is atomic under the GIL.
@@ -479,6 +487,17 @@ class VRTeleopNode(Node):
                 self._poll_lift_position,
                 callback_group=self._io_cbg,
             )
+            # The lift's ENTIRE goal lifecycle -- every send, every cancel, every
+            # rclpy/DDS call the spine can be slow to answer -- runs on this thread.
+            # _tick_lift only calls submit(). Started last so nothing can reach a
+            # half-built driver.
+            self._lift_worker = LiftJogWorker(
+                self._run_lift_tick,
+                on_error=lambda exc: self.get_logger().error(
+                    "lift jog step failed: %s" % exc, throttle_duration_sec=5.0
+                ),
+            )
+            self._lift_worker.start()
             self.get_logger().info(
                 "lift module enabled: action=%s range=[%.3f, %.3f] m"
                 % (
@@ -615,7 +634,16 @@ class VRTeleopNode(Node):
         Both are refreshed here, on the io thread, so the tick thread never issues
         one -- see _send_lift_goal.
         """
-        self._lift_server_ready = self._lift_action.server_is_ready()
+        ready = self._lift_action.server_is_ready()
+        was_ready, self._lift_server_ready = self._lift_server_ready, ready
+        if was_ready and not ready:
+            # The server is gone, so the request it never answered never will be, and
+            # LiftJogDriver blocks the next one until the previous resolves. This is
+            # that block's release valve -- see LiftJogDriver.on_server_lost.
+            self.get_logger().warning("spine action server lost; releasing the lift jog")
+            with self._lift_lock:
+                self._lift_goal_handle = None
+                self._lift_driver.on_server_lost()
         with self._lift_lock:
             if self._lift_goal_handle is not None:
                 return  # action feedback is supplying it at 10 Hz
@@ -650,28 +678,62 @@ class VRTeleopNode(Node):
         # the jog just as it zeroes the base twist.
         stick_age = worst_stick_age_s(vr_infos, now)
         enabled = self._base_gate_ok(now) and stick_age <= self._lift_input_timeout_s
-        #  The whole lift tick under one lock. Both callables it may reach
-        #  (_send_lift_goal / _cancel_lift_goal) are single async rclpy requests --
-        #  no future is waited on, no graph query is issued -- so this is bounded,
-        #  constant work. It has to be: this thread also publishes both arms'
-        #  follower targets, whose watchdog is 0.5 s.
+        #  HAND-OFF, not work. This thread also publishes both arms' follower targets
+        #  (0.5 s staleness watchdog) and the base cmd_vel (velocity-discontinuity
+        #  reflex), and NOTHING that talks to the spine can be given a latency bound:
+        #  the real server blocks inside its execute callback for the whole physical
+        #  motion, so even send_goal_async's DDS write can stall. submit() is a tuple
+        #  swap under a lock held for a few instructions; the worker thread does the
+        #  rest. See franka_vr.lift_jog.LiftJogWorker.
+        self._lift_worker.submit(axis, enabled, now)
+
+    def _run_lift_tick(self, axis, enabled, now):
+        """One lift step, ON THE LIFT WORKER THREAD. Allowed to block for seconds.
+
+        Everything the 15 Hz tick used to do inline. _send_lift_goal /
+        _cancel_lift_goal are reached from here, so their rclpy calls -- and whatever
+        the spine action server makes of them -- are off the publishing path.
+
+        The decision runs under _lift_lock, the CALL does not. A lift step produces at
+        most one action call (LiftJogDriver.tick is O(1) in requests), so it is staged
+        in _lift_pending_call and issued once the lock is dropped. Holding the lock
+        across it would put the block back on the critical path by another route:
+        rclpy's MultiThreadedExecutor runs every callback out of one 3-thread pool,
+        the io-thread action callbacks all take _lift_lock, and three of them parked
+        on a lock held for seconds leaves no pool thread for the 15 Hz timer.
+        """
         with self._lift_lock:
+            self._lift_pending_call = None
             self._lift_driver.tick(axis, enabled, now)
             if self._lift_driver.is_idle():
                 #  Covers the goal-timeout watchdog firing under us: the tracker
                 #  released the goal, so the handle must go with it.
                 self._lift_goal_handle = None
+            pending, self._lift_pending_call = self._lift_pending_call, None
+        if pending is None:
+            return
+        try:
+            pending()
+        except Exception as exc:  # noqa: BLE001 - a dead client must not wedge the jog
+            #  The request never made it onto the wire, so nothing will ever resolve
+            #  it: release the whole lifecycle rather than sit on a phantom goal.
+            self.get_logger().warning(
+                "spine action call failed: %s" % exc, throttle_duration_sec=5.0
+            )
+            with self._lift_lock:
+                self._lift_goal_handle = None
+                self._lift_driver.on_server_lost()
 
     def _send_lift_goal(self, position, velocity):
-        """Fire one MoveAbsolute goal. Called under _lift_lock. Never blocks."""
+        """Stage one MoveAbsolute goal. Worker thread, under _lift_lock."""
         #  Cached, NOT ActionClient.server_is_ready(). That call is an rmw graph query
         #  (rcl_action_server_is_available fans out to five
         #  rcl_service_server_is_available lookups, each taking the DDS participant
-        #  lock), i.e. the one piece of unbounded, discovery-dependent work this path
-        #  would put on the 15 Hz tick thread. _poll_lift_position refreshes the flag
-        #  at 2 Hz on the io thread instead. Worst cost of the staleness: up to one
-        #  poll period of extra jog-start latency, or one goal request published at a
-        #  server that just vanished -- which the goal-timeout watchdog releases.
+        #  lock); _poll_lift_position refreshes the flag at 2 Hz on the io thread
+        #  instead, and is also where a server that VANISHED is detected and the jog
+        #  released. Worst cost of the staleness: up to one poll period of extra
+        #  jog-start latency, or one goal request published at a server that just went
+        #  away -- which the same poll then cleans up.
         if not self._lift_server_ready:
             self.get_logger().warning("spine action server not ready", throttle_duration_sec=5.0)
             return False
@@ -680,12 +742,20 @@ class VRTeleopNode(Node):
         goal.velocity = float(velocity)                  # m/s, must be > 0
         goal.acceleration = float(self._lift_accel)      # m/s^2, must be > 0
         goal.deceleration = float(self._lift_decel)      # m/s^2, must be > 0
-        future = self._lift_action.send_goal_async(goal, feedback_callback=self._on_lift_feedback)
-        future.add_done_callback(self._on_lift_goal_response)
+
+        def issue():
+            #  The DDS request write, issued by _run_lift_tick with NO lock held. It
+            #  is allowed to take as long as the spine makes it take.
+            future = self._lift_action.send_goal_async(
+                goal, feedback_callback=self._on_lift_feedback
+            )
+            future.add_done_callback(self._on_lift_goal_response)
+
+        self._lift_pending_call = issue
         return True
 
     def _cancel_lift_goal(self):
-        """Stop the running goal. Called under _lift_lock. Never blocks.
+        """Stage the stop for the running goal. Worker thread, under _lift_lock.
 
         The handle is deliberately KEPT: upstream halts on cancel but only accepts
         the next goal once the result lands, which is what clears the tracker's
@@ -695,7 +765,7 @@ class VRTeleopNode(Node):
         handle = self._lift_goal_handle
         if handle is None:
             return False
-        handle.cancel_goal_async()
+        self._lift_pending_call = lambda: handle.cancel_goal_async()
         return True
 
     def _on_lift_goal_response(self, future):
@@ -773,6 +843,14 @@ class VRTeleopNode(Node):
             self._pub_review.publish(String(data="discard"))
         self._last_success_button = success_pressed
         self._last_failure_button = failure_pressed
+
+    def destroy_node(self):
+        # Shutdown path only: stop the lift worker before the action client it uses is
+        # torn down. Never reached from the tick thread.
+        worker = getattr(self, "_lift_worker", None)
+        if worker is not None:
+            worker.stop()
+        return super().destroy_node()
 
 
 def main():

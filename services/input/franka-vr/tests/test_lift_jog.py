@@ -1,4 +1,5 @@
 import ast
+import threading
 import time
 from pathlib import Path
 import sys
@@ -19,6 +20,7 @@ from franka_vr.lift_jog import (  # noqa: E402
     LiftGoalTracker,
     LiftJogController,
     LiftJogDriver,
+    LiftJogWorker,
     NO_COMMAND,
 )
 
@@ -547,3 +549,421 @@ def test_the_cancel_keeps_the_goal_handle():
                     isinstance(target, ast.Attribute)
                     and target.attr == "_lift_goal_handle"
                 ), "the cancel must not drop the handle; the goal runs until its result"
+
+
+# ---------------------------------------------------------------------------
+# 2026-08-10, real spine server: the tick thread must not even ISSUE the action
+# calls, because nothing about their latency is bounded (module docstring).
+# ---------------------------------------------------------------------------
+
+
+def test_the_tick_thread_only_hands_the_lift_to_the_worker():
+    """_tick_lift may compute the input and submit it. Nothing else.
+
+    send_goal_async / cancel_goal_async take ActionClient._lock and then issue a
+    RELIABLE DDS request write; against a server wedged inside its execute callback
+    for the whole physical motion that write is not bounded, and this thread is the
+    one publishing both arms' targets and the base cmd_vel.
+    """
+    called = _called_names("_tick_lift")
+    assert "submit" in called
+    for forbidden in ("tick", "send_goal_async", "cancel_goal_async", "acquire"):
+        assert forbidden not in called, f"_tick_lift must not call {forbidden}"
+    assert "_lift_lock" not in _node_function_source("_tick_lift"), (
+        "the tick thread must not take the lift lock: the worker holds it across the "
+        "action calls"
+    )
+
+
+def test_the_worker_thread_owns_the_driver_tick():
+    src = _node_function_source("_run_lift_tick")
+    assert "self._lift_lock" in src
+    assert "self._lift_driver.tick" in src
+
+
+def test_the_staged_action_call_is_issued_outside_the_lift_lock():
+    """rclpy runs every callback out of ONE 3-thread pool and every io-thread lift
+    callback takes _lift_lock, so a lock held across a call the spine can sit on for
+    seconds starves the 15 Hz timer of a pool thread -- the same fault by another
+    route. The decision goes under the lock; the call does not."""
+    fn = _node_function("_run_lift_tick")
+    guarded = [
+        node
+        for stmt in ast.walk(fn)
+        if isinstance(stmt, ast.With)
+        for node in ast.walk(stmt)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "pending"
+    ]
+    assert not guarded, "the staged action call must be issued after the lock is dropped"
+    assert any(
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "pending"
+        for node in ast.walk(fn)
+    ), "_run_lift_tick must actually issue the staged call"
+
+
+def test_losing_the_action_server_is_detected_off_the_tick_thread():
+    """The release valve for the at-most-one-request block lives on the 2 Hz poll."""
+    src = _node_function_source("_poll_lift_position")
+    assert "on_server_lost" in src
+    assert "on_server_lost" not in _node_function_source("_tick_lift")
+
+
+# ---------------------------------------------------------------------------
+# LiftJogWorker + a SLOW spine server. The 2026-08-10 hardware regression.
+# ---------------------------------------------------------------------------
+
+#  The joint_follower_controller faults at 0.5 s of target staleness. Anything the
+#  lift adds to a 15 Hz publish interval has to stay far under that, so the tests
+#  below assert half the budget: a single one of the mock server's blocking calls
+#  (0.6 s) would already blow it by itself if it ran on the publishing thread.
+WATCHDOG_S = 0.5
+MAX_PUBLISH_GAP_S = 0.25
+
+
+class SlowSpineServer:
+    """A mock MoveAbsolute server with REAL latency, on real threads.
+
+    Modelled on the fr3_mobile_duo hardware measured on 2026-08-10:
+
+      * the execute callback blocks for the whole physical motion -- the TMR motion
+        HTTP POST does not return until the lift arrives (motion_http_timeout 180 s),
+        so goals SERIALISE and acceptances were logged up to 17 s after the request;
+      * a cancel is acknowledged but cannot stop the hardware;
+      * because the server is not servicing requests, the client's own send/cancel
+        calls block too (reliable writer, unacknowledged history).
+
+    So every entry point sleeps: send_goal and cancel_goal block the CALLER, and the
+    acceptance and the result arrive later, on other threads. `lock` is the test's
+    stand-in for the node's _lift_lock -- the worker holds it across the driver tick,
+    the callback threads take it to deliver lifecycle events.
+    """
+
+    def __init__(
+        self,
+        send_block_s=0.6,
+        cancel_block_s=0.6,
+        accept_delay_s=0.4,
+        result_delay_s=0.8,
+    ):
+        self._send_block_s = send_block_s
+        self._cancel_block_s = cancel_block_s
+        self._accept_delay_s = accept_delay_s
+        self._result_delay_s = result_delay_s
+        self.lock = threading.Lock()
+        self._bookkeeping = threading.Lock()
+        self._timers = []
+        self._driver = None
+        self.sends = []
+        self.cancels = 0
+        self.outstanding = 0
+        self.max_outstanding = 0
+
+    def bind(self, driver):
+        self._driver = driver
+
+    def shutdown(self):
+        with self._bookkeeping:
+            timers, self._timers = self._timers, []
+        for timer in timers:
+            timer.cancel()
+        for timer in timers:
+            timer.join(2.0)
+
+    def _later(self, delay, fn):
+        timer = threading.Timer(delay, fn)
+        timer.daemon = True
+        with self._bookkeeping:
+            self._timers.append(timer)
+        timer.start()
+
+    # ---- the two injected callables (worker thread) ----
+
+    def send_goal(self, position, velocity):
+        time.sleep(self._send_block_s)
+        with self._bookkeeping:
+            self.sends.append((position, velocity))
+            self.outstanding += 1
+            self.max_outstanding = max(self.max_outstanding, self.outstanding)
+        self._later(self._accept_delay_s, self._accept)
+        return True
+
+    def cancel_goal(self):
+        time.sleep(self._cancel_block_s)
+        with self._bookkeeping:
+            self.cancels += 1
+        return True
+
+    # ---- lifecycle events (background threads, like the io callbacks) ----
+
+    def _accept(self):
+        with self.lock:
+            cancel_now = self._driver.on_goal_accepted(time.monotonic())
+        if cancel_now:
+            self.cancel_goal()
+        #  The motion runs to completion either way: the cancel cannot stop it.
+        self._later(self._result_delay_s, self._finish)
+
+    def _finish(self):
+        with self._bookkeeping:
+            self.outstanding -= 1
+        with self.lock:
+            self._driver.on_goal_finished()
+
+
+class _NodeShim:
+    """The node's lift wiring, without rclpy: decide under the lock, call outside it.
+
+    Same three moving parts as vr_teleop_node -- _run_lift_tick, _send_lift_goal and
+    _cancel_lift_goal stage exactly one call per step, the lock is dropped, then the
+    call goes out. `lock` is _lift_lock: the server's lifecycle threads take it too.
+    """
+
+    def __init__(self, server, position=0.25, **kw):
+        self.server = server
+        self.lock = server.lock
+        self.pending = None
+        self.driver = LiftJogDriver(_ctl(**kw), self._stage_send, self._stage_cancel)
+        self.driver.set_position(position)
+        server.bind(self.driver)
+
+    def _stage_send(self, position, velocity):
+        self.pending = lambda: self.server.send_goal(position, velocity)
+        return True
+
+    def _stage_cancel(self):
+        self.pending = lambda: self.server.cancel_goal()
+        return True
+
+    def step(self, axis, enabled, now):
+        with self.lock:
+            self.pending = None
+            self.driver.tick(axis, enabled, now)
+            pending, self.pending = self.pending, None
+        if pending is not None:
+            pending()
+
+
+def _slow_rig(server, position=0.25, **kw):
+    """shim + worker wired exactly the way the node wires them."""
+    shim = _NodeShim(server, position=position, **kw)
+    worker = LiftJogWorker(shim.step, name="lift-jog-test")
+    worker.start()
+    return shim.driver, worker
+
+
+def _drive_ticks(worker, axis_at, duration_s, hz=15.0):
+    """Stand in for _on_tick: submit at `hz` and record each publish instant.
+
+    In the node this same thread publishes both arms' follower targets and the base
+    cmd_vel, so a gap in the returned stamps IS a "target joint states stale" fault.
+    """
+    period = 1.0 / hz
+    stamps = []
+    start = time.monotonic()
+    deadline = start
+    while True:
+        now = time.monotonic()
+        elapsed = now - start
+        if elapsed >= duration_s:
+            return stamps
+        stamps.append(now)
+        worker.submit(axis_at(elapsed), True, now)
+        deadline += period
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            time.sleep(remaining)
+
+
+def _worst_gap(stamps):
+    assert len(stamps) > 10, stamps
+    return max(b - a for a, b in zip(stamps, stamps[1:]))
+
+
+def test_a_slow_action_server_does_not_disturb_the_publish_cadence():
+    """The 2026-08-10 regression: jog release -> both arms stale-faulted 1 s later.
+
+    Held stick against a server that blocks the send for 0.6 s and answers seconds
+    later. Every one of those blocks used to land on the publishing thread.
+    """
+    server = SlowSpineServer()
+    drv, worker = _slow_rig(server, command_period_s=0.0)
+    try:
+        stamps = _drive_ticks(worker, lambda _e: 1.0, 2.0)
+    finally:
+        worker.stop()
+        server.shutdown()
+    assert _worst_gap(stamps) < MAX_PUBLISH_GAP_S, _worst_gap(stamps)
+    assert server.sends, "the jog must still have reached the server"
+
+
+def test_press_release_press_against_a_slow_server_keeps_the_cadence():
+    """The exact live sequence: goal accepted, jog released 0.8 s later, jog again.
+
+    The cancel path is the one that stalled on the robot -- it blocks in the client
+    AND cannot stop the hardware, so the next press finds the server still busy.
+    """
+    server = SlowSpineServer()
+    drv, worker = _slow_rig(server, command_period_s=0.0)
+
+    def axis_at(elapsed):
+        if elapsed < 0.8:
+            return 1.0
+        if elapsed < 1.6:
+            return 0.0          # release -> cancel
+        return 1.0              # press again while the spine is still busy
+
+    try:
+        stamps = _drive_ticks(worker, axis_at, 2.4)
+    finally:
+        worker.stop()
+        server.shutdown()
+    assert _worst_gap(stamps) < MAX_PUBLISH_GAP_S, _worst_gap(stamps)
+
+
+def test_a_slow_server_never_accumulates_a_goal_queue():
+    """At most one request on the wire, however long the server takes to answer.
+
+    A cancel cannot stop the lift, so a queue of stale increments is unrecoverable
+    motion: whatever is queued WILL be driven.
+    """
+    server = SlowSpineServer()
+    drv, worker = _slow_rig(server, command_period_s=0.0)
+    try:
+        _drive_ticks(worker, lambda _e: 1.0, 2.4)
+    finally:
+        worker.stop()
+        server.shutdown()
+    assert server.max_outstanding <= 1, server.max_outstanding
+    assert drv.outstanding_requests <= 1
+    #  ~2.4 s of held stick against a >1.8 s round trip cannot legitimately produce
+    #  more than a couple of goals.
+    assert len(server.sends) <= 3, server.sends
+
+
+def test_the_tick_thread_is_never_delayed_by_the_worker():
+    """submit() is a tuple swap: it must not wait on a sink that is stuck in a send."""
+    entered = threading.Event()
+    release = threading.Event()
+
+    def sink(axis, enabled, now):
+        entered.set()
+        release.wait(5.0)
+
+    worker = LiftJogWorker(sink, name="lift-jog-block")
+    worker.start()
+    try:
+        worker.submit(1.0, True, 0.0)
+        assert entered.wait(2.0)
+        started = time.monotonic()
+        for i in range(200):
+            worker.submit(1.0, True, float(i))
+        elapsed = time.monotonic() - started
+    finally:
+        release.set()
+        worker.stop()
+    assert elapsed < 0.05, elapsed
+
+
+def test_the_worker_mailbox_keeps_only_the_newest_input():
+    """A backlog would resume the jog on a stick and a lift position long gone."""
+    seen = []
+    worker = LiftJogWorker(lambda a, e, n: seen.append(n), name="lift-jog-slot")
+    for stamp in (1.0, 2.0, 3.0):
+        worker.submit(1.0, True, stamp)
+    assert worker.run_pending() is True
+    assert seen == [3.0]
+    assert worker.dropped == 2
+    assert worker.run_pending() is False
+
+
+def test_a_failing_lift_step_does_not_kill_the_worker():
+    errors = []
+
+    def sink(axis, enabled, now):
+        raise RuntimeError("spine exploded")
+
+    worker = LiftJogWorker(sink, on_error=errors.append, name="lift-jog-boom")
+    worker.submit(1.0, True, 0.0)
+    assert worker.run_pending() is True
+    worker.submit(1.0, True, 1.0)
+    assert worker.run_pending() is True
+    assert len(errors) == 2
+
+
+def test_the_worker_rejects_a_nonsense_idle_period():
+    for bad in (0.0, -1.0, float("nan"), float("inf")):
+        with pytest.raises(ValueError):
+            LiftJogWorker(lambda a, e, n: None, idle_period_s=bad)
+
+
+# ---------------------------------------------------------------------------
+# At most ONE goal request on the wire, whatever the watchdog does.
+# ---------------------------------------------------------------------------
+
+
+def _timeout_driver(server, position=0.25, goal_timeout_s=2.0, **kw):
+    drv = LiftJogDriver(
+        _ctl(**kw), server.send_goal, server.cancel_goal, goal_timeout_s=goal_timeout_s
+    )
+    drv.set_position(position)
+    return drv
+
+
+def test_the_watchdog_does_not_put_a_second_request_on_the_wire():
+    """Regression for the real server: acceptances land AFTER goal_timeout_s.
+
+    Live logs showed "Goal accepted" up to 17 s after the request against a 15 s
+    watchdog. The watchdog releasing the jog must not mean a second increment is
+    published while the first is still queued -- a cancel cannot recall it.
+    """
+    server = FakeSpineServer()
+    drv = _timeout_driver(server, command_period_s=0.0, goal_timeout_s=2.0)
+    for i in range(200):                       # 13 s held, watchdog fires at 2 s
+        drv.tick(1.0, True, i * (1.0 / 15.0))
+    assert len(server.sends) == 1
+    assert drv.outstanding_requests == 1
+    assert drv.is_idle()                       # the JOG is released, the wire is not
+
+
+def test_only_the_late_result_frees_the_next_request():
+    server = FakeSpineServer()
+    drv = _timeout_driver(server, command_period_s=0.0, goal_timeout_s=2.0)
+    for i in range(60):
+        drv.tick(1.0, True, i * (1.0 / 15.0))
+    assert drv.on_goal_accepted(20.0) is True  # orphan: cancel it, do not track it
+    drv.tick(1.0, True, 20.1)
+    assert len(server.sends) == 1, "still outstanding until its result lands"
+    drv.on_goal_finished()
+    drv.tick(1.0, True, 20.2)
+    assert len(server.sends) == 2
+
+
+def test_the_dropped_increment_is_recomputed_from_the_newest_position():
+    """Dropped, not queued: the replacement targets where the lift is NOW."""
+    server = FakeSpineServer()
+    drv = _timeout_driver(
+        server, position=0.25, lookahead_m=0.04, command_period_s=0.0, goal_timeout_s=2.0
+    )
+    for i in range(60):
+        drv.tick(1.0, True, i * (1.0 / 15.0))
+    drv.set_position(0.40)                     # the spine moved while we waited
+    drv.on_goal_finished()
+    drv.tick(1.0, True, 10.0)
+    assert [round(p, 9) for p, _v in server.sends] == [0.29, 0.44]
+
+
+def test_losing_the_action_server_releases_an_outstanding_request():
+    """Fail-open of last resort: a killed spine must not disable the jog forever."""
+    server = FakeSpineServer()
+    drv = _timeout_driver(server, command_period_s=0.0, goal_timeout_s=2.0)
+    for i in range(60):
+        drv.tick(1.0, True, i * (1.0 / 15.0))
+    assert drv.outstanding_requests == 1
+    drv.on_server_lost()
+    assert drv.outstanding_requests == 0
+    drv.tick(1.0, True, 10.0)
+    assert len(server.sends) == 2
