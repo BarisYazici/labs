@@ -128,7 +128,11 @@ def build_xacro_mappings(config: dict[str, Any]) -> dict[str, str]:
         'use_fake_hardware': str(mock).lower(),
         'fake_sensor_commands': str(mock).lower(),
         # Native ros2_control async hardware: a detached read/write thread per
-        # component. Upstream forces this on for mobile bring-up.
+        # component. Upstream forces this on for mobile bring-up. Belt and
+        # braces: patches/0004 in services/base/franka-ros2 also flips the
+        # mobile_fr3_duo.urdf.xacro arg default to true AND hardcodes
+        # is_async="true" on all three macro invocations, so a lost or
+        # mistyped mapping here can never render a synchronous component.
         'is_async': 'true',
         # Async HW thread priority. Deliberately BELOW the controller_manager's
         # SCHED_FIFO 98 control thread so the HW threads never preempt it.

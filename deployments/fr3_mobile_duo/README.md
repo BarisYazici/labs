@@ -263,6 +263,40 @@ the component's own `<arm_prefix>_<robot_type>_jointN` joints and throws if the 
 nothing. It is a no-op for `fr3_droid` (`fr3_joint1..7` already match). Rebuild
 `franka-ros2:jazzy-73a1501` **and** `franka-robot:mobile` after touching it.
 
+### Async hardware overruns
+
+All three hardware components (`TmrHardware`, `left_`/`right_FrankaHardwareInterface`) are
+`is_async="true"`, so each runs its own `read()`/`write()` thread through
+`realtime_tools::AsyncFunctionHandler` at 1 kHz. When that handler has overrun management on it
+**skips** the cycles it missed (`next_iteration_time += overrun_count * period`), which turns a
+1–4 ms scheduling hiccup into *dropped FCI cycles* and trips libfranka's
+`communication_constraints_violation` reflex on the arms.
+
+The upstream mobile xacros already wrote `manage_overruns="false"` on the `<async>` tag, but
+`ros2_control`'s `component_parser` never parsed that attribute and
+`hardware_component_interface.cpp` never forwarded it, so every async component silently ran with
+the `AsyncFunctionHandlerParams` default (`manage_overruns = true`). The `controller_manager`
+`overruns: {manage: false, print_warnings: false}` key in `mobile_follower_controllers.yaml`
+covers only the CM's own loop (`sleeping_policies.cpp`), not the components.
+
+Two patches close this:
+
+* `services/base/franka-ros2/patches-ros2-control/0001-parse-manage-overruns-async-attribute.patch`
+  teaches `component_parser` the `manage_overruns` attribute, carries it on `HardwareAsyncParams`
+  (default `true` — upstream behaviour unless the URDF says otherwise) and forwards it to
+  `AsyncFunctionHandlerParams`. Applied to `/workspace/src/ros2_control`, which is a separate
+  vcs-imported repo and therefore has its own `COPY`/`git apply` step in the dockerfile.
+* `services/base/franka-ros2/patches/0004-async-overruns-off-and-is-async-forced.patch` sets
+  `print_warnings="false"` alongside the existing `manage_overruns="false"` in
+  `franka_arm.ros2_control.xacro` and `tmrv0_2.ros2_control.xacro` (the warning is logged *from*
+  the 1 kHz async thread), and makes `franka_bringup/urdf/mobile_fr3_duo.urdf.xacro` pass
+  `is_async="true"` unconditionally to all three components (arg default flipped to `true` as
+  well), so no synchronous component is reachable from this launch path.
+
+Both only touch `is_async=true` code paths, so `fr3_droid` (`franka_arm.urdf.xacro`,
+`is_async=false`) is unaffected. Rebuild `franka-ros2:jazzy-73a1501` **and**
+`franka-robot:mobile` after touching either.
+
 ## Tuned values
 
 **Per-arm mount rotation (`arm.<key>.base_rotation_rpy` in `config_vr.yml`).** The FR3 duo mount

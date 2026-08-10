@@ -1,0 +1,93 @@
+diff --git a/franka_bringup/urdf/mobile_fr3_duo.urdf.xacro b/franka_bringup/urdf/mobile_fr3_duo.urdf.xacro
+index ad6ccc3..e8523b6 100644
+--- a/franka_bringup/urdf/mobile_fr3_duo.urdf.xacro
++++ b/franka_bringup/urdf/mobile_fr3_duo.urdf.xacro
+@@ -20,7 +20,12 @@
+   <xacro:arg name="use_fake_hardware" default="false"/>
+   <xacro:arg name="fake_sensor_commands" default="false"/>
+   <xacro:arg name="gazebo_effort" default="false"/>
+-  <xacro:arg name="is_async" default="false"/>
++  <!-- labs: the fr3_mobile_duo platform is ALWAYS async. One controller_manager
++       serves three hardware components (TMR base + both FR3v2 arms); running any
++       of them synchronously would serialise two FCI links and the base onto the
++       single 1 kHz CM thread. The default is flipped to true AND every macro
++       invocation below hardcodes it, so no false value is reachable here. -->
++  <xacro:arg name="is_async" default="true"/>
+   <xacro:arg name="thread_priority" default="50"/>
+ 
+   <!-- Arm prefixes (hardcoded as in mobile_fr3_duo_v0_2.xacro) -->
+@@ -34,7 +39,7 @@
+       fake_sensor_commands="$(arg fake_sensor_commands)"
+       gazebo="$(arg gazebo)"
+       robot_namespace=""
+-      is_async="$(arg is_async)"
++      is_async="true"
+       thread_priority="$(arg thread_priority)"
+       include_spine="1"/>
+ 
+@@ -49,7 +54,7 @@
+       hand="$(arg hand)"
+       gazebo_effort="$(arg gazebo_effort)"
+       arm_prefix="${arm_prefixes_list[0]}_"
+-      is_async="$(arg is_async)"
++      is_async="true"
+       thread_priority="$(arg thread_priority)"/>
+ 
+   <xacro:franka_arm_ros2_control
+@@ -61,7 +66,7 @@
+       hand="$(arg hand)"
+       gazebo_effort="$(arg gazebo_effort)"
+       arm_prefix="${arm_prefixes_list[1]}_"
+-      is_async="$(arg is_async)"
++      is_async="true"
+       thread_priority="$(arg thread_priority)"/>
+ 
+ </robot>
+diff --git a/franka_hardware/ros2_control/franka_arm.ros2_control.xacro b/franka_hardware/ros2_control/franka_arm.ros2_control.xacro
+index e233ab7..34957a0 100644
+--- a/franka_hardware/ros2_control/franka_arm.ros2_control.xacro
++++ b/franka_hardware/ros2_control/franka_arm.ros2_control.xacro
+@@ -18,7 +18,18 @@
+     <ros2_control name="${arm_prefix}FrankaHardwareInterface" type="system" is_async="${is_async}">
+       <xacro:if value="${is_async}">
+         <properties>
+-          <async scheduling_policy="detached" print_warnings="true" thread_priority="${thread_priority}"
++          <!-- labs: manage_overruns=false is what upstream already asks for here, but
++               ros2_control's component_parser did not read the attribute, so every async
++               component silently ran with the AsyncFunctionHandlerParams default (true).
++               With overrun management on, AsyncFunctionHandler SKIPS the missed cycles
++               (next_iteration_time += overrun_count * period), which turns a 1-4 ms hiccup
++               into dropped FCI cycles and trips libfranka's
++               communication_constraints_violation reflex. The parser patch under
++               patches-ros2-control/ makes this attribute effective.
++               print_warnings=false: the overrun warning is emitted FROM the async
++               read/write thread, so its rcutils formatting lands inside the same 1 kHz
++               cycle it is complaining about. -->
++          <async scheduling_policy="detached" print_warnings="false" thread_priority="${thread_priority}"
+             manage_overruns="false"/>
+         </properties>
+       </xacro:if>
+diff --git a/franka_hardware/ros2_control/tmrv0_2.ros2_control.xacro b/franka_hardware/ros2_control/tmrv0_2.ros2_control.xacro
+index 9cdd128..cbf0682 100644
+--- a/franka_hardware/ros2_control/tmrv0_2.ros2_control.xacro
++++ b/franka_hardware/ros2_control/tmrv0_2.ros2_control.xacro
+@@ -16,7 +16,18 @@
+     <ros2_control name="TmrHardware" type="system" is_async="${is_async}">
+       <xacro:if value="${is_async}">
+         <properties>
+-          <async scheduling_policy="detached" print_warnings="true" thread_priority="${thread_priority}"
++          <!-- labs: manage_overruns=false is what upstream already asks for here, but
++               ros2_control's component_parser did not read the attribute, so every async
++               component silently ran with the AsyncFunctionHandlerParams default (true).
++               With overrun management on, AsyncFunctionHandler SKIPS the missed cycles
++               (next_iteration_time += overrun_count * period), which turns a 1-4 ms hiccup
++               into dropped FCI cycles and trips libfranka's
++               communication_constraints_violation reflex. The parser patch under
++               patches-ros2-control/ makes this attribute effective.
++               print_warnings=false: the overrun warning is emitted FROM the async
++               read/write thread, so its rcutils formatting lands inside the same 1 kHz
++               cycle it is complaining about. -->
++          <async scheduling_policy="detached" print_warnings="false" thread_priority="${thread_priority}"
+             manage_overruns="false"/>
+         </properties>
+       </xacro:if>

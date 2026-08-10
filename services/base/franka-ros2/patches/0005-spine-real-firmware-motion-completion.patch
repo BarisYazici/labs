@@ -1,0 +1,228 @@
+diff --git a/franka_spine/franka_spine_server/config/franka_spine_node.yaml b/franka_spine/franka_spine_server/config/franka_spine_node.yaml
+index 59bd18b..d7f88f3 100644
+--- a/franka_spine/franka_spine_server/config/franka_spine_node.yaml
++++ b/franka_spine/franka_spine_server/config/franka_spine_node.yaml
+@@ -1,4 +1,10 @@
+ /**:
+   ros__parameters:
+     http_timeout: 10.0
++    # labs: real spine firmware blocks POST /motion-mm:start until the physical
++    # move completes (measured 5.7s-10.7s; full 770mm stroke at slow jog
++    # velocities can exceed 60s) -- give the motion POST a generous read
++    # timeout separate from http_timeout, which stays fast for status/command
++    # calls (get_state, get_position, switch_on/off, ...).
++    motion_http_timeout: 180.0
+     feedback_rate: 10.0
+diff --git a/franka_spine/franka_spine_server/franka_spine_server/spine_action_server.py b/franka_spine/franka_spine_server/franka_spine_server/spine_action_server.py
+index 701f25e..6e04afc 100644
+--- a/franka_spine/franka_spine_server/franka_spine_server/spine_action_server.py
++++ b/franka_spine/franka_spine_server/franka_spine_server/spine_action_server.py
+@@ -34,8 +34,18 @@ from rclpy.node import Node
+ 
+ #: Default HTTP request timeout in seconds. Single source of truth for the whole
+ #: franka_spine_server package; overridable at runtime via the ``http_timeout`` ROS parameter.
++#: Applies to every call EXCEPT start_motion (see DEFAULT_MOTION_HTTP_TIMEOUT).
+ DEFAULT_HTTP_TIMEOUT = 20.0
+ 
++#: labs: default HTTP read timeout in seconds for the move_absolute motion POST only,
++#: overridable via the ``motion_http_timeout`` ROS parameter. Real spine firmware
++#: blocks POST /motion-mm:start until the physical move completes -- full stroke is
++#: 770mm, and worst case at slow jog velocities can exceed 60s, far past
++#: DEFAULT_HTTP_TIMEOUT. Kept separate from http_timeout so fast status/command
++#: calls (get_state, get_position, switch_on/off, ...) don't inherit this long a
++#: timeout on failure.
++DEFAULT_MOTION_HTTP_TIMEOUT = 180.0
++
+ 
+ class SpineActionServer(Node):
+     """ROS 2 node that wires services and actions to the SpineController."""
+@@ -45,6 +55,7 @@ class SpineActionServer(Node):
+ 
+         self.declare_parameter('spine_ip', '')
+         self.declare_parameter('http_timeout', DEFAULT_HTTP_TIMEOUT)
++        self.declare_parameter('motion_http_timeout', DEFAULT_MOTION_HTTP_TIMEOUT)
+         self.declare_parameter('feedback_rate', 10.0)
+ 
+         spine_ip = self.get_parameter('spine_ip').get_parameter_value().string_value
+@@ -53,6 +64,9 @@ class SpineActionServer(Node):
+             raise ValueError("Parameter 'spine_ip' not set")
+ 
+         http_timeout = self.get_parameter('http_timeout').get_parameter_value().double_value
++        motion_http_timeout = self.get_parameter(
++            'motion_http_timeout'
++        ).get_parameter_value().double_value
+         feedback_rate = self.get_parameter('feedback_rate').get_parameter_value().double_value
+ 
+         self.controller = SpineController(
+@@ -60,6 +74,7 @@ class SpineActionServer(Node):
+             timeout=http_timeout,
+             feedback_rate=feedback_rate,
+             logger=self.get_logger(),
++            motion_timeout=motion_http_timeout,
+         )
+         self.get_logger().info(f'Spine controller initialized for {spine_ip}')
+ 
+diff --git a/franka_spine/franka_spine_server/franka_spine_server/spine_api_client.py b/franka_spine/franka_spine_server/franka_spine_server/spine_api_client.py
+index f7a047f..0711f95 100644
+--- a/franka_spine/franka_spine_server/franka_spine_server/spine_api_client.py
++++ b/franka_spine/franka_spine_server/franka_spine_server/spine_api_client.py
+@@ -22,15 +22,25 @@ import requests
+ class SpineApiClient:
+     """Client for the Franka Spine REST API."""
+ 
+-    def __init__(self, spine_ip: str, timeout: float):
++    def __init__(self, spine_ip: str, timeout: float, motion_timeout: Optional[float] = None):
+         """
+         Initialize the Spine API client.
+ 
+         :param spine_ip: IP address or hostname of the spine device.
+-        :param timeout: HTTP request timeout in seconds.
++        :param timeout: HTTP request timeout in seconds, used for all status/command
++            calls (GET state/position/parameters, switch on/off, fault reset, halt).
++        :param motion_timeout: HTTP read timeout in seconds for ``start_motion`` only.
++            labs: on real spine firmware, ``POST /motion-mm:start`` BLOCKS until the
++            physical move completes (measured 5.7s-10.7s for real moves; full-stroke
++            770mm at slow jog velocities can exceed 60s), unlike every other endpoint
++            which answers in ~50ms. A single shared timeout either times out real
++            motions early or makes every fast status call wait unnecessarily long on
++            failure. Defaults to ``timeout`` when unset so callers that don't care
++            keep the old single-timeout behaviour.
+         """
+         self.base_url = f'https://{spine_ip}/spine/api'
+         self.timeout = timeout
++        self.motion_timeout = motion_timeout if motion_timeout is not None else timeout
+         self.session = requests.Session()
+         self.session.headers.update({'Content-Type': 'application/json'})
+         self.session.verify = False
+@@ -48,17 +58,20 @@ class SpineApiClient:
+         except requests.exceptions.RequestException as e:
+             return False, str(e)
+ 
+-    def _post(self, endpoint: str, data: Optional[Dict] = None) -> Tuple[bool, Any]:
++    def _post(self, endpoint: str, data: Optional[Dict] = None, timeout: Optional[float] = None) -> Tuple[bool, Any]:
+         """
+         Perform a POST request.
+ 
++        :param timeout: Per-call read timeout override in seconds. Defaults to
++            ``self.timeout`` when omitted (labs: ``start_motion`` passes
++            ``self.motion_timeout`` here; every other POST keeps the shared timeout).
+         :return: Tuple of (success, response_data_or_error_message).
+         """
+         try:
+             response = self.session.post(
+                 f'{self.base_url}/{endpoint}',
+                 json=data,
+-                timeout=self.timeout,
++                timeout=timeout if timeout is not None else self.timeout,
+             )
+             response.raise_for_status()
+             return True, response.json()
+@@ -115,7 +128,7 @@ class SpineApiClient:
+             'acceleration': int(round(acceleration * 1000)),
+             'deceleration': int(round(deceleration * 1000)),
+         }
+-        return self._post('motion-mm:start', data)
++        return self._post('motion-mm:start', data, timeout=self.motion_timeout)
+ 
+     def halt_motion(self) -> Tuple[bool, Any]:
+         """POST /api/spine/motion:halt."""
+diff --git a/franka_spine/franka_spine_server/franka_spine_server/spine_controller.py b/franka_spine/franka_spine_server/franka_spine_server/spine_controller.py
+index f655425..c7de39a 100644
+--- a/franka_spine/franka_spine_server/franka_spine_server/spine_controller.py
++++ b/franka_spine/franka_spine_server/franka_spine_server/spine_controller.py
+@@ -24,6 +24,15 @@ from franka_spine_server.spine_api_client import SpineApiClient
+ 
+ FAULT_STATES = ('Fault', 'FaultReactionActive')
+ 
++#: labs: consecutive GET /position failures (at feedback_rate, so ~1s at the
++#: default 10.0 Hz) before _poll_position_until_done gives up on position
++#: feedback and falls back to state-based completion. Real spine firmware has
++#: no working /position endpoint (always 404s) -- this exists for sim/other
++#: firmware that serve position but may stop answering mid-motion; the real
++#: firmware's motion_absolute() short-circuits before this loop is ever
++#: entered (its blocking POST already waited for the move to finish).
++POSITION_FAILURE_FALLBACK_THRESHOLD = 10
++
+ 
+ @dataclass
+ class MotionResult:
+@@ -88,8 +97,9 @@ class SpineController:
+         timeout: float,
+         feedback_rate: float = 10.0,
+         logger: Optional[logging.Logger] = None,
++        motion_timeout: Optional[float] = None,
+     ):
+-        self.api = SpineApiClient(spine_ip, timeout=timeout)
++        self.api = SpineApiClient(spine_ip, timeout=timeout, motion_timeout=motion_timeout)
+         self.feedback_rate = feedback_rate
+         self.logger = logger or logging.getLogger(__name__)
+         self._motion_lock = threading.Lock()
+@@ -210,7 +220,24 @@ class SpineController:
+                 self.logger.error(f'Failed to start motion: {data}')
+                 return MotionResult(success=False, error=str(data))
+ 
+-            stop_by = data.get('StopBy', '') if isinstance(data, dict) else ''
++            if not isinstance(data, dict):
++                # labs: real spine firmware path. POST /motion-mm:start BLOCKS
++                # until the physical move completes and returns a bare JSON
++                # string (e.g. "Finished") instead of a StopBy object -- the
++                # motion is already over, there is nothing left to poll for,
++                # and GET /position 404s forever on this firmware anyway (see
++                # _poll_position_until_done), so polling would never terminate.
++                stop_by = data if isinstance(data, str) else ''
++                if on_feedback:
++                    # Best-effort single attempt, not a loop: cheap if the
++                    # firmware happens to serve /position, a silent no-op
++                    # (single 404) if it doesn't.
++                    pos_success, pos_data = self.api.get_position()
++                    if pos_success:
++                        on_feedback(pos_data.get('position', 0.0))
++                return MotionResult(success=True, stop_by=stop_by)
++
++            stop_by = data.get('StopBy', '')
+ 
+             cancelled = self._poll_position_until_done(
+                 is_cancelled=is_cancelled,
+@@ -241,6 +268,7 @@ class SpineController:
+         period = 1.0 / self.feedback_rate
+         position_stable_count = 0
+         last_position = None
++        position_failure_count = 0
+ 
+         while is_active():
+             if is_cancelled():
+@@ -250,6 +278,7 @@ class SpineController:
+ 
+             success, data = self.api.get_position()
+             if success:
++                position_failure_count = 0
+                 current_position = data.get('position', 0.0)
+                 if on_feedback:
+                     on_feedback(current_position)
+@@ -265,12 +294,26 @@ class SpineController:
+                     return False
+             else:
+                 self.logger.warning(f'Failed to read position: {data}')
++                position_failure_count += 1
+ 
+             state_success, state_data = self.api.get_state()
+             if state_success and isinstance(state_data, str):
+                 if state_data in FAULT_STATES:
+                     self.logger.error(f'Spine entered fault state: {state_data}')
+                     return False
++                # labs: position feedback is not available on this firmware
++                # (e.g. real spine hardware, where GET /position always
++                # 404s) -- fall back to declaring the motion complete once
++                # the spine reports a non-fault state, instead of polling
++                # forever. Gated on state_success so we only fall back once
++                # we actually know the spine isn't faulted.
++                if position_failure_count >= POSITION_FAILURE_FALLBACK_THRESHOLD:
++                    self.logger.info(
++                        'Position feedback unavailable after '
++                        f'{position_failure_count} consecutive get_position failures; '
++                        f'falling back to state-based completion (state={state_data!r})'
++                    )
++                    return False
+ 
+             time.sleep(period)
+ 

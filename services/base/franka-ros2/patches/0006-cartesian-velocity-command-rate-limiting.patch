@@ -1,0 +1,371 @@
+diff --git a/franka_hardware/include/franka_hardware/franka_hardware_interface.hpp b/franka_hardware/include/franka_hardware/franka_hardware_interface.hpp
+index 8044917..c70ec97 100644
+--- a/franka_hardware/include/franka_hardware/franka_hardware_interface.hpp
++++ b/franka_hardware/include/franka_hardware/franka_hardware_interface.hpp
+@@ -14,6 +14,7 @@
+ 
+ #pragma once
+ 
++#include <array>
+ #include <atomic>
+ #include <map>
+ #include <memory>
+@@ -22,6 +23,8 @@
+ #include <unordered_set>
+ #include <vector>
+ 
++#include <franka/rate_limiting.h>
++
+ #include <realtime_tools/mutex.hpp>
+ #include <realtime_tools/realtime_buffer.hpp>
+ 
+@@ -92,6 +95,21 @@ class FrankaHardwareInterface : public hardware_interface::SystemInterface {
+ 
+   void initializePositionCommands(const franka::RobotState& robot_state);
+ 
++  /**
++   * labs: rate-limit the Cartesian velocity command against the PREVIOUSLY COMMANDED
++   * one, so a stuttering or jumping upstream command stream can never present the
++   * motion generator with a velocity step. Only used by the Cartesian velocity
++   * control modes; the effort/joint paths the FR3 arms run are untouched.
++   *
++   * @return the command vector to hand to Robot::writeOnce -- the untouched
++   * hw_cartesian_velocities_ when the limiter is off, otherwise the limited copy.
++   */
++  const std::vector<double>& limitCartesianVelocities();
++
++  /// labs: forget the previously commanded Cartesian velocity so the next command
++  /// ramps from rest. Called whenever control is (re)started.
++  void resetCartesianVelocityRateLimiter();
++
+   // Support Franka ros2 control interface version
+   const int kSupportedControlInterfaceMajor = 1;
+ 
+@@ -131,6 +149,44 @@ class FrankaHardwareInterface : public hardware_interface::SystemInterface {
+   const std::string k_HW_IF_CARTESIAN_VELOCITY = "cartesian_velocity";
+   std::vector<double> hw_cartesian_velocities_{0, 0, 0, 0, 0, 0};
+ 
++  /**
++   * labs: hardware-side rate limiting of the Cartesian velocity command path.
++   *
++   * The TMR mobile base masquerades as an FCI device and is driven over this path by
++   * franka_mobile/SwerveDriveController. Whenever the upstream command stream stutters
++   * and then recovers (observed: a ~1 s stall of the VR publisher), the base saw a
++   * frozen command followed by a step, and the master's FCI layer answered with a
++   * cartesian_motion_generator_velocity_discontinuity reflex that deactivated the
++   * component. SwerveDriveController does rate-limit, but it limits per CONTROLLER
++   * update with a hardcoded 1 ms timestep, while the command actually reaches the FCI
++   * from this hardware component's own 1 kHz thread -- so its guarantee does not hold
++   * when the controller_manager loop and the async hardware thread drift apart. This
++   * limiter sits on the last cycle before writeOnce(), where the 1 ms timestep is real.
++   *
++   * Off unless the URDF asks for it (param cartesian_velocity_rate_limit), so the
++   * arms -- which run effort -- and every other consumer are byte-for-byte unaffected.
++   * Limits default to libfranka's own arm envelope (franka::kMax*) and are overridden
++   * per hardware component via URDF <param>s; the TMR component sets mobile-base values.
++   */
++  struct CartesianVelocityLimits {
++    double max_translational_velocity{franka::kMaxTranslationalVelocity};
++    double max_translational_acceleration{franka::kMaxTranslationalAcceleration};
++    double max_translational_jerk{franka::kMaxTranslationalJerk};
++    double max_rotational_velocity{franka::kMaxRotationalVelocity};
++    double max_rotational_acceleration{franka::kMaxRotationalAcceleration};
++    double max_rotational_jerk{franka::kMaxRotationalJerk};
++  };
++
++  bool cartesian_velocity_rate_limit_active_{false};
++  CartesianVelocityLimits cartesian_velocity_limits_;
++  // Previously COMMANDED twist and its derivative (the local equivalent of the robot
++  // state's O_dP_EE_c / O_ddP_EE_c). Tracked here rather than read back from
++  // franka::RobotState because the TMR firmware is not the FR3 firmware and its
++  // O_dP_EE_c reporting is not part of this contract.
++  std::array<double, 6> last_commanded_cartesian_velocity_{0, 0, 0, 0, 0, 0};
++  std::array<double, 6> last_commanded_cartesian_acceleration_{0, 0, 0, 0, 0, 0};
++  std::vector<double> limited_cartesian_velocities_{0, 0, 0, 0, 0, 0};
++
+   // Pose is represented as a column-major homogeneous transformation matrix.
+   const std::string k_HW_IF_CARTESIAN_POSE_COMMAND = "cartesian_pose_command";
+   std::vector<double> hw_cartesian_pose_commands_{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+diff --git a/franka_hardware/ros2_control/tmrv0_2.ros2_control.xacro b/franka_hardware/ros2_control/tmrv0_2.ros2_control.xacro
+index cbf0682..bb8eb77 100644
+--- a/franka_hardware/ros2_control/tmrv0_2.ros2_control.xacro
++++ b/franka_hardware/ros2_control/tmrv0_2.ros2_control.xacro
+@@ -49,6 +49,33 @@
+         <xacro:if value="${use_fake_hardware == 0 and gazebo == 0}">
+           <plugin>franka_hardware/FrankaHardwareInterface</plugin>
+           <param name="robot_ip">${robot_ip}</param>
++          <!-- labs: belt-and-braces rate limiting of the cartesian_velocity command
++               path, applied in FrankaHardwareInterface::write() on the component's own
++               1 kHz thread. That is the last place before franka::CartesianVelocities
++               reaches the motion generator, and the only place where the 1 ms timestep
++               the FCI differentiates over is guaranteed to be the real one.
++               franka_mobile/SwerveDriveController already rate-limits, but it limits per
++               CONTROLLER update against a hardcoded 1 ms dt, so its guarantee evaporates
++               the moment the controller_manager loop and this async component drift
++               apart, which is exactly what a stalled upstream publisher causes. A
++               frozen-then-jumping command stream is what raised the master's
++               cartesian_motion_generator_velocity_discontinuity reflex and deactivated
++               this component (observed 2026-08-10 after a ~1 s VR publisher stall).
++               Limits below are TMR mobile-base values, well inside libfranka's own arm
++               envelope (kMaxTranslationalAcceleration 8.999 m/s^2, kMaxTranslationalJerk
++               4499.999 m/s^3, kMaxRotationalAcceleration 16.999 rad/s^2,
++               kMaxRotationalJerk 8499.999 rad/s^3), so the reflex threshold cannot be
++               reached from here. Tune if the base feels mushy: the jerk terms set how
++               fast the acceleration itself is allowed to build (50 m/s^3 reaches
++               2 m/s^2 in 40 ms). The velocity caps are envelope guards well above the
++               SwerveDriveController velocity limits, not the operating limit. -->
++          <param name="cartesian_velocity_rate_limit">true</param>
++          <param name="cartesian_velocity_max_translational_velocity">1.0</param>
++          <param name="cartesian_velocity_max_translational_acceleration">2.0</param>
++          <param name="cartesian_velocity_max_translational_jerk">50.0</param>
++          <param name="cartesian_velocity_max_rotational_velocity">2.0</param>
++          <param name="cartesian_velocity_max_rotational_acceleration">5.0</param>
++          <param name="cartesian_velocity_max_rotational_jerk">100.0</param>
+         </xacro:if>
+       </hardware>
+ 
+diff --git a/franka_hardware/src/franka_hardware_interface.cpp b/franka_hardware/src/franka_hardware_interface.cpp
+index e2f8b77..3271617 100644
+--- a/franka_hardware/src/franka_hardware_interface.cpp
++++ b/franka_hardware/src/franka_hardware_interface.cpp
+@@ -16,6 +16,7 @@
+ #include <algorithm>
+ #include <cmath>
+ #include <exception>
++#include <unordered_map>
+ 
+ #include <franka/exception.h>
+ #include <franka/logging/logger.hpp>
+@@ -34,6 +35,20 @@
+ const std::string kVersionName = "version";
+ const std::string kRobotIpName = "robot_ip";
+ const std::string kArmIdName = "robot_type";
++// labs: hardware-side Cartesian velocity rate limiting (see the header for rationale).
++const std::string kCartesianVelocityRateLimitName = "cartesian_velocity_rate_limit";
++const std::string kCartesianVelocityMaxTranslationalVelocityName =
++    "cartesian_velocity_max_translational_velocity";
++const std::string kCartesianVelocityMaxTranslationalAccelerationName =
++    "cartesian_velocity_max_translational_acceleration";
++const std::string kCartesianVelocityMaxTranslationalJerkName =
++    "cartesian_velocity_max_translational_jerk";
++const std::string kCartesianVelocityMaxRotationalVelocityName =
++    "cartesian_velocity_max_rotational_velocity";
++const std::string kCartesianVelocityMaxRotationalAccelerationName =
++    "cartesian_velocity_max_rotational_acceleration";
++const std::string kCartesianVelocityMaxRotationalJerkName =
++    "cartesian_velocity_max_rotational_jerk";
+ 
+ namespace {
+ 
+@@ -55,6 +70,69 @@ auto parseVersion(const std::string& version_str) {
+                          std::stoi(version_parts[2]));
+ }
+ 
++auto parseBoolean(const std::string& value) {
++  return value == "true" || value == "True" || value == "1";
++}
++
++// labs: read a strictly positive limit from the URDF <hardware> parameters, falling
++// back to the libfranka default when the parameter is absent.
++auto parsePositiveLimit(const std::unordered_map<std::string, std::string>& parameters,
++                        const std::string& name,
++                        double default_value) {
++  const auto parameter = parameters.find(name);
++  if (parameter == parameters.end()) {
++    return default_value;
++  }
++  const double limit = std::stod(parameter->second);
++  if (!std::isfinite(limit) || limit <= 0.0) {
++    throw std::invalid_argument("Parameter '" + name + "' must be finite and greater than zero");
++  }
++  return limit;
++}
++
++/**
++ * labs: one axis of the Cartesian velocity rate limiter -- a jerk-, acceleration- and
++ * velocity-bounded step from the previously COMMANDED velocity toward the new one.
++ *
++ * franka::limitRate's Cartesian velocity overload is not reused here. It integrates the
++ * jerk-limited acceleration without ever planning the arrival, so it reaches the target
++ * at full acceleration and then needs max_acceleration/max_jerk seconds to bleed that
++ * acceleration off -- overshooting by max_acceleration^2 / (2 * max_jerk) and ringing
++ * around the target. At the arm limits it ships with (9 m/s^2 / 4500 m/s^3) that is
++ * 9 mm/s and invisible, but at mobile-base limits (2 m/s^2 / 50 m/s^3) it measured as
++ * 38 mm/s of overshoot taking ~1.0 s to settle on a 0.5 m/s step -- a sustained
++ * oscillation of the base under a constant stick. The acceleration_cap below is the
++ * missing term: it is the largest acceleration that can still be bled off at max_jerk
++ * within the remaining velocity error, and it drops the same step to 1 mm/s overshoot
++ * settling in 284 ms.
++ *
++ * last_commanded_velocity / last_commanded_acceleration are updated in place.
++ */
++double limitVelocityRate(double commanded_velocity,
++                         double max_velocity,
++                         double max_acceleration,
++                         double max_jerk,
++                         double& last_commanded_velocity,
++                         double& last_commanded_acceleration) {
++  const double velocity_error = commanded_velocity - last_commanded_velocity;
++  const double acceleration_cap =
++      std::min(max_acceleration, std::sqrt(2.0 * max_jerk * std::abs(velocity_error)));
++  const double desired_acceleration =
++      std::clamp(velocity_error / franka::kDeltaT, -acceleration_cap, acceleration_cap);
++
++  const double max_acceleration_step = max_jerk * franka::kDeltaT;
++  double acceleration =
++      last_commanded_acceleration + std::clamp(desired_acceleration - last_commanded_acceleration,
++                                               -max_acceleration_step, max_acceleration_step);
++  acceleration = std::clamp(acceleration, -max_acceleration, max_acceleration);
++
++  const double velocity = std::clamp(last_commanded_velocity + acceleration * franka::kDeltaT,
++                                     -max_velocity, max_velocity);
++  last_commanded_acceleration = (velocity - last_commanded_velocity) / franka::kDeltaT;
++  last_commanded_velocity = velocity;
++  return velocity;
++}
++
+ }  // namespace
+ namespace franka_hardware {
+ 
+@@ -171,6 +249,7 @@ CallbackReturn FrankaHardwareInterface::on_activate(
+   active_mode_ = ControlInterface::None;
+   needs_initial_command_ = true;
+   hw_franka_model_ptr_ = nullptr;
++  resetCartesianVelocityRateLimiter();
+ 
+   read(rclcpp::Time(0), rclcpp::Duration(0, 0));
+   return CallbackReturn::SUCCESS;
+@@ -201,6 +280,7 @@ CallbackReturn FrankaHardwareInterface::on_deactivate(
+ 
+   active_mode_ = ControlInterface::None;
+   needs_initial_command_ = true;
++  resetCartesianVelocityRateLimiter();
+   return CallbackReturn::SUCCESS;
+ }
+ 
+@@ -279,10 +359,46 @@ bool hasInfinite(const CommandType& commands) {
+                      [](double command) { return !std::isfinite(command); });
+ }
+ 
++void FrankaHardwareInterface::resetCartesianVelocityRateLimiter() {
++  last_commanded_cartesian_velocity_.fill(0.0);
++  last_commanded_cartesian_acceleration_.fill(0.0);
++  std::fill(limited_cartesian_velocities_.begin(), limited_cartesian_velocities_.end(), 0.0);
++}
++
++const std::vector<double>& FrankaHardwareInterface::limitCartesianVelocities() {
++  if (!cartesian_velocity_rate_limit_active_) {
++    return hw_cartesian_velocities_;
++  }
++
++  const auto& limits = cartesian_velocity_limits_;
++  for (auto i = 0U; i < limited_cartesian_velocities_.size(); i++) {
++    // Elements 0..2 are (vx, vy, vz), 3..5 are (wx, wy, wz).
++    const bool translational = i < 3;
++    // A non-finite element is HELD at its previous commanded value rather than
++    // forwarded. Failing write() over it would deactivate the whole component,
++    // which is the outage this limiter exists to prevent.
++    const double commanded = std::isfinite(hw_cartesian_velocities_.at(i))
++                                 ? hw_cartesian_velocities_.at(i)
++                                 : last_commanded_cartesian_velocity_.at(i);
++    limited_cartesian_velocities_.at(i) = limitVelocityRate(
++        commanded,
++        translational ? limits.max_translational_velocity : limits.max_rotational_velocity,
++        translational ? limits.max_translational_acceleration : limits.max_rotational_acceleration,
++        translational ? limits.max_translational_jerk : limits.max_rotational_jerk,
++        last_commanded_cartesian_velocity_.at(i), last_commanded_cartesian_acceleration_.at(i));
++  }
++
++  return limited_cartesian_velocities_;
++}
++
+ hardware_interface::return_type FrankaHardwareInterface::write(const rclcpp::Time& /*time*/,
+                                                                const rclcpp::Duration& /*period*/) {
++  // With the rate limiter active, non-finite Cartesian velocities are held by
++  // limitCartesianVelocities() instead of failing the component.
++  const bool cartesian_velocities_invalid =
++      !cartesian_velocity_rate_limit_active_ && hasInfinite(hw_cartesian_velocities_);
+   if (hasInfinite(hw_position_commands_) || hasInfinite(hw_effort_commands_) ||
+-      hasInfinite(hw_velocity_commands_) || hasInfinite(hw_cartesian_velocities_) ||
++      hasInfinite(hw_velocity_commands_) || cartesian_velocities_invalid ||
+       hasInfinite(hw_elbow_command_) || hasInfinite(hw_cartesian_pose_commands_)) {
+     return hardware_interface::return_type::ERROR;
+   }
+@@ -304,10 +420,10 @@ hardware_interface::return_type FrankaHardwareInterface::write(const rclcpp::Tim
+         robot_->writeOnce(hw_position_commands_);
+         break;
+       case ControlInterface::CartesianVelocity:
+-        robot_->writeOnce(hw_cartesian_velocities_);
++        robot_->writeOnce(limitCartesianVelocities());
+         break;
+       case ControlInterface::CartesianVelocityWithElbow:
+-        robot_->writeOnce(hw_cartesian_velocities_, hw_elbow_command_);
++        robot_->writeOnce(limitCartesianVelocities(), hw_elbow_command_);
+         break;
+       case ControlInterface::CartesianPose:
+         robot_->writeOnce(hw_cartesian_pose_commands_);
+@@ -395,6 +511,50 @@ CallbackReturn FrankaHardwareInterface::on_init(const hardware_interface::Hardwa
+     prefix_ = "";
+   }
+ 
++  // labs: opt-in hardware-side rate limiting of the Cartesian velocity command path.
++  // Absent parameter => off => this component behaves exactly as upstream.
++  try {
++    const auto& parameters = info_.hardware_parameters;
++    const auto rate_limit = parameters.find(kCartesianVelocityRateLimitName);
++    cartesian_velocity_rate_limit_active_ =
++        rate_limit != parameters.end() && parseBoolean(rate_limit->second);
++
++    if (cartesian_velocity_rate_limit_active_) {
++      cartesian_velocity_limits_.max_translational_velocity =
++          parsePositiveLimit(parameters, kCartesianVelocityMaxTranslationalVelocityName,
++                             cartesian_velocity_limits_.max_translational_velocity);
++      cartesian_velocity_limits_.max_translational_acceleration =
++          parsePositiveLimit(parameters, kCartesianVelocityMaxTranslationalAccelerationName,
++                             cartesian_velocity_limits_.max_translational_acceleration);
++      cartesian_velocity_limits_.max_translational_jerk =
++          parsePositiveLimit(parameters, kCartesianVelocityMaxTranslationalJerkName,
++                             cartesian_velocity_limits_.max_translational_jerk);
++      cartesian_velocity_limits_.max_rotational_velocity =
++          parsePositiveLimit(parameters, kCartesianVelocityMaxRotationalVelocityName,
++                             cartesian_velocity_limits_.max_rotational_velocity);
++      cartesian_velocity_limits_.max_rotational_acceleration =
++          parsePositiveLimit(parameters, kCartesianVelocityMaxRotationalAccelerationName,
++                             cartesian_velocity_limits_.max_rotational_acceleration);
++      cartesian_velocity_limits_.max_rotational_jerk =
++          parsePositiveLimit(parameters, kCartesianVelocityMaxRotationalJerkName,
++                             cartesian_velocity_limits_.max_rotational_jerk);
++
++      RCLCPP_INFO(getLogger(),
++                  "Cartesian velocity rate limiting is ACTIVE: translational v/a/j = "
++                  "%.3f m/s / %.3f m/s^2 / %.3f m/s^3, rotational v/a/j = "
++                  "%.3f rad/s / %.3f rad/s^2 / %.3f rad/s^3",
++                  cartesian_velocity_limits_.max_translational_velocity,
++                  cartesian_velocity_limits_.max_translational_acceleration,
++                  cartesian_velocity_limits_.max_translational_jerk,
++                  cartesian_velocity_limits_.max_rotational_velocity,
++                  cartesian_velocity_limits_.max_rotational_acceleration,
++                  cartesian_velocity_limits_.max_rotational_jerk);
++    }
++  } catch (const std::exception& ex) {
++    RCLCPP_FATAL(getLogger(), "Invalid Cartesian velocity rate limit parameter: %s", ex.what());
++    return CallbackReturn::ERROR;
++  }
++
+   if (!robot_) {
+     try {
+       RCLCPP_INFO(getLogger(), "Connecting to robot at \"%s\" ...", robot_ip_.c_str());
+@@ -479,11 +639,13 @@ hardware_interface::return_type FrankaHardwareInterface::perform_command_mode_sw
+       break;
+     case ControlInterface::CartesianVelocity:
+       std::fill(hw_cartesian_velocities_.begin(), hw_cartesian_velocities_.end(), 0);
++      resetCartesianVelocityRateLimiter();
+       robot_->initializeCartesianVelocityInterface();
+       needs_initial_command_ = false;
+       break;
+     case ControlInterface::CartesianVelocityWithElbow:
+       std::fill(hw_cartesian_velocities_.begin(), hw_cartesian_velocities_.end(), 0);
++      resetCartesianVelocityRateLimiter();
+       robot_->initializeCartesianVelocityInterface();
+       needs_initial_command_ = true;
+       break;
