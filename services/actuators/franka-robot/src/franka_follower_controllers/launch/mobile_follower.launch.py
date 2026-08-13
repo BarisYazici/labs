@@ -177,13 +177,29 @@ def build_spawn_plan(config: dict[str, Any]) -> list[SpawnEntry]:
     return plan
 
 
-def build_runtime_parameter_block(config: dict[str, Any]) -> dict[str, Any]:
+def build_runtime_parameter_block(
+    config: dict[str, Any], cross_arm_collision: bool = True
+) -> dict[str, Any]:
     """The deployment-owned parameters that mobile_follower_controllers.yaml omits.
 
     Everything else (gains, safety limits, arm_prefix, robot_type, capsules,
     swerve limits) lives statically in mobile_follower_controllers.yaml, which the
     controller_manager loads. The two files are deliberately DISJOINT so load order
     can never matter.
+
+    ``collision_avoidance.cross_arm.enabled`` is emitted HERE, not in the static
+    YAML, and that placement is the whole point. Enabling it makes the follower
+    claim the SIBLING arm's ``robot_model``/``robot_state`` state interfaces, and
+    the controller_manager hard-rejects an activation that lists an unavailable
+    interface -- those interfaces only appear once that arm's hardware component
+    reaches CONFIGURE, so one powered-off or unreachable FR3 would otherwise block
+    the OTHER arm's follower from activating at all. ``cross_arm_collision:=false``
+    is the single-arm degraded mode. It has to be a runtime-file key rather than an
+    override of a static one: the static YAML arrives as controller node
+    ``parameter_overrides`` and the spawner's ``--param-file`` arrives as a
+    ``--params-file`` argument, and rclcpp applies ``parameter_overrides`` LAST --
+    so a duplicated key would silently keep the static value. Keeping the two files
+    disjoint keeps the outcome deterministic.
     """
     block: dict[str, Any] = {}
     for key, prefix in zip(ARM_KEYS, ARM_PREFIXES):
@@ -201,6 +217,11 @@ def build_runtime_parameter_block(config: dict[str, Any]) -> dict[str, Any]:
             'ros__parameters': {
                 'target_joint_states_topic_name': topic,
                 'sync_after_activation': bool(section.get('sync_after_activation', True)),
+                #  Nested, not a dotted scalar key: rcl_yaml_param_parser builds
+                #  parameter names from YAML nesting.
+                'collision_avoidance': {
+                    'cross_arm': {'enabled': bool(cross_arm_collision)},
+                },
             }
         }
     return {'/**': block}
@@ -246,7 +267,9 @@ def build_collision_behavior_calls(config: dict[str, Any]) -> list[CollisionBeha
     return calls
 
 
-def write_runtime_parameter_file(config: dict[str, Any]) -> str:
+def write_runtime_parameter_file(
+    config: dict[str, Any], cross_arm_collision: bool = True
+) -> str:
     """Serialise build_runtime_parameter_block() to a temp file for the spawner."""
     random_string = base64.urlsafe_b64encode(os.urandom(6)).decode().lower()
     target_file_name = f'/tmp/mobile_launch_params_{random_string}.yaml'
@@ -259,12 +282,26 @@ def write_runtime_parameter_file(config: dict[str, Any]) -> str:
     with open(target_file_name, 'w') as param_file:
         param_file.write(
             yaml.dump(
-                build_runtime_parameter_block(config),
+                build_runtime_parameter_block(config, cross_arm_collision),
                 Dumper=_NoAliasDumper,
                 default_flow_style=False,
             )
         )
     return target_file_name
+
+
+def parse_bool_argument(value: str, name: str) -> bool:
+    """Strict launch-argument boolean.
+
+    Deliberately NOT ``value.lower() == 'true'``: a typo like ``cross_arm_collision:=fasle``
+    would then silently mean "false" and quietly drop a safety feature.
+    """
+    lowered = str(value).strip().lower()
+    if lowered in ('true', '1', 'yes'):
+        return True
+    if lowered in ('false', '0', 'no'):
+        return False
+    raise ValueError(f'{name} must be true or false (got {value!r})')
 
 
 def _launch_setup(context) -> list[LaunchDescriptionEntity]:
@@ -292,7 +329,10 @@ def _launch_setup(context) -> list[LaunchDescriptionEntity]:
     ]
     robot_prefixes_list = ['', ARM_PREFIXES[0], ARM_PREFIXES[1]]
 
-    param_file = write_runtime_parameter_file(config)
+    cross_arm_collision = parse_bool_argument(
+        LaunchConfiguration('cross_arm_collision').perform(context), 'cross_arm_collision'
+    )
+    param_file = write_runtime_parameter_file(config, cross_arm_collision)
     plan = build_spawn_plan(config)
 
     entities: list[LaunchDescriptionEntity] = [
@@ -416,6 +456,16 @@ def generate_launch_description():
                 'config_file',
                 description='Path to the mobile robot configuration file to load '
                             '(BASE / LEFT / RIGHT sections)',
+            ),
+            DeclareLaunchArgument(
+                'cross_arm_collision',
+                default_value='true',
+                description='Arm-vs-arm capsule collision avoidance in the joint follower. '
+                            'Set false for SINGLE-ARM DEGRADED MODE: each follower then '
+                            'claims only its own arm\'s robot_model interfaces, so a '
+                            'powered-off or unreachable sibling FR3 no longer blocks this '
+                            'arm\'s follower from activating. The spine-column repeller and '
+                            'every joint reflex stay active either way.',
             ),
             OpaqueFunction(function=_launch_setup),
         ]

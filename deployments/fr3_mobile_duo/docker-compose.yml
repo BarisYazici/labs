@@ -38,6 +38,14 @@ services:
     environment:
       <<: [*common-ros-env, *common-app-env]
       LAUNCH_FILE: mobile_follower.launch.py
+      # Extra `name:=value` launch arguments. Set
+      # LAUNCH_ARGS="cross_arm_collision:=false" to bring the stack up in
+      # SINGLE-ARM DEGRADED MODE when one FR3 is powered off or unreachable:
+      # without it each follower claims the sibling arm's robot_model state
+      # interfaces, and the controller_manager refuses to activate a controller
+      # whose listed interfaces are unavailable -- so one dead arm would ground
+      # the other. See the README's collision-avoidance section.
+      LAUNCH_ARGS: "${LAUNCH_ARGS:-}"
     cpuset: "${FR3_RT_CPUSET:-}"
     cap_add:
       - SYS_NICE

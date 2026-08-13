@@ -297,6 +297,109 @@ Both only touch `is_async=true` code paths, so `fr3_droid` (`franka_arm.urdf.xac
 `is_async=false`) is unaffected. Rebuild `franka-ros2:jazzy-73a1501` **and**
 `franka-robot:mobile` after touching either.
 
+### Follower collision avoidance (capsules, not a box)
+
+The follower's client-side safety layer used to guard an axis-aligned **cartesian workspace box** on
+the end-effector, inherited verbatim from DROID/polymetis. That box is upright-single-arm geometry:
+it is expressed in the arm's *own* base frame, and on this carriage each arm base is rotated ~52°
+off the carriage vertical (`mount_transform` below), so the same six numbers slice diagonally
+through the reachable workspace while guarding neither hazard that actually exists here — the other
+arm, and the spine column standing behind both. `cartesian_box_active: false` in
+`mobile_follower_controllers.yaml` switches it off (the limits stay in the file, unused, so a
+bring-up A/B is a one-line flip) and `collision_avoidance:` replaces it.
+
+**The model.** The same nine-capsule FR3 approximation
+`safe_gravity_compensation_controller` already carries (`base_column`, `shoulder`, `upper_arm`,
+`elbow`, `forearm`, `wrist1..3`, `hand`), evaluated by the same saturated spring plus
+normal-direction damping (`franka_follower_controllers::safety_reflex::capsuleReflex`, gains
+`stiffness: 200.0 / activation_distance: 0.05 / damping: 20.0`). Two new pair sets:
+own-arm-capsule × other-arm-capsule, and own-arm-capsule × static obstacle — 96 pairs per arm.
+
+**Authority budget (`scale` / `tau_max`).** `capsuleReflex` saturates each *pair* at
+`k·2·d_active` = 20 N, but nothing bounds the *sum*, and a sweep over the real FR3 kinematics found
+up to 49 pairs active at once — 780 N summed, 303 N·m on a single joint. That rails the follower's
+own `torque_limits` clamp, at which point the command stops depending on the teleop target at all,
+and a *persistent* geometric rail is the exact shape that trips libfranka's torque-discontinuity
+reflex. So the summed repulsion torque gets the same two-stage budget
+`safe_gravity_compensation_controller` applies to its safety torque: `scale: 0.2` then a per-joint
+`tau_max: [20,20,20,20,3,3,3]`. Effective ceiling `scale·tau_max` = `[4,4,4,4,0.6,0.6,0.6]` N·m —
+under 5% of `torque_limits`, so the repeller is a firm nudge, never an override. The clamp is
+per-joint and symmetric, so it only ever reduces magnitude and cannot invert a push.
+
+**Cross-arm symmetry.** `libfranka`'s `franka::Model` is arm-local — every pose it returns is in
+*that* arm's base frame and it knows nothing about the carriage — so each follower claims the
+sibling arm's `<prefix>/robot_model` + `/robot_state` state interfaces (non-exclusive, and one
+`controller_manager` serves all three components) and maps its capsules through a **constant**
+transform composed once at configure time from the two `mount_transform` blocks. Both arm bases are
+bolted to the same carriage, so that transform never depends on lift height, base pose or joint
+angles, and the RT thread never does a TF lookup. Each controller applies **only its own half** of a
+pair: the sibling's reaction comes from the sibling's own instance running the mirrored computation.
+The damping term uses the own-side point velocity only (this instance does not claim the other arm's
+joint-velocity interfaces), which under-damps rather than over-damps — the conservative direction.
+
+**The spine column is a static obstacle.** The real lift firmware has no reliable height feed
+(`get_position` 404s; the action server streams feedback only while it is moving), so instead of
+trusting a height the obstacle covers the column's swept extent over the **whole** 0–0.85 m travel:
+two parallel capsules, radius 0.156 m, at `y = ±0.07525`, `x = -0.25375`, spanning
+`z ∈ [-1.000, 1.061]` in `mount_link`. Those numbers are derived in a comment block in
+`mobile_follower_controllers.yaml` from the xacro joint chain and the collision mesh's bounding box
+(0.2725 × 0.3010 × 1.111 m); the two-capsule split exists because a single half-diagonal capsule
+would have swallowed the arm bases.
+
+That conservatism is **not free, and not negligible**. Because the column is modelled everywhere it
+could be at any lift height, the field intrudes noticeably into the region behind and below the
+arms: over randomly sampled reachable configurations, 20.7% have at least one capsule inside the
+field and 15.5% are penetrating it, worst case −0.246 m. With the authority budget above the wall is
+soft and bounded (≤ 4 N·m on the big joints, 0.6 N·m on the wrist) rather than a hard stop, so the
+practical effect is a growing resistance when reaching back, not a refusal. Expect to feel it, and
+expect the first powered run to be a tuning session. The `z` extent is the obvious thing to tighten
+the day a trustworthy lift-height source exists — at that point the capsule can shrink to the
+column's actual instantaneous extent instead of its union.
+
+`base_column` is excluded from both column pairs *and* from the sibling arm's `base_column`: it lies
+on the joint-1 rotation axis, so its point Jacobian is identically zero — a contact there can only
+ever contribute zero torque, while permanently latching as "active" and pinning the `min_gap`
+telemetry below (the two `base_column`s are rigid on one carriage and read as −0.0796 m apart
+forever).
+
+**Telemetry.** Each follower publishes `~/collision_state` at 10 Hz —
+`min_gap=… active=… max_tau=… cross_arm=on|off pairs=…` — on the same RT-safe
+trylock + preallocated-`snprintf` pattern as `safe_gravity`'s `~/safety_state`. It is a separate
+topic from `~/state` on purpose: that one carries the controller-coordinator's
+`FOLLOWING`/`HOLDING` contract and must stay single-purpose.
+
+**Fail-safe and single-arm degraded mode.** Enabling the cross-arm half makes a follower *claim* the
+sibling's `robot_model`/`robot_state` state interfaces, and those only exist once that arm's hardware
+component reaches CONFIGURE — the `controller_manager` hard-rejects an activation listing an
+unavailable interface, so **a powered-off or unreachable sibling FR3 would otherwise block this
+arm's follower from activating at all**. Hence:
+
+* `collision_avoidance.cross_arm.enabled` is *not* in the static YAML. `mobile_follower.launch.py`
+  emits it from the `cross_arm_collision` launch argument (default `true`), so the two files stay
+  disjoint and the outcome is deterministic (a key present in both would resolve to the static
+  value, because rclcpp applies `parameter_overrides` after the spawner's `--params-file`).
+* **To run one arm with the other powered off**, bring the stack up with
+  `cross_arm_collision:=false` — in practice
+  `LAUNCH_ARGS="cross_arm_collision:=false" docker compose --profile robot up franka-robot`
+  (`LAUNCH_ARGS` is passed through by the compose file and the shared entrypoint; it is empty by
+  default, so `fr3_droid`'s command line is unchanged). Both followers then claim only their own
+  arm's model, activate normally, and keep the spine-column repeller and every joint reflex. Only
+  arm-vs-arm is lost — which is exactly the hazard that does not exist when one arm is dead.
+  Confirm with `ros2 topic echo /left_joint_follower_controller/collision_state`: `cross_arm=off`.
+* If the interfaces exist but cannot be assigned, or the sibling's model returns a non-finite pose
+  mid-run, the follower logs once (edge-triggered), releases whatever it partially took, and keeps
+  running with the arm-vs-arm half off. Losing one repeller beats losing the arm.
+
+**Unvalidated on hardware.** The geometry, transforms, authority budget and RT behaviour are covered
+by `test/test_collision_avoidance.cpp` (Eigen-only, real mount numbers), but no gain here has been
+felt on a robot. Treat the first powered run as a tuning session, and watch the **follower's own**
+`~/collision_state` while doing it — `safe_gravity`'s `~/safety_state` `min_gap` observes a
+*different* quantity (that controller's own-arm self-collision pairs only) and says nothing about
+arm-vs-arm or arm-vs-column. Suggested order: arms inactive, walk each arm by hand toward the column
+and then toward its sibling under `safe_gravity_compensation_controller`, watching the follower's
+`min_gap` and `active` count track the real clearance; only then activate the follower and repeat at
+low `scale`.
+
 ## Tuned values
 
 **Per-arm mount rotation (`arm.<key>.base_rotation_rpy` in `config_vr.yml`).** The FR3 duo mount

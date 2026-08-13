@@ -22,10 +22,14 @@
 #include <array>
 #include <cassert>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <exception>
+#include <memory>
 #include <string>
 #include <type_traits>
+#include <utility>
+#include <vector>
 
 namespace franka_follower_controllers
 {
@@ -42,6 +46,36 @@ bitCast(const From & src) noexcept
   To dst;
   std::memcpy(&dst, &src, sizeof(To));
   return dst;
+}
+
+// Index -> libfranka query frame. collision_avoidance.hpp is deliberately
+// libfranka-free (so its math unit-tests against Eigen alone), so the capsule
+// tables carry an integer frame index and THIS table is the only place the enum
+// is bound. Written out rather than static_cast'ing franka::Frame so a future
+// reordering of the enum cannot silently re-point every capsule.
+constexpr std::array<franka::Frame, collision_avoidance::kNumFrames> kFrameByIndex = {
+  franka::Frame::kJoint1, franka::Frame::kJoint2, franka::Frame::kJoint3,
+  franka::Frame::kJoint4, franka::Frame::kJoint5, franka::Frame::kJoint6,
+  franka::Frame::kJoint7, franka::Frame::kFlange, franka::Frame::kEndEffector,
+  franka::Frame::kStiffness};
+
+// Maps a YAML capsule frame string to an index into kFrameByIndex. Same accepted
+// spellings as SafeGravityCompensationController::parseFrameName, so the capsule
+// tables are copy-compatible between the two controllers (they describe the same
+// physical arm).
+bool parseCapsuleFrameIndex(const std::string & name, int & out)
+{
+  if (name == "joint1") { out = 0; return true; }
+  if (name == "joint2") { out = 1; return true; }
+  if (name == "joint3") { out = 2; return true; }
+  if (name == "joint4") { out = 3; return true; }
+  if (name == "joint5") { out = 4; return true; }
+  if (name == "joint6") { out = 5; return true; }
+  if (name == "joint7") { out = 6; return true; }
+  if (name == "flange") { out = 7; return true; }
+  if (name == "endeffector" || name == "end_effector" || name == "ee") { out = 8; return true; }
+  if (name == "stiffness") { out = 9; return true; }
+  return false;
 }
 
 }  // namespace
@@ -115,6 +149,19 @@ JointFollowerController::state_interface_configuration() const
   // so we can read the Coriolis force vector for feedforward in update().
   for (const auto & name : franka_robot_model_->get_state_interface_names()) {
     config.names.push_back(name);
+  }
+  // Cross-arm capsule avoidance additionally reads the SIBLING arm's model
+  // (<other_arm_prefix>/robot_model + /robot_state). ros2_control state
+  // interfaces are non-exclusive, and this deployment runs a single controller
+  // manager over all three hardware components, so both arms' follower instances
+  // can hold the same pair concurrently. Only claimed when the cross-arm half is
+  // configured -- claiming an interface that does not exist makes the controller
+  // manager REFUSE activation outright, which is why this is opt-in per config
+  // rather than on by default.
+  if (franka_robot_model_other_ != nullptr) {
+    for (const auto & name : franka_robot_model_other_->get_state_interface_names()) {
+      config.names.push_back(name);
+    }
   }
   return config;
 }
@@ -304,6 +351,88 @@ CallbackReturn JointFollowerController::on_init()
     auto_declare<double>("safety_stiffness_cartesian_pos", 200.0);
     auto_declare<double>("safety_stiffness_joint_pos", 50.0);
     auto_declare<double>("safety_stiffness_joint_vel", 20.0);
+
+    // --- Capsule collision avoidance (fr3_mobile_duo) ---
+    // Gates ONLY the cartesian workspace box inside computeSafetyTorque_. The
+    // joint-position and joint-velocity reflexes stay unconditional. Default
+    // true == the historical behavior, so fr3_droid needs no YAML change.
+    auto_declare<bool>("cartesian_box_active", true);
+    // Default false: the whole feature is opt-in, and every default below is
+    // inert until it is switched on.
+    auto_declare<bool>("collision_avoidance.enabled", false);
+    // Gain names/defaults mirror the self-collision block of
+    // SafeGravityCompensationController (k_selfcol / d_active / kd_selfcol), which
+    // is the same reflex applied to a different pair of bodies.
+    auto_declare<double>("collision_avoidance.stiffness", 200.0);
+    auto_declare<double>("collision_avoidance.activation_distance", 0.05);
+    auto_declare<double>("collision_avoidance.damping", 20.0);
+    // Authority budget on the SUMMED torque (see
+    // collision_avoidance::scaleAndClampTorque): per-pair saturation does not
+    // bound a 97-pair sum. Defaults are SafeGravityCompensationController's own
+    // safety_scale / tau_safety_max, which are the only numbers on this rig that
+    // have ever been felt on hardware.
+    auto_declare<double>("collision_avoidance.scale", 0.2);
+    auto_declare<std::vector<double>>("collision_avoidance.tau_max",
+                                      {20.0, 20.0, 20.0, 20.0, 3.0, 3.0, 3.0});
+    // ros2 params cannot express a list of structs, so a capsule set is a string
+    // array of names plus per-name sub-parameters -- identical idiom to
+    // safe_gravity_compensation_controller's capsule_names/capsules.<n>.*.
+    const auto capsule_names = auto_declare<std::vector<std::string>>(
+      "collision_avoidance.capsule_names", std::vector<std::string>{});
+    for (const auto & n : capsule_names) {
+      auto_declare<std::string>("collision_avoidance.capsules." + n + ".frame", "");
+      auto_declare<std::vector<double>>("collision_avoidance.capsules." + n + ".p_a",
+                                        {0.0, 0.0, 0.0});
+      auto_declare<std::vector<double>>("collision_avoidance.capsules." + n + ".p_b",
+                                        {0.0, 0.0, 0.0});
+      auto_declare<double>("collision_avoidance.capsules." + n + ".radius", 0.0);
+    }
+    auto_declare<bool>("collision_avoidance.cross_arm.enabled", false);
+    // FULL interface prefix of the sibling arm, e.g. "right_fr3v2" -- the same
+    // string the hardware exports as "<prefix>/robot_model".
+    auto_declare<std::string>("collision_avoidance.cross_arm.other_arm_prefix", "");
+    // Leave EMPTY to reuse this arm's own capsule table verbatim: both arms on
+    // this carriage are FR3v2, so one geometry table describes both. Overridable
+    // for the day the rig becomes heterogeneous.
+    const auto other_capsule_names = auto_declare<std::vector<std::string>>(
+      "collision_avoidance.cross_arm.capsule_names", std::vector<std::string>{});
+    for (const auto & n : other_capsule_names) {
+      auto_declare<std::string>("collision_avoidance.cross_arm.capsules." + n + ".frame", "");
+      auto_declare<std::vector<double>>("collision_avoidance.cross_arm.capsules." + n + ".p_a",
+                                        {0.0, 0.0, 0.0});
+      auto_declare<std::vector<double>>("collision_avoidance.cross_arm.capsules." + n + ".p_b",
+                                        {0.0, 0.0, 0.0});
+      auto_declare<double>("collision_avoidance.cross_arm.capsules." + n + ".radius", 0.0);
+    }
+    // This arm's base pose in the carriage (mount_link) frame, and the sibling
+    // arm's. rpy is the URDF convention R = Rz(yaw) Ry(pitch) Rx(roll). Both are
+    // rigid on the same carriage, so their relative transform -- the only thing
+    // the hot path needs -- is constant and is composed once in on_configure.
+    // Identity defaults mean "mount_link == this arm's base frame".
+    auto_declare<std::vector<double>>("collision_avoidance.mount_transform.xyz",
+                                      {0.0, 0.0, 0.0});
+    auto_declare<std::vector<double>>("collision_avoidance.mount_transform.rpy",
+                                      {0.0, 0.0, 0.0});
+    auto_declare<std::vector<double>>(
+      "collision_avoidance.cross_arm.other_mount_transform.xyz", {0.0, 0.0, 0.0});
+    auto_declare<std::vector<double>>(
+      "collision_avoidance.cross_arm.other_mount_transform.rpy", {0.0, 0.0, 0.0});
+    // Static obstacles, endpoints in the MOUNT_LINK frame (they describe carriage
+    // furniture, not arm geometry); transformed into this arm's base frame once
+    // in on_configure.
+    const auto obstacle_names = auto_declare<std::vector<std::string>>(
+      "collision_avoidance.obstacle_names", std::vector<std::string>{});
+    for (const auto & n : obstacle_names) {
+      auto_declare<std::vector<double>>("collision_avoidance.obstacles." + n + ".p_a",
+                                        {0.0, 0.0, 0.0});
+      auto_declare<std::vector<double>>("collision_avoidance.obstacles." + n + ".p_b",
+                                        {0.0, 0.0, 0.0});
+      auto_declare<double>("collision_avoidance.obstacles." + n + ".radius", 0.0);
+    }
+    // "own_capsule:other_body", where other_body is a cross-arm capsule name or
+    // an obstacle name.
+    auto_declare<std::vector<std::string>>("collision_avoidance.pairs_excluded",
+                                           std::vector<std::string>{});
   } catch (const std::exception & e) {
     fprintf(stderr, "Exception thrown during init stage with message: %s \n", e.what());
     return CallbackReturn::ERROR;
@@ -479,6 +608,12 @@ CallbackReturn JointFollowerController::on_configure(
               joint_vel_safety_limit_(3), joint_vel_safety_limit_(4), joint_vel_safety_limit_(5),
               joint_vel_safety_limit_(6));
 
+  // --- Capsule collision avoidance (fr3_mobile_duo) ---
+  cartesian_box_active_ = get_node()->get_parameter("cartesian_box_active").as_bool();
+  if (!configureCollisionAvoidance_()) {
+    return CallbackReturn::FAILURE;
+  }
+
   tau_filtered_.setZero();
 
   // Prepopulate the edge-trigger keys the safety reflex uses (W2), exactly like
@@ -547,6 +682,40 @@ CallbackReturn JointFollowerController::on_activate(
     return CallbackReturn::FAILURE;
   }
 
+  // Cross-arm fail-safe (W-style edge-triggered, logs once): if the sibling arm's
+  // model interfaces cannot be assigned, run WITHOUT the arm-vs-arm half rather
+  // than refusing to activate. Losing this arm entirely is strictly worse than
+  // losing one of its two repellers -- the spine-column obstacle and every joint
+  // reflex keep working, and the sibling arm's own instance still pushes its half
+  // of any arm-vs-arm pair. Note the honest limit of this guard: if the
+  // interfaces do not EXIST at all, the controller manager rejects the activation
+  // before on_activate is ever called, which is why cross_arm.enabled is opt-in
+  // per deployment instead of on by default.
+  cross_arm_active_ = false;
+  cross_arm_assign_fault_ = false;
+  cross_arm_read_fault_ = false;
+  collision_nan_fault_ = false;
+  collision_cycle_count_ = 0;
+  if (collision_cross_arm_requested_) {
+    cross_arm_active_ = franka_robot_model_other_->assign_loaned_state_interfaces(state_interfaces_);
+    if (!cross_arm_active_) {
+      // MUST release even though the assign FAILED. get_ordered_interfaces
+      // (ros2_control controller_interface/helpers.hpp) APPENDS whatever it did
+      // find and never clears on the failure path, so the partial set stays held
+      // -- and because release only ever happens in on_deactivate, the next
+      // activation appends on top of dangling references from the last one and
+      // the count grows without bound. Observed: 1 held after the first failed
+      // activation, 3 after the second, cross-arm permanently unrecoverable.
+      franka_robot_model_other_->release_interfaces();
+      cross_arm_assign_fault_ = true;
+      RCLCPP_ERROR(get_node()->get_logger(),
+                   "Failed to assign the sibling arm's Franka model/state interfaces; "
+                   "arm-vs-arm collision avoidance is DISABLED for this activation "
+                   "(static obstacles and joint reflexes stay active)");
+    }
+  }
+  collision_world_.setCrossArmEnabled(cross_arm_active_);
+
   // "HOLDING", not "FOLLOWING": when sync_after_activation_ is false the target
   // buffer was just reset to invalid above, so the first update() cycle takes
   // the "no valid target yet" branch and publishes "HOLDING" itself. Publishing
@@ -561,6 +730,16 @@ CallbackReturn JointFollowerController::on_deactivate(
 {
   accepting_targets_.store(false, std::memory_order_release);
   franka_robot_model_->release_interfaces();
+  // Unconditional whenever the second model EXISTS -- not gated on
+  // cross_arm_active_. A failed assign still leaves partially-held loans (see
+  // on_activate), so gating the release on success is precisely how they would
+  // accumulate across activations. release_interfaces() is a bare clear() and is
+  // safe to call when nothing is held.
+  if (franka_robot_model_other_ != nullptr) {
+    franka_robot_model_other_->release_interfaces();
+  }
+  cross_arm_active_ = false;
+  collision_world_.setCrossArmEnabled(false);
 
   publishSyncState_("INACTIVE");
 
@@ -694,26 +873,38 @@ auto JointFollowerController::computeSafetyTorque_() -> Vector7d
   // panda_hand_tcp offset (that correction lives only in the policy-side
   // impedance controller); replicating the policy's safety torque exactly means
   // replicating that frame choice too, not "fixing" it to be tcp-consistent.
-  std::array<double, 16> ee_pose_array =
-    franka_robot_model_->getPoseMatrix(franka::Frame::kEndEffector);
-  Eigen::Map<const Eigen::Matrix<double, 4, 4>> O_T_EE(ee_pose_array.data());
-  Eigen::Vector3d ee_pos = O_T_EE.block<3, 1>(0, 3);
+  //
+  // cartesian_box_active_ gates ONLY this block (default true). The box is an
+  // axis-aligned volume in the ARM'S OWN base frame, derived on an upright
+  // single-arm rig; on the fr3_duo carriage the arm base is rotated ~52 deg away
+  // from the carriage vertical, so the same numbers cut across the reachable
+  // workspace at an angle and protect nothing that is actually there. The
+  // fr3_mobile_duo deployment turns it off and switches on the capsule repeller
+  // at the bottom of this function instead. The assignment (not +=) below is kept
+  // deliberately: safety_torque is still exactly zero at this point, so the
+  // enabled path stays bit-identical to the pre-gate code.
+  if (cartesian_box_active_) {
+    std::array<double, 16> ee_pose_array =
+      franka_robot_model_->getPoseMatrix(franka::Frame::kEndEffector);
+    Eigen::Map<const Eigen::Matrix<double, 4, 4>> O_T_EE(ee_pose_array.data());
+    Eigen::Vector3d ee_pos = O_T_EE.block<3, 1>(0, 3);
 
-  Eigen::Vector3d force_xyz = Eigen::Vector3d::Zero();
-  computeSafetyReflex_(ee_pos, cartesian_pos_lower_, cartesian_pos_upper_, false,
-                       force_xyz, margin_cartesian_pos_, k_cartesian_pos_, "EE position");
+    Eigen::Vector3d force_xyz = Eigen::Vector3d::Zero();
+    computeSafetyReflex_(ee_pos, cartesian_pos_lower_, cartesian_pos_upper_, false,
+                         force_xyz, margin_cartesian_pos_, k_cartesian_pos_, "EE position");
 
-  std::array<double, 42> jac_array =
-    franka_robot_model_->getZeroJacobian(franka::Frame::kEndEffector);
-  Eigen::Map<const Eigen::Matrix<double, 6, 7>> J_ee(jac_array.data());
+    std::array<double, 42> jac_array =
+      franka_robot_model_->getZeroJacobian(franka::Frame::kEndEffector);
+    Eigen::Map<const Eigen::Matrix<double, 6, 7>> J_ee(jac_array.data());
 
-  // Cartesian force -> joint torque via Jᵀ (world-frame force mapped through the
-  // kEndEffector Jacobian's transpose), matching franka_panda_client.cpp:339-347
-  // exactly (force_vec = [force_xyz; 0,0,0], torque_vec = Jᵀ * force_vec).
-  Eigen::Matrix<double, 6, 1> force_vec;
-  force_vec.head<3>() = force_xyz;
-  force_vec.tail<3>().setZero();
-  safety_torque = J_ee.transpose() * force_vec;
+    // Cartesian force -> joint torque via Jᵀ (world-frame force mapped through the
+    // kEndEffector Jacobian's transpose), matching franka_panda_client.cpp:339-347
+    // exactly (force_vec = [force_xyz; 0,0,0], torque_vec = Jᵀ * force_vec).
+    Eigen::Matrix<double, 6, 1> force_vec;
+    force_vec.head<3>() = force_xyz;
+    force_vec.tail<3>().setZero();
+    safety_torque = J_ee.transpose() * force_vec;
+  }
 
   // Joint position limits (measured q). Same pure-spring form as the cartesian
   // term above (no damping term -- checkStateLimits/computeSafetyReflex has none).
@@ -733,7 +924,355 @@ auto JointFollowerController::computeSafetyTorque_() -> Vector7d
   // safety torque there -- it only feeds the hard-limit throw/log path, which we
   // already don't replicate (see computeSafetyReflex_ below). There is no torque
   // effect being left out.
+
+  // Capsule repulsion against the sibling arm and the carriage's static
+  // obstacles. Inert (early return) unless collision_avoidance.enabled, which is
+  // what keeps fr3_droid's safety torque bit-identical without a YAML change.
+  addCollisionAvoidanceTorque_(safety_torque);
   return safety_torque;
+}
+
+bool JointFollowerController::configureCollisionAvoidance_()
+{
+  namespace ca = collision_avoidance;
+  auto logger = get_node()->get_logger();
+  auto params = [this](const std::string & name) { return get_node()->get_parameter(name); };
+  // as_string_array() hands back a reference INTO the rclcpp::Parameter, and
+  // params() returns that Parameter by value -- iterating the reference directly
+  // would iterate a destroyed temporary. Always materialise a copy first.
+  auto string_array = [&params](const std::string & name) -> std::vector<std::string> {
+    return params(name).as_string_array();
+  };
+
+  collision_avoidance_enabled_ =
+    params("collision_avoidance.enabled").as_bool();
+  collision_cross_arm_requested_ = false;
+  cross_arm_active_ = false;
+  franka_robot_model_other_.reset();
+  if (!collision_avoidance_enabled_) {
+    return true;
+  }
+
+  ca::Gains gains;
+  gains.stiffness = params("collision_avoidance.stiffness").as_double();
+  gains.activation_distance = params("collision_avoidance.activation_distance").as_double();
+  gains.damping = params("collision_avoidance.damping").as_double();
+
+  // Authority budget. Validated here rather than trusted: a scale outside [0, 1]
+  // or a non-positive cap would either hand the repeller more authority than the
+  // impedance law or invert the clamp range.
+  collision_scale_ = params("collision_avoidance.scale").as_double();
+  if (!std::isfinite(collision_scale_) || collision_scale_ < 0.0 || collision_scale_ > 1.0) {
+    RCLCPP_FATAL(logger, "collision_avoidance.scale must be finite in [0.0, 1.0] (got %f)",
+                 collision_scale_);
+    return false;
+  }
+  const auto tau_max = params("collision_avoidance.tau_max").as_double_array();
+  if (static_cast<int>(tau_max.size()) != num_joints) {
+    RCLCPP_FATAL(logger, "collision_avoidance.tau_max must be size %d (got %zu)", num_joints,
+                 tau_max.size());
+    return false;
+  }
+  for (int i = 0; i < num_joints; ++i) {
+    if (!(tau_max.at(i) > 0.0)) {
+      RCLCPP_FATAL(logger, "collision_avoidance.tau_max[%d] must be > 0 (got %f)", i,
+                   tau_max.at(i));
+      return false;
+    }
+    collision_tau_max_(i) = tau_max.at(i);
+  }
+
+  // Reads one `<names_param>` + `<prefix><name>.frame/p_a/p_b/radius` capsule
+  // table. Configure-time only, so the allocations here are fine.
+  auto load_capsules = [&](const std::string & names_param, const std::string & prefix,
+                           std::vector<ca::CapsuleSpec> & out) -> bool {
+    out.clear();
+    for (const auto & n : string_array(names_param)) {
+      ca::CapsuleSpec spec;
+      spec.name = n;
+      const std::string frame_str = params(prefix + n + ".frame").as_string();
+      if (!parseCapsuleFrameIndex(frame_str, spec.frame)) {
+        RCLCPP_FATAL(logger,
+                     "collision_avoidance capsule \"%s\": frame \"%s\" is not one of "
+                     "joint1..joint7, flange, endeffector/ee, stiffness",
+                     n.c_str(), frame_str.c_str());
+        return false;
+      }
+      const auto pa = params(prefix + n + ".p_a").as_double_array();
+      const auto pb = params(prefix + n + ".p_b").as_double_array();
+      if (pa.size() != 3 || pb.size() != 3) {
+        RCLCPP_FATAL(logger, "collision_avoidance capsule \"%s\": p_a/p_b must be size 3 "
+                             "(got %zu/%zu)", n.c_str(), pa.size(), pb.size());
+        return false;
+      }
+      spec.p_a = Eigen::Vector3d(pa.at(0), pa.at(1), pa.at(2));
+      spec.p_b = Eigen::Vector3d(pb.at(0), pb.at(1), pb.at(2));
+      spec.radius = params(prefix + n + ".radius").as_double();
+      out.push_back(std::move(spec));
+    }
+    return true;
+  };
+
+  std::vector<ca::CapsuleSpec> own_capsules;
+  if (!load_capsules("collision_avoidance.capsule_names", "collision_avoidance.capsules.",
+                     own_capsules)) {
+    return false;
+  }
+  if (own_capsules.empty()) {
+    RCLCPP_FATAL(logger,
+                 "collision_avoidance.enabled is true but collision_avoidance.capsule_names is "
+                 "empty -- the repeller would silently protect nothing");
+    return false;
+  }
+
+  // xyz/rpy pair -> rigid transform. rpy is the URDF convention
+  // R = Rz(yaw) Ry(pitch) Rx(roll); see collision_avoidance::rotationFromRpy.
+  auto load_transform = [&](const std::string & prefix, Eigen::Isometry3d & out) -> bool {
+    const auto xyz = params(prefix + ".xyz").as_double_array();
+    const auto rpy = params(prefix + ".rpy").as_double_array();
+    if (xyz.size() != 3 || rpy.size() != 3) {
+      RCLCPP_FATAL(logger, "%s.xyz/.rpy must be size 3 (got %zu/%zu)", prefix.c_str(),
+                   xyz.size(), rpy.size());
+      return false;
+    }
+    out = ca::isometryFromXyzRpy(Eigen::Vector3d(xyz.at(0), xyz.at(1), xyz.at(2)),
+                                 Eigen::Vector3d(rpy.at(0), rpy.at(1), rpy.at(2)));
+    return true;
+  };
+
+  Eigen::Isometry3d T_mount_from_own = Eigen::Isometry3d::Identity();
+  if (!load_transform("collision_avoidance.mount_transform", T_mount_from_own)) {
+    return false;
+  }
+  const Eigen::Isometry3d T_own_from_mount = T_mount_from_own.inverse();
+
+  // --- cross-arm half ---
+  std::vector<ca::CapsuleSpec> other_capsules;
+  Eigen::Isometry3d T_own_from_other = Eigen::Isometry3d::Identity();
+  const bool cross_arm = params("collision_avoidance.cross_arm.enabled").as_bool();
+  if (cross_arm) {
+    const std::string other_prefix =
+      params("collision_avoidance.cross_arm.other_arm_prefix").as_string();
+    if (other_prefix.empty()) {
+      RCLCPP_FATAL(logger, "collision_avoidance.cross_arm.enabled requires "
+                           "collision_avoidance.cross_arm.other_arm_prefix (e.g. \"right_fr3v2\")");
+      return false;
+    }
+    if (!load_capsules("collision_avoidance.cross_arm.capsule_names",
+                       "collision_avoidance.cross_arm.capsules.", other_capsules)) {
+      return false;
+    }
+    if (other_capsules.empty()) {
+      // Both arms on this carriage are FR3v2, so the geometry table is shared;
+      // an empty cross-arm table means "same arm, same capsules" rather than
+      // "no cross-arm geometry" (which would silently disable the whole half).
+      other_capsules = own_capsules;
+    }
+
+    Eigen::Isometry3d T_mount_from_other = Eigen::Isometry3d::Identity();
+    if (!load_transform("collision_avoidance.cross_arm.other_mount_transform",
+                        T_mount_from_other)) {
+      return false;
+    }
+    // Both arm bases are bolted to the SAME carriage, so this composition is a
+    // constant -- it does not depend on the lift height, the base pose or either
+    // arm's joints. That is the whole reason a per-cycle TF lookup (which the RT
+    // thread must never do) is unnecessary here.
+    T_own_from_other = T_own_from_mount * T_mount_from_other;
+
+    franka_robot_model_other_ = std::make_unique<franka_semantic_components::FrankaRobotModel>(
+      other_prefix + "/robot_model", other_prefix + "/robot_state");
+    collision_cross_arm_requested_ = true;
+    RCLCPP_INFO(logger,
+                "collision_avoidance cross-arm: other_prefix=%s, base offset in this arm's "
+                "frame = [%f, %f, %f] m",
+                other_prefix.c_str(), T_own_from_other.translation().x(),
+                T_own_from_other.translation().y(), T_own_from_other.translation().z());
+  }
+
+  // --- static obstacles (given in mount_link, stored in this arm's base frame) ---
+  std::vector<ca::StaticCapsule> obstacles;
+  for (const auto & n : string_array("collision_avoidance.obstacle_names")) {
+    ca::StaticCapsule obs;
+    obs.name = n;
+    const auto pa = params("collision_avoidance.obstacles." + n + ".p_a").as_double_array();
+    const auto pb = params("collision_avoidance.obstacles." + n + ".p_b").as_double_array();
+    if (pa.size() != 3 || pb.size() != 3) {
+      RCLCPP_FATAL(logger, "collision_avoidance obstacle \"%s\": p_a/p_b must be size 3 "
+                           "(got %zu/%zu)", n.c_str(), pa.size(), pb.size());
+      return false;
+    }
+    obs.p_a = Eigen::Vector3d(pa.at(0), pa.at(1), pa.at(2));
+    obs.p_b = Eigen::Vector3d(pb.at(0), pb.at(1), pb.at(2));
+    obs.radius = params("collision_avoidance.obstacles." + n + ".radius").as_double();
+    obstacles.push_back(ca::transformCapsule(T_own_from_mount, obs));
+  }
+
+  // --- excluded pairs ("own_capsule:other_body") ---
+  std::vector<std::pair<std::string, std::string>> excluded;
+  for (const auto & s : string_array("collision_avoidance.pairs_excluded")) {
+    const auto colon = s.find(':');
+    if (colon == std::string::npos) {
+      RCLCPP_FATAL(logger,
+                   "collision_avoidance.pairs_excluded entry \"%s\" must be "
+                   "\"own_capsule:other_body\"", s.c_str());
+      return false;
+    }
+    excluded.emplace_back(s.substr(0, colon), s.substr(colon + 1));
+  }
+
+  std::string error;
+  if (!collision_world_.configure(own_capsules, other_capsules, obstacles, T_own_from_other,
+                                  gains, excluded, &error)) {
+    RCLCPP_FATAL(logger, "collision_avoidance configuration rejected: %s", error.c_str());
+    return false;
+  }
+  collision_world_.setCrossArmEnabled(false);  // armed in on_activate, after the assign
+
+  // Zero-init the per-frame scratch so an unreferenced frame slot can never be
+  // read as uninitialized memory if the capsule tables are ever edited.
+  for (auto & pose : own_frame_poses_) {
+    pose = Eigen::Matrix4d::Identity();
+  }
+  for (auto & pose : other_frame_poses_) {
+    pose = Eigen::Matrix4d::Identity();
+  }
+  for (auto & jac : own_frame_jacobians_) {
+    jac = collision_avoidance::Matrix6x7d::Zero();
+  }
+
+  // Repeller telemetry on its OWN topic. ~/state is the controller-coordinator's
+  // FOLLOWING/HOLDING contract and must stay single-purpose. Capacity is reserved
+  // once here so the snprintf-built payload assign never reallocates on the RT
+  // thread (same construction as safe_gravity's ~/safety_state).
+  collision_state_publisher_ = get_node()->create_publisher<std_msgs::msg::String>(
+    "~/collision_state", rclcpp::QoS(rclcpp::KeepLast(1)));
+  collision_state_rt_publisher_ =
+    std::make_shared<realtime_tools::RealtimePublisher<std_msgs::msg::String>>(
+      collision_state_publisher_);
+  collision_state_rt_publisher_->msg_.data.reserve(collision_state_buf_.size());
+
+  RCLCPP_INFO(logger,
+              "collision_avoidance enabled: capsules=%zu, cross_arm=%s, obstacles=%zu, "
+              "pairs=%zu, k=%f, d_active=%f, kd=%f, scale=%f, "
+              "tau_max=[%.1f, %.1f, %.1f, %.1f, %.1f, %.1f, %.1f] "
+              "(cartesian_box_active=%s)",
+              own_capsules.size(), cross_arm ? "true" : "false", obstacles.size(),
+              collision_world_.pairCount(), gains.stiffness, gains.activation_distance,
+              gains.damping, collision_scale_, collision_tau_max_(0), collision_tau_max_(1),
+              collision_tau_max_(2), collision_tau_max_(3), collision_tau_max_(4),
+              collision_tau_max_(5), collision_tau_max_(6),
+              cartesian_box_active_ ? "true" : "false");
+  return true;
+}
+
+void JointFollowerController::addCollisionAvoidanceTorque_(Vector7d & safety_torque)
+{
+  namespace ca = collision_avoidance;
+  if (!collision_avoidance_enabled_) {
+    return;
+  }
+
+  // One getPoseMatrix + getZeroJacobian per DISTINCT frame the capsule table
+  // references (shoulder and upper_arm both live on joint2, so a per-capsule loop
+  // would query libfranka nine times for eight frames). Same proven refresh
+  // pattern as SafeGravityCompensationController::update()'s self-collision block.
+  for (const int f : collision_world_.ownFramesUsed()) {
+    const std::array<double, 16> pose =
+      franka_robot_model_->getPoseMatrix(kFrameByIndex[static_cast<size_t>(f)]);
+    own_frame_poses_[static_cast<size_t>(f)] = Eigen::Map<const Eigen::Matrix4d>(pose.data());
+    const std::array<double, 42> jac =
+      franka_robot_model_->getZeroJacobian(kFrameByIndex[static_cast<size_t>(f)]);
+    own_frame_jacobians_[static_cast<size_t>(f)] =
+      Eigen::Map<const ca::Matrix6x7d>(jac.data());
+  }
+  collision_world_.updateOwn(own_frame_poses_, own_frame_jacobians_);
+
+  if (cross_arm_active_) {
+    // Everything read from the SECOND model is a cross-hardware-component read:
+    // that arm can fault, be deactivated or stop publishing independently of this
+    // one. A non-finite pose there must disable the cross-arm half for the cycle,
+    // never reach a commanded torque. Edge-triggered so a sustained fault logs one
+    // line, not one per millisecond.
+    bool other_finite = true;
+    for (const int f : collision_world_.otherFramesUsed()) {
+      const std::array<double, 16> pose =
+        franka_robot_model_other_->getPoseMatrix(kFrameByIndex[static_cast<size_t>(f)]);
+      other_frame_poses_[static_cast<size_t>(f)] = Eigen::Map<const Eigen::Matrix4d>(pose.data());
+      other_finite = other_finite && other_frame_poses_[static_cast<size_t>(f)].allFinite();
+    }
+    collision_world_.setCrossArmEnabled(other_finite);
+    if (other_finite) {
+      collision_world_.updateOther(other_frame_poses_);
+      cross_arm_read_fault_ = false;
+    } else if (!cross_arm_read_fault_) {
+      cross_arm_read_fault_ = true;
+      RCLCPP_ERROR(get_node()->get_logger(),
+                   "Non-finite pose from the sibling arm's robot model; skipping arm-vs-arm "
+                   "collision avoidance until it recovers");
+    }
+  }
+
+  const auto & contacts = collision_world_.computeRepulsion(dq_);
+  Vector7d tau = Vector7d::Zero();
+  for (const auto & contact : contacts) {
+    // J_pᵀ F: the world already built the point Jacobian of the own-side closest
+    // point (it needs it for the damping term), so it is not recomputed here.
+    tau.noalias() += contact.point_jacobian.transpose() * contact.force;
+  }
+
+  // Authority budget BEFORE the sum reaches the impedance torque. Each pair is
+  // saturated at k*2*d_active, but dozens of the 97 pairs can be active at once
+  // (a swept-configuration study over the real FR3 kinematics found 49 active,
+  // 780 N summed, 303 Nm on one joint), which rails the downstream torque clamp
+  // and decouples the command from the teleop target entirely. scale + per-joint
+  // cap is the same budget SafeGravityCompensationController::update() applies to
+  // its own safety torque.
+  tau = collision_avoidance::scaleAndClampTorque(tau, collision_scale_, collision_tau_max_);
+
+  // The world drops non-finite pairs individually, so reaching here with a
+  // non-finite sum means something upstream (dq, a Jacobian) went bad in a way
+  // the per-pair guards did not catch. Drop the whole contribution rather than
+  // poisoning the impedance torque; the joint reflexes still run. Checked AFTER
+  // the budget because std::clamp propagates NaN rather than filtering it.
+  if (!tau.allFinite()) {
+    if (!collision_nan_fault_) {
+      collision_nan_fault_ = true;
+      RCLCPP_ERROR(get_node()->get_logger(),
+                   "Non-finite collision-avoidance torque; contribution dropped");
+    }
+    return;
+  }
+  collision_nan_fault_ = false;
+  safety_torque += tau;
+
+  // Low-rate telemetry (10 Hz at 1 kHz control), same cycle gate as safe_gravity.
+  if ((++collision_cycle_count_ % 100) == 0) {
+    double max_abs_tau = 0.0;
+    for (int i = 0; i < num_joints; ++i) {
+      max_abs_tau = std::max(max_abs_tau, std::abs(tau(i)));
+    }
+    publishCollisionState_(collision_world_.minGap(), contacts.size(), max_abs_tau);
+  }
+}
+
+void JointFollowerController::publishCollisionState_(double min_gap, size_t active_contacts,
+                                                     double max_abs_tau)
+{
+  // RT-safe: non-blocking trylock (drop this 10 Hz sample if contended) and
+  // snprintf into the preallocated buffer -- no std::string/std::to_string heap
+  // traffic on the RT thread.
+  if (!collision_state_rt_publisher_ || !collision_state_rt_publisher_->trylock()) {
+    return;
+  }
+  std::snprintf(collision_state_buf_.data(), collision_state_buf_.size(),
+                "min_gap=%.4f active=%zu max_tau=%.3f cross_arm=%s pairs=%zu",
+                min_gap, active_contacts, max_abs_tau,
+                collision_world_.crossArmEnabled() ? "on" : "off",
+                collision_world_.pairCount());
+  // assign() reuses the capacity reserved in on_configure (no reallocation).
+  collision_state_rt_publisher_->msg_.data.assign(collision_state_buf_.data());
+  collision_state_rt_publisher_->unlockAndPublish();
 }
 
 void JointFollowerController::computeSafetyReflex_(

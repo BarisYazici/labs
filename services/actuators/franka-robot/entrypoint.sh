@@ -23,4 +23,10 @@ cp "${CONFIG_BASENAME}.yml" "${CFG}"
 # For debugging:
 # sleep infinity
 
-ros2 launch franka_follower_controllers "${LAUNCH_FILE}" config_file:="${CFG}"
+# Optional extra `name:=value` launch arguments, word-split on purpose. Empty by
+# default, so the fr3_droid command line is byte-identical to before this existed.
+# fr3_mobile_duo uses it for the single-arm degraded mode
+# (LAUNCH_ARGS="cross_arm_collision:=false" when one FR3 is powered off) -- see
+# deployments/fr3_mobile_duo/README.md.
+# shellcheck disable=SC2086
+ros2 launch franka_follower_controllers "${LAUNCH_FILE}" config_file:="${CFG}" ${LAUNCH_ARGS:-}
