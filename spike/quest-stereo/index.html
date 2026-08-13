@@ -69,6 +69,55 @@
       // One socket per eye. Only the newest blob matters, so a late frame is dropped
       // rather than queued.
       const streams = {}
+      
+      // ---- pose uplink ------------------------------------------------------
+      const POSE_PORT = 4102
+      let poseSocket = null
+      let posesSent = 0
+
+      function connectPoses() {
+        const proto = location.protocol === 'https:' ? 'wss:' : 'ws:'
+        poseSocket = new WebSocket(`${proto}//${location.hostname}:${POSE_PORT}`)
+        poseSocket.onclose = () => setTimeout(connectPoses, 1000)
+        poseSocket.onerror = () => {}
+      }
+      connectPoses()
+
+      function handPayload(source, frame, refSpace) {
+        // gripSpace is the held-controller pose; targetRaySpace points instead.
+        if (!source.gripSpace) return null
+        const pose = frame.getPose(source.gripSpace, refSpace)
+        if (!pose) return null
+        const pad = source.gamepad
+        const button = (i) => (pad && pad.buttons[i]) || { pressed: false, value: 0 }
+        const axis = (i) => (pad && typeof pad.axes[i] === 'number' ? pad.axes[i] : 0)
+        return {
+          matrix: Array.from(pose.transform.matrix), // column-major; server transposes
+          squeeze: button(1).pressed,
+          squeezeValue: button(1).value,
+          trigger: button(0).value,
+          triggerPressed: button(0).pressed,
+          stickClick: button(3).pressed,
+          stick: [axis(2), axis(3)],
+          face1: button(4).pressed,
+          face2: button(5).pressed,
+        }
+      }
+
+      function sendPoses(frame, refSpace) {
+        if (!poseSocket || poseSocket.readyState !== WebSocket.OPEN) return
+        const hands = {}
+        for (const source of frame.session.inputSources) {
+          if (source.handedness !== 'left' && source.handedness !== 'right') continue
+          const payload = handPayload(source, frame, refSpace)
+          if (payload) hands[source.handedness] = payload
+        }
+        // Send both hands or neither: the server drops partial frames anyway, and
+        // sending one hand would just burn bandwidth.
+        if (!hands.left || !hands.right) return
+        poseSocket.send(JSON.stringify({ hands }))
+        posesSent += 1
+      }
       for (const eye of EYES) {
         streams[eye] = {
           bitmap: null,
@@ -154,7 +203,7 @@
       // someone to wear the headset and read the overlay.
       setInterval(() => {
         const parts = EYES.map((e) => `${e}=${streams[e].count}f/${streams[e].hz.toFixed(1)}Hz`)
-        console.log(`QSPIKE ${parts.join(' ')} xr=${xrState} frames_rendered=${xrFrames}`)
+        console.log(`QSPIKE ${parts.join(' ')} xr=${xrState} frames_rendered=${xrFrames} poses=${posesSent}`)
       }, 2000)
 
       // ---- WebXR ------------------------------------------------------------
@@ -271,6 +320,8 @@
         const pose = frame.getViewerPose(xrRefSpace)
         if (!pose) return
         xrFrames += 1
+        
+        sendPoses(frame, xrRefSpace)
 
         const layer = session.renderState.baseLayer
         gl.bindFramebuffer(gl.FRAMEBUFFER, layer.framebuffer)
