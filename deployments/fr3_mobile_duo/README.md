@@ -310,13 +310,38 @@ from the description rather than guessed or re-derived from a xacro grep. Source
 | left | `[-0.89334809, -0.17456074, -0.46334506]` |
 | right | `[ 0.89334809, -0.17456074,  0.46334506]` |
 
-`R = Rz(yaw) @ Ry(pitch) @ Rx(roll)` (URDF `<origin rpy>` convention); `Rᵀ` is applied to the
-VRPolicy action's linear `[0:3]` and angular `[3:6]` parts, after `rmat_reorder` and before IK
-(`franka_vr.arm_pipeline.apply_base_rotation`). `rmat_reorder` stays the global VR-convention value
-`[-3, -1, 2, 4]` for both arms — the ~-10° pitch shared by both arms proves the mount rotation is a
-general rotation, which a signed permutation cannot express. Hardware validation in Task 25 Stage 4
-refines these numbers only if they prove wrong; re-read `kinematics.yaml` rather than guessing if
-the description commit ever moves.
+`R = Rz(yaw) @ Ry(pitch) @ Rx(roll)` (URDF `<origin rpy>` convention) is this arm's base frame
+expressed in the **nominal frame N**, where N ≡ the platform `base_link` — the upright frame
+`rmat_reorder` maps the headset into. The platform is assumed **level**: base tilt (uneven floor,
+suspension sag) is not modelled anywhere in this stack.
+
+The correction is applied on **both sides of VRPolicy**, and both halves are required:
+
+1. **Before** `VRPolicy.forward()`, the measured robot pose (`robot_state["cartesian_position"]`,
+   i.e. `O_T_EE` in `<arm>_link0`) is rotated **by `R`** into N
+   (`franka_vr.arm_pipeline.rotate_pose_to_nominal`). VRPolicy computes
+   `pos_action = target_pos_offset − robot_pos_offset`, and its `target_pos_offset` is a hand delta
+   in N — so the robot offset it subtracts must be in N too. Feeding the arm-frame pose mixes two
+   frames inside that one subtraction; the `Rᵀ` in step 2 then over-rotates the feedback term, the
+   correction degenerates to a no-op at steady state (the arm moves by the raw N-frame *numbers* in
+   its own frame), and at mount angles ≥ 90° the error dynamics `ė = −K·Rᵀ·e` go marginal/divergent.
+2. **After** `VRPolicy.forward()`, `Rᵀ` is applied to the action's linear `[0:3]` and angular
+   `[3:6]` parts (`franka_vr.arm_pipeline.apply_base_rotation`) — after `rmat_reorder`, before the
+   IK, which solves in the arm frame. With both deltas in N the subtraction is coherent and steady
+   state is `Rᵀ @ (hand delta)` in arm coordinates, which is what a rotated mount should track.
+
+Joint positions/velocities and the gripper are frame-agnostic and are never rotated; the IK and the
+follower keep working entirely in the arm frame. `info["target_cartesian_position"]` comes back out
+of VRPolicy in N, so it is rotated back with `rotate_pose_from_nominal` before publishing — the
+`PoseStamped` on `arm.<key>.cartesian_topic` is stamped `frame_id: <arm>_link0` and must agree with
+it. The identity rotation (fr3_droid, single arm) short-circuits both steps, so that path is
+unchanged. `tests/test_arm_pipeline.py` pins the closed-loop behaviour, including a regression fence
+against reverting to the post-VRPolicy-only wiring.
+
+`rmat_reorder` stays the global VR-convention value `[-3, -1, 2, 4]` for both arms — the ~-10° pitch
+shared by both arms proves the mount rotation is a general rotation, which a signed permutation
+cannot express. Hardware validation in Task 25 Stage 4 refines these numbers only if they prove
+wrong; re-read `kinematics.yaml` rather than guessing if the description commit ever moves.
 
 **No values were re-tuned during the Task 20 phase-2 gate.** Steps 6-8, 10 and 11 of that gate
 (per-arm grip engage, motion direction, single-arm parity, base gate, drive-while-engaged) all need a

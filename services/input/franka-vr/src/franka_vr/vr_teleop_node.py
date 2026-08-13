@@ -50,6 +50,8 @@ from franka_vr.arm_pipeline import (
     base_rotation_matrix,
     legacy_arm_config,
     resolve_rmat_reorder,
+    rotate_pose_from_nominal,
+    rotate_pose_to_nominal,
     tick_all_arms,
 )
 from franka_vr.ui_events import QuestUIEventRepeater
@@ -150,10 +152,14 @@ class _ArmPipeline:
             gripper_action_gain=cfg.gripper_action_gain,
             oculus_reader=oculus_reader,
         )
-        #  Precomputed R^T for the mount correction. None when the rotation is the
+        #  Mount correction, BOTH directions. R takes this arm's base frame into the
+        #  nominal frame N (the platform base_link that rmat_reorder maps the headset
+        #  into); R^T takes N back into the arm. Both are None when the rotation is the
         #  identity, so the single-arm path does zero extra work and cannot drift.
         rot = base_rotation_matrix(cfg.base_rotation_rpy)
-        self.rot_t = None if np.allclose(rot, np.eye(3), atol=1e-12) else rot.T
+        identity = np.allclose(rot, np.eye(3), atol=1e-12)
+        self.rot = None if identity else rot
+        self.rot_t = None if identity else rot.T
         #  One solver + mapper per arm: QPIKSolver carries mutable MuJoCo state
         #  (mjModel/mjData), so sharing one instance across arms would interleave
         #  two arms' qpos into a single solve.
@@ -227,11 +233,33 @@ class _ArmPipeline:
             self.pub_control.publish(js)
             return vr_info
 
-        action7, info = self.vr.forward({"robot_state": robot_state}, include_info=True)
+        # FRAMES, both halves of the mount correction:
+        #   robot_state          -- ARM frame (cartesian_position is O_T_EE, i.e. in
+        #                           <arm>_link0). What the IK and the follower need.
+        #   vr_robot_state       -- NOMINAL frame N. VRPolicy's hand deltas are in N
+        #                           (that is what rmat_reorder maps the headset into),
+        #                           and it SUBTRACTS the robot's cartesian offset from
+        #                           them, so the robot pose it is fed must be in N too.
+        #                           Feeding the arm-frame pose mixes frames inside that
+        #                           subtraction and the R^T below then over-rotates the
+        #                           feedback term.
+        # Joint positions/velocities and the gripper are frame-agnostic and shared.
+        vr_robot_state = robot_state
+        if self.rot is not None:
+            vr_robot_state = dict(robot_state)
+            vr_robot_state["cartesian_position"] = rotate_pose_to_nominal(
+                robot_state["cartesian_position"], self.rot
+            )
+        action7, info = self.vr.forward({"robot_state": vr_robot_state}, include_info=True)
         if self.rot_t is not None:
-            # Mount correction: nominal upright base frame -> this arm's base frame.
-            # Applied AFTER VRPolicy's rmat_reorder remap and BEFORE the IK.
+            # Mount correction: nominal frame N -> this arm's base frame. Applied AFTER
+            # VRPolicy's rmat_reorder remap and BEFORE the IK, which solves in the arm
+            # frame. Paired with the pre-rotation above: with both deltas in N the
+            # subtraction is coherent and steady state is R^T @ (hand delta) in arm
+            # coordinates, which is what a rotated mount should track.
             action7 = apply_base_rotation(action7, self.rot_t)
+        # The mapper gets the ARM-frame dict: it reads joint_positions and hands the
+        # same dict to the QP-IK, which must keep solving in the arm frame.
         out = self.mapper.compute(action7, info, robot_state)
 
         js.position = out["q_target"].tolist()
@@ -246,7 +274,14 @@ class _ArmPipeline:
         pose = PoseStamped()
         pose.header.stamp = stamp
         pose.header.frame_id = self.cfg.frame_id
-        pos, quat = xyz_euler_to_pos_quat(out["target_cartesian"])
+        # out["target_cartesian"] is VRPolicy's info["target_cartesian_position"],
+        # so it is in whatever frame VRPolicy was fed -- N when the mount is rotated.
+        # header.frame_id is <arm>_link0, so bring it back to the ARM frame or the
+        # recorded/published pose contradicts its own frame_id.
+        target_cartesian = out["target_cartesian"]
+        if self.rot is not None:
+            target_cartesian = rotate_pose_from_nominal(target_cartesian, self.rot)
+        pos, quat = xyz_euler_to_pos_quat(target_cartesian)
         pose.pose.position.x, pose.pose.position.y, pose.pose.position.z = (
             float(pos[0]), float(pos[1]), float(pos[2])
         )
