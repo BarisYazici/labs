@@ -28,6 +28,20 @@ class FakeConnection:
         self.closed = True
 
 
+class RecordingSource:
+    """Records what consume_connection feeds it, so the intake contract is observable."""
+
+    def __init__(self):
+        self.submitted = []
+        self.disconnected = 0
+
+    def submit(self, payload):
+        self.submitted.append(payload)
+
+    def mark_disconnected(self):
+        self.disconnected += 1
+
+
 def _identity_column_major():
     return [
         1.0, 0.0, 0.0, 0.0,
@@ -73,10 +87,11 @@ def test_source_sees_a_frame_while_the_connection_is_open():
 
 
 def test_invalid_json_is_ignored_without_killing_the_connection():
-    source = WebXRPoseSource()
+    source = RecordingSource()
     asyncio.run(consume_connection(source, FakeConnection(["not json", _message()])))
-    # Both messages were consumed; the bad one did not raise.
-    assert source is not None
+    assert len(source.submitted) == 1, "the malformed frame should be dropped"
+    assert set(source.submitted[0]["hands"]) == {"right", "left"}, "the good frame after it must still arrive"
+    assert source.disconnected == 1
 
 
 def test_disconnect_marks_the_source_disconnected():
