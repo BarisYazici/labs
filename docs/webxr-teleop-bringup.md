@@ -1,0 +1,148 @@
+# WebXR Teleop Bring-up Procedure
+
+## 1. What this is
+
+One WebXR page in the Oculus Browser provides stereo video *and* controller poses, because the Quest runs a single immersive app and the teleop APK cannot coexist with a video view. The APK path remains the default and is unchanged.
+
+## 2. Ports and tunnels
+
+Video bridge on port 4100, poses on port 4102, both reached as `localhost` in the headset via `adb reverse` (which also satisfies WebXR's secure-context requirement without TLS). `franka-vr` uses `network_mode: host`, so no Docker port mapping is involved.
+
+## 3. Environment variables
+
+With defaults:
+
+- `VR_POSE_SOURCE` (default: `apk`) — set to `webxr` to switch to browser poses
+- `VR_DRY_RUN` (default: `false`) — set to `true` for safe testing
+- `VR_POSE_PORT` (default: `4102`) — pose WebSocket port
+- `VR_POSE_MAX_AGE_S` (default: `0.10`) — pose staleness timeout
+
+## 4. Step 1 — video only
+
+1. Start the stereo bridge:
+   ```bash
+   cd spike/quest-stereo
+   ./run.sh
+   ```
+
+2. In the headset: open Oculus Browser, navigate to `http://localhost:4100`
+
+3. Confirm the side-by-side 2D preview shows live stereo feeds
+
+4. Press **Enter VR** and verify immersive stereo works
+
+5. Run alignment verification:
+   ```bash
+   cd spike/quest-stereo
+   python3 verify_alignment.py
+   ```
+   Expected output:
+   ```
+   left  centre=+0.000 deg  edges=[...] 
+   right centre=+0.000 deg  edges=[...]
+   divergence between eyes: 0.0000 deg
+   PASS: both eyes agree and the image subtends the camera's own field of view
+   ```
+
+## 5. Step 2 — browser poses alone
+
+**IMPORTANT:** This step has NOT been exercised with a real headset — the Quest was disconnected during implementation. This is the first real test of browser-side pose uplink.
+
+1. Stop `franka-vr` or ensure `VR_POSE_SOURCE=apk` (default)
+
+2. Run pose echo:
+   ```bash
+   cd spike/quest-stereo  
+   python3 pose_echo.py --port 4102
+   ```
+
+3. In the headset: navigate to `http://localhost:4100`, press **Enter VR**
+
+4. Move the right controller and verify the motion table:
+   - Move right controller **right** → x increases
+   - Move right controller **up** → y increases  
+   - Move right controller **away from you** → z decreases
+   - **Squeeze grip** → RG=1
+   - **Pull trigger** → trig R rises
+   - **Push the stick** → note the sign (write it down)
+   - **Release everything** → RG=0 and stick reads (0.0, 0.0)
+
+5. Test the left controller stick and **write down both stick signs** — the right stick drives the base and the left stick Y-axis drives the lift.
+
+## 6. Step 3 — dry run through the real pipeline  
+
+1. Set environment variables:
+   ```bash
+   export VR_POSE_SOURCE=webxr
+   export VR_DRY_RUN=true
+   ```
+
+2. Start `franka-vr` with these settings
+
+3. In the headset: navigate to `http://localhost:4100`, press **Enter VR**
+
+4. **Why nothing can move:** The clutch is forced open so the arms publish measured-position HOLD, **and** the sticks are zeroed because the base and lift obey the sticks WITHOUT the clutch. A dry run that only opened the clutch would still drive the base across the room.
+
+5. Test movements — confirm:
+   - Arms stay at measured positions (HOLD)
+   - Base does not creep or move
+   - All poses flow through the system but no actuators respond
+
+## 7. Step 4 — first live test
+
+**SAFETY CRITICAL:** Follow this sequence exactly.
+
+1. **Temporarily lower the gain** in `deployments/fr3_mobile_duo/config_vr.yml`:
+   ```yaml
+   pos_action_gain: 2.0  # was 5.0 — TEMPORARY, must be reverted
+   ```
+
+2. Set environment:
+   ```bash
+   export VR_POSE_SOURCE=webxr  
+   export VR_DRY_RUN=false
+   ```
+
+3. **Engage ONE arm only** in the controller interface
+
+4. **E-stop in hand** at all times
+
+5. **Test with short grip taps** rather than sustained motion
+
+6. Verify the arm responds to controller poses with reduced sensitivity
+
+**Note:** This gain change is TEMPORARY and MUST be reverted after testing.
+
+## 8. Step 5 — restore and widen
+
+1. **Restore the gain** in `deployments/fr3_mobile_duo/config_vr.yml`:
+   ```yaml
+   pos_action_gain: 5.0  # restored from temporary 2.0
+   ```
+
+2. Restart `franka-vr` to load the restored configuration
+
+3. Engage the **second arm** once the first arm is proven stable
+
+4. Enable **base and lift last** since they move the whole robot
+
+## 9. What happens when the browser stops
+
+The staleness cascade:
+
+- **Pose source** reports no transforms after 0.10 s
+- **Control-source mux** falls back to measured-position HOLD at 0.5 s  
+- **Follower controller** latches `FAULT_HOLD` at 0.5 s
+- **Base and lift** zero at 0.3 s of stick staleness
+
+**Releasing the grip is always an immediate stop** because the grip is the clutch.
+
+## 10. Known limitations  
+
+- **One browser connection** is honoured at a time — a second page replaces the first
+- The page still lives under `spike/quest-stereo/`, which is labelled throwaway; promoting it is a separate decision
+- **The teleop APK steals the immersive session** — bring the browser back with:
+  ```bash
+  adb shell am start -a android.intent.action.VIEW -d http://localhost:4100 com.oculus.browser
+  ```
+- **First immersive session renders one frame then stalls** — end it and re-enter for healthy 90 fps

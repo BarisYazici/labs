@@ -336,6 +336,7 @@ those is roughly 900 Mbit/s on the wire and the publish rate degrades to 15-17 H
 
 - The Quest runs one immersive app at a time, so this viewer and the existing teleop APK
   cannot run simultaneously.
+- For the full operator bring-up procedure including WebXR teleop poses, see [`docs/webxr-teleop-bringup.md`](../../docs/webxr-teleop-bringup.md).
 - Per-eye rate halves from ~26 Hz to ~16 Hz when both eyes are subscribed, which points at a
   publisher-side encode/DDS limit rather than the network or the headset.
 - The image is head-locked (drawn in NDC per eye). Fine for a probe; a world-locked quad or a
