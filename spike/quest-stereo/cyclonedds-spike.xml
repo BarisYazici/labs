@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!--
+THROWAWAY SPIKE. Deliberately NOT deployments/common/cyclonedds.xml: that one pins the
+interface to 127.0.0.1 because every node is expected to share a host, whereas the ZED
+publishes from the robot PC over the wired network.
+
+The two tuning values come from Stereolabs' DDS guide and are the same ones the repo's own
+config carries; a 165 KB JPEG fragments into ~3 UDP datagrams and a small receive buffer
+drops fragments, which loses whole samples.
+-->
+<CycloneDDS
+  xmlns="https://cdds.io/config"
+  xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+>
+  <Domain Id="any">
+    <General>
+      <Interfaces>
+        <NetworkInterface autodetermine="true"/>
+      </Interfaces>
+      <MaxMessageSize>65500B</MaxMessageSize>
+    </General>
+    <Internal>
+      <SocketReceiveBufferSize min="10MB"/>
+    </Internal>
+  </Domain>
+</CycloneDDS>

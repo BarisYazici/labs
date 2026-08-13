@@ -1,0 +1,380 @@
+<!doctype html>
+<!-- THROWAWAY SPIKE: stereo ZED view on a Quest 3 via WebXR. -->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>ZED stereo -> Quest 3 (spike)</title>
+    <style>
+      body {
+        margin: 0;
+        background: #101014;
+        color: #e6e6ea;
+        font: 14px/1.5 system-ui, sans-serif;
+      }
+      header {
+        display: flex;
+        align-items: center;
+        gap: 16px;
+        padding: 12px 16px;
+      }
+      button {
+        padding: 10px 18px;
+        font-size: 16px;
+        border: 0;
+        border-radius: 6px;
+        background: #4f7cff;
+        color: #fff;
+        cursor: pointer;
+      }
+      button:disabled {
+        background: #3a3a44;
+        cursor: default;
+      }
+      #status {
+        font-variant-numeric: tabular-nums;
+      }
+      #preview {
+        display: flex;
+        gap: 8px;
+        padding: 0 16px;
+      }
+      #preview canvas {
+        width: 50%;
+        height: auto;
+        background: #000;
+        border-radius: 4px;
+      }
+      canvas#xr {
+        display: none;
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <button id="enter" disabled>Enter VR</button>
+      <span id="status">starting…</span>
+    </header>
+    <div id="preview">
+      <canvas id="p-left"></canvas>
+      <canvas id="p-right"></canvas>
+    </div>
+    <canvas id="xr"></canvas>
+
+    <script>
+      const EYES = ['left', 'right']
+      const statusEl = document.getElementById('status')
+
+      // ---- stream plumbing -------------------------------------------------
+      // One socket per eye. Only the newest blob matters, so a late frame is dropped
+      // rather than queued.
+      const streams = {}
+      for (const eye of EYES) {
+        streams[eye] = {
+          bitmap: null,
+          dirty: false,
+          pending: null,
+          decoding: false,
+          count: 0,
+          bytes: 0,
+          last: 0,
+          hz: 0,
+        }
+      }
+
+      function decodeLoop(eye) {
+        const s = streams[eye]
+        if (s.decoding || !s.pending) return
+        s.decoding = true
+        const blob = s.pending
+        s.pending = null
+        createImageBitmap(blob)
+          .then((bmp) => {
+            if (s.bitmap) s.bitmap.close()
+            s.bitmap = bmp
+            s.dirty = true
+          })
+          .catch(() => {})
+          .finally(() => {
+            s.decoding = false
+            decodeLoop(eye)
+          })
+      }
+
+      function connect(eye) {
+        const proto = location.protocol === 'https:' ? 'wss:' : 'ws:'
+        const ws = new WebSocket(`${proto}//${location.host}/ws/${eye}`)
+        ws.binaryType = 'blob'
+        ws.onmessage = (ev) => {
+          const s = streams[eye]
+          const now = performance.now()
+          if (s.last) {
+            const dt = now - s.last
+            s.hz = s.hz ? s.hz * 0.9 + (1000 / dt) * 0.1 : 1000 / dt
+          }
+          s.last = now
+          s.count += 1
+          s.bytes = ev.data.size
+          s.pending = ev.data
+          decodeLoop(eye)
+        }
+        ws.onclose = () => setTimeout(() => connect(eye), 1000)
+      }
+      EYES.forEach(connect)
+
+      // ---- 2D preview (works without a headset) ----------------------------
+      const previewCtx = {}
+      for (const eye of EYES) {
+        const c = document.getElementById(`p-${eye}`)
+        previewCtx[eye] = c.getContext('2d')
+      }
+
+      function drawPreview() {
+        for (const eye of EYES) {
+          const s = streams[eye]
+          const ctx = previewCtx[eye]
+          if (s.bitmap) {
+            if (ctx.canvas.width !== s.bitmap.width) {
+              ctx.canvas.width = s.bitmap.width
+              ctx.canvas.height = s.bitmap.height
+            }
+            ctx.drawImage(s.bitmap, 0, 0)
+          }
+        }
+        const parts = EYES.map((e) => {
+          const s = streams[e]
+          return `${e} ${s.count}f ${s.hz.toFixed(1)}Hz ${(s.bytes / 1024).toFixed(0)}KB`
+        })
+        statusEl.textContent = `${parts.join('  |  ')}   xr:${xrState}`
+        if (!xrSession) requestAnimationFrame(drawPreview)
+      }
+      requestAnimationFrame(drawPreview)
+
+      // Logged so the probe can be read off `adb logcat -s chromium` instead of requiring
+      // someone to wear the headset and read the overlay.
+      setInterval(() => {
+        const parts = EYES.map((e) => `${e}=${streams[e].count}f/${streams[e].hz.toFixed(1)}Hz`)
+        console.log(`QSPIKE ${parts.join(' ')} xr=${xrState} frames_rendered=${xrFrames}`)
+      }, 2000)
+
+      // ---- WebXR ------------------------------------------------------------
+      let xrState = 'checking'
+      let xrSession = null
+      let xrFrames = 0
+
+      // The quad lives in each eye's own view space and is drawn through that eye's
+      // projection matrix. Two things follow, and both matter:
+      //   - the Quest's frusta are asymmetric and mirrored (the optical axis is ~7 deg off
+      //     NDC centre, in opposite directions per eye), so drawing at raw NDC x=0 pulls the
+      //     two images 14 deg apart and the eyes cannot fuse them;
+      //   - no eye translation is applied, so the quad itself contributes zero parallax and
+      //     the only disparity left is the one the camera baked into the pixels.
+      const VERT = `
+        attribute vec3 aView;
+        attribute vec2 aUv;
+        uniform mat4 uProj;
+        varying vec2 vUv;
+        void main() {
+          vUv = aUv;
+          gl_Position = uProj * vec4(aView, 1.0);
+        }`
+      const FRAG = `
+        precision mediump float;
+        varying vec2 vUv;
+        uniform sampler2D uTex;
+        void main() { gl_FragColor = texture2D(uTex, vUv); }`
+
+      let gl, program, uProj, textures, viewBuffer, uvBuffer
+
+      // Angular extents of the image, straight from the camera's intrinsics. Asymmetric
+      // because the principal point is not exactly the image centre.
+      let tan = null
+      const QUAD_DISTANCE = 1.0
+
+      async function loadIntrinsics() {
+        const r = await fetch('/intrinsics')
+        if (!r.ok) throw new Error(`intrinsics unavailable: ${r.status}`)
+        const k = await r.json()
+        tan = {
+          left: -k.cx / k.fx,
+          right: (k.width - k.cx) / k.fx,
+          up: k.cy / k.fy,
+          down: -(k.height - k.cy) / k.fy,
+        }
+        window.__intrinsics = k
+        window.__tan = tan
+        const hfov = (Math.atan(tan.right) - Math.atan(tan.left)) * (180 / Math.PI)
+        const vfov = (Math.atan(tan.up) - Math.atan(tan.down)) * (180 / Math.PI)
+        console.log(`QSPIKE intrinsics hfov=${hfov.toFixed(2)} vfov=${vfov.toFixed(2)}`)
+      }
+
+      function initGL(canvas) {
+        gl = canvas.getContext('webgl', { xrCompatible: true, alpha: false, antialias: false })
+        const compile = (type, src) => {
+          const sh = gl.createShader(type)
+          gl.shaderSource(sh, src)
+          gl.compileShader(sh)
+          if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(sh))
+          return sh
+        }
+        program = gl.createProgram()
+        gl.attachShader(program, compile(gl.VERTEX_SHADER, VERT))
+        gl.attachShader(program, compile(gl.FRAGMENT_SHADER, FRAG))
+        gl.linkProgram(program)
+        gl.useProgram(program)
+        uProj = gl.getUniformLocation(program, 'uProj')
+
+        const d = QUAD_DISTANCE
+        // Triangle strip: bottom-left, bottom-right, top-left, top-right.
+        const corners = new Float32Array([
+          tan.left * d, tan.down * d, -d,
+          tan.right * d, tan.down * d, -d,
+          tan.left * d, tan.up * d, -d,
+          tan.right * d, tan.up * d, -d,
+        ])
+        viewBuffer = gl.createBuffer()
+        gl.bindBuffer(gl.ARRAY_BUFFER, viewBuffer)
+        gl.bufferData(gl.ARRAY_BUFFER, corners, gl.STATIC_DRAW)
+        const aView = gl.getAttribLocation(program, 'aView')
+        gl.enableVertexAttribArray(aView)
+        gl.vertexAttribPointer(aView, 3, gl.FLOAT, false, 0, 0)
+
+        uvBuffer = gl.createBuffer()
+        gl.bindBuffer(gl.ARRAY_BUFFER, uvBuffer)
+        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([0, 1, 1, 1, 0, 0, 1, 0]), gl.STATIC_DRAW)
+        const aUv = gl.getAttribLocation(program, 'aUv')
+        gl.enableVertexAttribArray(aUv)
+        gl.vertexAttribPointer(aUv, 2, gl.FLOAT, false, 0, 0)
+
+        textures = {}
+        for (const eye of EYES) {
+          const tex = gl.createTexture()
+          gl.bindTexture(gl.TEXTURE_2D, tex)
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
+          textures[eye] = tex
+        }
+      }
+
+      function upload(eye) {
+        const s = streams[eye]
+        if (!s.bitmap || !s.dirty) return
+        gl.bindTexture(gl.TEXTURE_2D, textures[eye])
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, s.bitmap)
+        s.dirty = false
+      }
+
+      function onXRFrame(_t, frame) {
+        const session = frame.session
+        session.requestAnimationFrame(onXRFrame)
+        const pose = frame.getViewerPose(xrRefSpace)
+        if (!pose) return
+        xrFrames += 1
+
+        const layer = session.renderState.baseLayer
+        gl.bindFramebuffer(gl.FRAMEBUFFER, layer.framebuffer)
+        gl.clearColor(0, 0, 0, 1)
+        gl.clear(gl.COLOR_BUFFER_BIT)
+
+        EYES.forEach(upload)
+
+        if (xrFrames === 1) {
+          window.__views = pose.views.map((v, i) => ({ index: i, eye: v.eye }))
+          console.log(`QSPIKE views=${JSON.stringify(window.__views)}`)
+        }
+        window.__proj = {}
+        pose.views.forEach((v, i) => {
+          window.__proj[v.eye || EYES[i]] = Array.from(v.projectionMatrix)
+        })
+
+        pose.views.forEach((view, i) => {
+          // Left eye gets the left image, right eye the right image: that pairing is the
+          // whole point of the probe.
+          const eye = view.eye === 'right' ? 'right' : view.eye === 'left' ? 'left' : EYES[i]
+          const s = streams[eye]
+          if (!s.bitmap) return
+          const vp = layer.getViewport(view)
+          gl.viewport(vp.x, vp.y, vp.width, vp.height)
+          gl.uniformMatrix4fv(uProj, false, view.projectionMatrix)
+
+          gl.bindTexture(gl.TEXTURE_2D, textures[eye])
+          gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
+        })
+      }
+
+      let xrRefSpace = null
+      const enterBtn = document.getElementById('enter')
+
+      async function checkXR() {
+        if (!navigator.xr) {
+          xrState = 'no navigator.xr (insecure origin? use adb reverse + localhost)'
+          return
+        }
+        const ok = await navigator.xr.isSessionSupported('immersive-vr')
+        xrState = ok ? 'ready' : 'immersive-vr unsupported'
+        enterBtn.disabled = !ok
+      }
+      checkXR()
+      loadIntrinsics().catch((err) => {
+        xrState = `intrinsics failed: ${err.message}`
+      })
+
+      // Reports where the image actually lands, per eye, in angles. Both eyes must agree:
+      // any difference between them is spurious divergence the viewer cannot fuse.
+      window.__alignment = () => {
+        if (!window.__proj || !tan) return null
+        const project = (proj, x, y, z) => {
+          // Column-major mat4 times a column vector.
+          const cx = proj[0] * x + proj[4] * y + proj[8] * z + proj[12]
+          const cy = proj[1] * x + proj[5] * y + proj[9] * z + proj[13]
+          const cw = proj[3] * x + proj[7] * y + proj[11] * z + proj[15]
+          return { ndcX: cx / cw, ndcY: cy / cw }
+        }
+        const deg = (r) => (r * 180) / Math.PI
+        const out = {}
+        for (const eye of EYES) {
+          const proj = window.__proj[eye]
+          if (!proj) continue
+          const d = QUAD_DISTANCE
+          const tanRight = (proj[8] + 1) / proj[0]
+          const tanLeft = (proj[8] - 1) / proj[0]
+          const centre = project(proj, 0, 0, -d)
+          // Convert the quad's NDC extents back into viewing angles.
+          const ndcToDeg = (ndc) => deg(Math.atan(tanLeft + ((ndc + 1) / 2) * (tanRight - tanLeft)))
+          const l = project(proj, tan.left * d, 0, -d)
+          const r = project(proj, tan.right * d, 0, -d)
+          out[eye] = {
+            centre_deg: +ndcToDeg(centre.ndcX).toFixed(3),
+            left_edge_deg: +ndcToDeg(l.ndcX).toFixed(3),
+            right_edge_deg: +ndcToDeg(r.ndcX).toFixed(3),
+            hfov_deg: +(ndcToDeg(r.ndcX) - ndcToDeg(l.ndcX)).toFixed(3),
+            centre_ndc_x: +centre.ndcX.toFixed(4),
+          }
+        }
+        return out
+      }
+
+      enterBtn.onclick = async () => {
+        try {
+          if (!tan) await loadIntrinsics()
+          xrSession = await navigator.xr.requestSession('immersive-vr')
+          xrState = 'in-session'
+          const canvas = document.getElementById('xr')
+          initGL(canvas)
+          await gl.makeXRCompatible()
+          xrSession.updateRenderState({ baseLayer: new XRWebGLLayer(xrSession, gl) })
+          xrRefSpace = await xrSession.requestReferenceSpace('local')
+          xrSession.addEventListener('end', () => {
+            xrSession = null
+            xrState = 'ended'
+            requestAnimationFrame(drawPreview)
+          })
+          xrSession.requestAnimationFrame(onXRFrame)
+        } catch (err) {
+          xrState = `session failed: ${err.message}`
+        }
+      }
+    </script>
+  </body>
+</html>
