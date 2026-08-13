@@ -43,6 +43,12 @@ from franka_msgs.msg import FrankaRobotState
 from oculus_reader.reader import OculusReader
 
 from droid.controllers.oculus_controller import VRPolicy
+from franka_vr.webxr_pose_source import (
+    DEFAULT_MAX_POSE_AGE_S,
+    WebXRPoseSource,
+    select_pose_source,
+)
+from franka_vr.webxr_server import DEFAULT_POSE_PORT, start_pose_server
 from franka_ik import QPIKSolver, TeleopMapper, pose_to_xyz_euler, xyz_euler_to_pos_quat
 from franka_vr.arm_pipeline import (
     ArmPipelineConfig,
@@ -125,12 +131,29 @@ def disable_quest_proximity(logger=None):
 
 
 def _make_oculus_reader():
-    """The process's single OculusReader (USB adb, or Wi-Fi via OCULUS_READER_IP)."""
-    ip = os.environ.get("OCULUS_READER_IP") or None
-    if ip:
-        print(f"[franka_vr] Quest transport: Wi-Fi adb @ {ip}:5555")
-        return OculusReader(ip_address=ip)
-    return OculusReader()
+    """The process's single pose source: the Quest APK over adb, or a WebXR browser.
+
+    Defaults to the APK so existing deployments are unchanged. The WebXR path exists
+    because the Quest runs one immersive app at a time, so the APK cannot coexist with
+    a stereo video view.
+    """
+
+    def _apk():
+        ip = os.environ.get("OCULUS_READER_IP") or None
+        if ip:
+            print(f"[franka_vr] Quest transport: Wi-Fi adb @ {ip}:5555")
+            return OculusReader(ip_address=ip)
+        return OculusReader()
+
+    def _webxr():
+        source = WebXRPoseSource(
+            max_pose_age_s=float(os.environ.get("VR_POSE_MAX_AGE_S", DEFAULT_MAX_POSE_AGE_S)),
+            dry_run=str(os.environ.get("VR_DRY_RUN", "")).strip().lower() in {"1", "true", "yes"},
+        )
+        start_pose_server(source, port=int(os.environ.get("VR_POSE_PORT", DEFAULT_POSE_PORT)))
+        return source
+
+    return select_pose_source(os.environ, _apk, _webxr)
 
 
 class _ArmPipeline:
@@ -365,7 +388,8 @@ class VRTeleopNode(Node):
         # push through. Keep this order; inverting it is a silent behavioural
         # regression for fr3_droid.
         self._reader = _make_oculus_reader()
-        disable_quest_proximity(self.get_logger())
+        if not isinstance(self._reader, WebXRPoseSource):
+            disable_quest_proximity(self.get_logger())
 
         self._arms = [_ArmPipeline(self, cfg, self._reader) for cfg in arm_configs]
         # Base/lift/UI read the sticks through one policy. Prefer the right-hand
