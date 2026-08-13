@@ -79,7 +79,7 @@
         const proto = location.protocol === 'https:' ? 'wss:' : 'ws:'
         poseSocket = new WebSocket(`${proto}//${location.hostname}:${POSE_PORT}`)
         poseSocket.onclose = () => setTimeout(connectPoses, 1000)
-        poseSocket.onerror = () => {}
+        poseSocket.onerror = () => console.log('QSPIKE pose socket error (will reconnect on close)')
       }
       connectPoses()
 
