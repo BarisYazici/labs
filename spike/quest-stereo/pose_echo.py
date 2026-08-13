@@ -26,7 +26,14 @@ async def handler(connection, args):
         count += 1
         if count % args.every:
             continue
-        transforms, buttons = decode_frame(json.loads(raw))
+        try:
+            payload = json.loads(raw)
+        except (TypeError, ValueError):
+            # Same rule as the real intake (webxr_server.consume_connection): one bad
+            # frame must not cost the stream the operator is watching.
+            print(f"[{count:6d}] malformed JSON frame -> ignored")
+            continue
+        transforms, buttons = decode_frame(payload)
         if not transforms:
             print(f"[{count:6d}] partial or malformed frame -> no transforms")
             continue
@@ -46,6 +53,10 @@ async def main() -> None:
     parser.add_argument("--port", type=int, default=4102)
     parser.add_argument("--every", type=int, default=15, help="print one in N frames")
     args = parser.parse_args()
+    if args.every < 1:
+        # `count % 0` raises inside the frame loop, i.e. after the headset is already
+        # connected and streaming -- reject it here instead.
+        parser.error("--every must be 1 or more")
     print(f"pose echo listening on ws://0.0.0.0:{args.port} (adb reverse tcp:{args.port} first)")
     async with websockets.serve(lambda c: handler(c, args), "0.0.0.0", args.port):  # noqa: S104
         await asyncio.Future()

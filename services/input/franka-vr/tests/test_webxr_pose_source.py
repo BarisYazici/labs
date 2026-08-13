@@ -191,7 +191,7 @@ def test_source_satisfies_the_reader_contract():
     assert transforms["r"].shape == (4, 4)
 
 
-def test_malformed_payload_does_not_replace_a_good_frame():
+def test_malformed_payload_invalidates_the_previous_frame():
     clock = FakeClock()
     source = WebXRPoseSource(clock=clock)
     source.submit(_payload())
