@@ -14,6 +14,23 @@ from typing import Any, Callable
 DEFAULT_POSE_PORT = 4102
 
 
+def resolve_pose_port(raw: Any) -> int:
+    """Validate VR_POSE_PORT, naming it in every failure.
+
+    Without this a typo raised a bare int() traceback at node startup, leaving the
+    operator to guess which of the pose variables was wrong.
+    """
+    if raw is None or str(raw).strip() == "":
+        return DEFAULT_POSE_PORT
+    try:
+        port = int(str(raw).strip())
+    except (TypeError, ValueError):
+        raise ValueError(f"VR_POSE_PORT must be an integer port, got {raw!r}") from None
+    if not (1 <= port <= 65535):
+        raise ValueError(f"VR_POSE_PORT must be between 1 and 65535, got {port}")
+    return port
+
+
 async def consume_connection(source, connection, on_replace: Callable[[], Any] | None = None) -> None:
     """Feed one connection's messages into the source until it ends.
 
@@ -47,28 +64,53 @@ def start_pose_server(
     """
     import websockets  # imported here so unit tests need not install it
 
+    def log(level: str, message: str) -> None:
+        #  No logger must not mean silence: this thread's failures are otherwise
+        #  invisible, which is how a bind error came to leave the node running with a
+        #  source that could never receive a frame.
+        emit = getattr(logger, level, None) if logger is not None else None
+        if emit is None:
+            print(f"[franka_vr] {message}")
+        else:
+            emit(message)
+
     state: dict[str, Any] = {"current": None}
 
     async def handler(connection):
         previous = state["current"]
         state["current"] = connection
+        log("info", "WebXR pose: browser connected")
 
         def on_replace():
             if previous is not None and previous is not connection:
-                if logger is not None:
-                    logger.warning("WebXR pose: a new browser connection replaced the previous one")
+                log("warning", "WebXR pose: a new browser connection replaced the previous one")
                 asyncio.create_task(previous.close())  # noqa: RUF006
 
-        await consume_connection(source, connection, on_replace=on_replace)
-        if state["current"] is connection:
-            state["current"] = None
+        try:
+            await consume_connection(source, connection, on_replace=on_replace)
+        finally:
+            log("info", "WebXR pose: browser disconnected")
+            if state["current"] is connection:
+                state["current"] = None
 
     async def serve():
         async with websockets.serve(handler, host, port, ping_interval=None):
-            if logger is not None:
-                logger.info(f"WebXR pose server listening on ws://{host}:{port}")
+            log("info", f"WebXR pose server listening on ws://{host}:{port}")
             await asyncio.Future()
 
-    thread = threading.Thread(target=lambda: asyncio.run(serve()), daemon=True, name="webxr-pose-server")
+    def run():
+        try:
+            asyncio.run(serve())
+        except Exception as exc:  # noqa: BLE001 - a dead thread must not be silent
+            #  Almost always the port already being bound (another franka-vr, or
+            #  pose_echo.py left running). Nothing would reach the source after this,
+            #  so it has to be visible where the operator is looking.
+            log(
+                "error",
+                f"WebXR pose server on {host}:{port} stopped: {exc!r}. "
+                "No browser pose can reach this node until it is restarted.",
+            )
+
+    thread = threading.Thread(target=run, daemon=True, name="webxr-pose-server")
     thread.start()
     return thread

@@ -44,11 +44,11 @@ from oculus_reader.reader import OculusReader
 
 from droid.controllers.oculus_controller import VRPolicy
 from franka_vr.webxr_pose_source import (
-    DEFAULT_MAX_POSE_AGE_S,
     WebXRPoseSource,
+    resolve_max_pose_age_s,
     select_pose_source,
 )
-from franka_vr.webxr_server import DEFAULT_POSE_PORT, start_pose_server
+from franka_vr.webxr_server import resolve_pose_port, start_pose_server
 from franka_ik import QPIKSolver, TeleopMapper, pose_to_xyz_euler, xyz_euler_to_pos_quat
 from franka_vr.arm_pipeline import (
     ArmPipelineConfig,
@@ -100,6 +100,11 @@ GATE_QOS = QoSProfile(
 )
 
 
+#  Dry-run axis logging period. ~2 Hz: fast enough to watch a hand move, slow enough
+#  that it does not bury every other line in the log.
+DRY_RUN_LOG_PERIOD_S = 0.5
+
+
 def disable_quest_proximity(logger=None):
     """Stop the Quest pausing the teleop app when the headset isn't being worn.
 
@@ -130,15 +135,28 @@ def disable_quest_proximity(logger=None):
         logger.info("Quest proximity automation disabled (headset can be doffed without losing tracking).")
 
 
-def _make_oculus_reader():
+def _make_oculus_reader(logger=None):
     """The process's single pose source: the Quest APK over adb, or a WebXR browser.
 
     Defaults to the APK so existing deployments are unchanged. The WebXR path exists
     because the Quest runs one immersive app at a time, so the APK cannot coexist with
     a stereo video view.
+
+    `logger` is the node's ROS logger. It is threaded all the way into the source and
+    the socket server so the WebXR path is visible in `ros2 log` like everything else:
+    which source was selected, whether it is a dry run, and any bind failure on the
+    server thread -- which otherwise left the node running with a source that could
+    never receive a frame.
     """
 
+    def _log(message):
+        if logger is None:
+            print(f"[franka_vr] {message}")
+        else:
+            logger.info(message)
+
     def _apk():
+        _log("pose source: apk (Quest teleop APK over adb)")
         ip = os.environ.get("OCULUS_READER_IP") or None
         if ip:
             print(f"[franka_vr] Quest transport: Wi-Fi adb @ {ip}:5555")
@@ -146,11 +164,22 @@ def _make_oculus_reader():
         return OculusReader()
 
     def _webxr():
-        source = WebXRPoseSource(
-            max_pose_age_s=float(os.environ.get("VR_POSE_MAX_AGE_S", DEFAULT_MAX_POSE_AGE_S)),
-            dry_run=str(os.environ.get("VR_DRY_RUN", "")).strip().lower() in {"1", "true", "yes"},
+        dry_run = str(os.environ.get("VR_DRY_RUN", "")).strip().lower() in {"1", "true", "yes"}
+        #  Both resolvers raise a message naming the variable rather than a bare
+        #  int()/float() traceback. VR_POSE_MAX_AGE_S is also range-checked: it is this
+        #  branch's only new safety mechanism, so a typo must not disable it silently.
+        max_pose_age_s = resolve_max_pose_age_s(os.environ.get("VR_POSE_MAX_AGE_S"))
+        port = resolve_pose_port(os.environ.get("VR_POSE_PORT"))
+        _log(
+            f"pose source: webxr (dry_run={dry_run}, port={port}, "
+            f"max_pose_age_s={max_pose_age_s:.3f})"
         )
-        start_pose_server(source, port=int(os.environ.get("VR_POSE_PORT", DEFAULT_POSE_PORT)))
+        source = WebXRPoseSource(
+            max_pose_age_s=max_pose_age_s,
+            dry_run=dry_run,
+            logger=logger,
+        )
+        start_pose_server(source, port=port, logger=logger)
         return source
 
     return select_pose_source(os.environ, _apk, _webxr)
@@ -387,11 +416,21 @@ class VRTeleopNode(Node):
         # already-open adb connection. Disabling first would have no connection to
         # push through. Keep this order; inverting it is a silent behavioural
         # regression for fr3_droid.
-        self._reader = _make_oculus_reader()
-        if not isinstance(self._reader, WebXRPoseSource):
+        self._reader = _make_oculus_reader(self.get_logger())
+        #  Positive check on the APK reader, not "not WebXR": the broadcasts only make
+        #  sense for a Quest reached over adb, so a third source type must not inherit
+        #  them by default.
+        if isinstance(self._reader, OculusReader):
             disable_quest_proximity(self.get_logger())
 
         self._arms = [_ArmPipeline(self, cfg, self._reader) for cfg in arm_configs]
+        #  Dry-run axis logging (see _log_dry_run). Only the WebXR source has a dry-run
+        #  mode; the APK path is unaffected.
+        self._dry_run_source = (
+            self._reader if isinstance(self._reader, WebXRPoseSource) and self._reader.dry_run
+            else None
+        )
+        self._dry_run_logged_at = 0.0
         # Base/lift/UI read the sticks through one policy. Prefer the right-hand
         # one so `success`/`failure` keep mapping to A/B as they do today.
         self._primary = next(
@@ -567,6 +606,7 @@ class VRTeleopNode(Node):
         now = time.monotonic()
         vr_infos = self._collect_vr_infos()
         vr_info = vr_infos[0]
+        self._log_dry_run(now)
         self._tick_base(vr_infos, now)
         self._tick_lift(vr_infos, now)
         if self._ui_navigation_enabled:
@@ -579,6 +619,39 @@ class VRTeleopNode(Node):
             self._arms, self,
             lambda msg: self.get_logger().error(msg, throttle_duration_sec=5.0),
         )
+
+    def _log_dry_run(self, now):
+        """Dry-run only: each hand's raw pose and the same pose in that arm's frame.
+
+        This is the compensating control for a gap admitted in the plan -- nothing in
+        CI asserts hand-axis-to-robot-axis, because the remap lives in
+        oculus_controller.py, which opens an adb reader at import. So the mapping has
+        to be readable before anything is live, and this is where it is read.
+
+        The mapping applied here is VRPolicy._process_reading's non-stock translation
+        path: global_to_env_mat (the rmat_reorder permutation) applied to the hand pose.
+        Under stock_mapping VRPolicy additionally rotates by the pose captured at
+        engage, which cannot be shown for a clutch that dry-run holds open; the mobile
+        stack runs stock_mapping: false.
+        """
+        if self._dry_run_source is None or now - self._dry_run_logged_at < DRY_RUN_LOG_PERIOD_S:
+            return
+        self._dry_run_logged_at = now
+        transforms, _ = self._dry_run_source.get_transformations_and_buttons()
+        if not transforms:
+            self.get_logger().info("dry run: no fresh WebXR frame")
+            return
+        for arm in self._arms:
+            hand = "r" if arm.cfg.right_controller else "l"
+            pose = transforms.get(hand)
+            if pose is None:
+                continue
+            raw = np.asarray(pose)[:3, 3]
+            mapped = (arm.vr.global_to_env_mat @ np.asarray(pose))[:3, 3]
+            self.get_logger().info(
+                "dry run %s(%s): hand xyz=(%+.3f, %+.3f, %+.3f) -> robot xyz=(%+.3f, %+.3f, %+.3f)"
+                % (arm.cfg.key, hand, raw[0], raw[1], raw[2], mapped[0], mapped[1], mapped[2])
+            )
 
     def _declare_arm(self, key):
         """Declare and read one arm.<key>.* parameter block."""

@@ -9,7 +9,10 @@ sys.path.insert(0, str(Path(__file__).parents[1] / "src"))
 from franka_vr.webxr_frames import SAFE_BUTTONS  # noqa: E402
 from franka_vr.webxr_pose_source import (  # noqa: E402
     DEFAULT_MAX_POSE_AGE_S,
+    MAX_MAX_POSE_AGE_S,
+    MIN_MAX_POSE_AGE_S,
     WebXRPoseSource,
+    resolve_max_pose_age_s,
     select_pose_source,
 )
 
@@ -195,6 +198,56 @@ def test_malformed_payload_does_not_replace_a_good_frame():
     source.submit({"hands": {"right": {"matrix": [1.0]}}})
     transforms, _ = source.get_transformations_and_buttons()
     assert transforms == {}
+
+
+class RecordingLogger:
+    """Stands in for a ROS logger: records (level, message) pairs."""
+
+    def __init__(self):
+        self.messages = []
+
+    def info(self, message):
+        self.messages.append(("info", message))
+
+    def warning(self, message):
+        self.messages.append(("warning", message))
+
+    def error(self, message):
+        self.messages.append(("error", message))
+
+
+def test_the_injected_logger_hears_about_a_gap_and_the_recovery():
+    """The WebXR path was entirely silent; a dropout must be visible in the ROS log."""
+    clock = FakeClock()
+    logger = RecordingLogger()
+    source = WebXRPoseSource(clock=clock, logger=logger)
+    _clear_the_handshake(source)
+    source.submit(_payload(squeeze=True))
+    source.get_transformations_and_buttons()
+    clock.advance(0.11)
+    source.get_transformations_and_buttons()
+    source.submit(_payload(squeeze=False))
+    source.get_transformations_and_buttons()
+
+    levels = [level for level, _ in logger.messages]
+    assert "warning" in levels, "a staleness gap must be logged"
+    assert any("release both grips" in message for _, message in logger.messages)
+    assert levels.count("info") >= 2, "the initial and post-gap re-engage must both be logged"
+
+
+def test_max_pose_age_accepts_the_documented_default_and_the_band_edges():
+    assert resolve_max_pose_age_s(None) == pytest.approx(DEFAULT_MAX_POSE_AGE_S)
+    assert resolve_max_pose_age_s("") == pytest.approx(DEFAULT_MAX_POSE_AGE_S)
+    assert resolve_max_pose_age_s("0.10") == pytest.approx(0.10)
+    assert resolve_max_pose_age_s(MIN_MAX_POSE_AGE_S) == pytest.approx(MIN_MAX_POSE_AGE_S)
+    assert resolve_max_pose_age_s(MAX_MAX_POSE_AGE_S) == pytest.approx(MAX_MAX_POSE_AGE_S)
+
+
+@pytest.mark.parametrize("raw", ["10", "-1", "1e9", "0", "0.001", "not-a-number"])
+def test_max_pose_age_outside_the_band_is_refused_by_name(raw):
+    """This cutoff is the only new safety mechanism here; a typo must not disable it."""
+    with pytest.raises(ValueError, match="VR_POSE_MAX_AGE_S"):
+        resolve_max_pose_age_s(raw)
 
 
 def test_select_pose_source_defaults_to_apk():

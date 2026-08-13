@@ -3,11 +3,17 @@ import json
 from pathlib import Path
 import sys
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).parents[1] / "src"))
 
 from franka_vr.webxr_frames import SAFE_BUTTONS  # noqa: E402
 from franka_vr.webxr_pose_source import WebXRPoseSource  # noqa: E402
-from franka_vr.webxr_server import consume_connection  # noqa: E402
+from franka_vr.webxr_server import (  # noqa: E402
+    DEFAULT_POSE_PORT,
+    consume_connection,
+    resolve_pose_port,
+)
 
 
 class FakeConnection:
@@ -62,7 +68,7 @@ def _message(squeeze=True):
     return json.dumps({"hands": {"right": dict(hand), "left": dict(hand)}})
 
 
-def test_messages_reach_the_source():
+def test_the_source_is_safe_once_the_connection_ends():
     source = WebXRPoseSource()
     asyncio.run(consume_connection(source, FakeConnection([_message()])))
     # The connection ended, so the source must report disconnected, not stale-but-armed.
@@ -86,6 +92,18 @@ def test_source_sees_a_frame_while_the_connection_is_open():
     asyncio.run(run())
     assert set(seen["transforms"]) == {"l", "r"}
     assert seen["buttons"]["RG"] is True
+
+
+def test_pose_port_accepts_the_default_and_a_valid_override():
+    assert resolve_pose_port(None) == DEFAULT_POSE_PORT
+    assert resolve_pose_port("") == DEFAULT_POSE_PORT
+    assert resolve_pose_port("4200") == 4200
+
+
+@pytest.mark.parametrize("raw", ["not-a-port", "0", "70000", "4102.5"])
+def test_a_bad_pose_port_is_refused_by_name(raw):
+    with pytest.raises(ValueError, match="VR_POSE_PORT"):
+        resolve_pose_port(raw)
 
 
 def test_invalid_json_is_ignored_without_killing_the_connection():

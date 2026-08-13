@@ -30,6 +30,13 @@ from franka_vr.webxr_frames import SAFE_BUTTONS, decode_frame
 
 DEFAULT_MAX_POSE_AGE_S = 0.10
 
+#  The band VR_POSE_MAX_AGE_S may be set within. This cutoff is the branch's only new
+#  safety mechanism, so it must not be disable-able by a typo: 10 or 1e9 would let a
+#  frozen socket look fresh forever (the exact hazard this class exists to close), and
+#  anything under a WebXR frame period (~11 ms at 90 Hz) would flap on every frame.
+MIN_MAX_POSE_AGE_S = 0.02
+MAX_MAX_POSE_AGE_S = 0.50
+
 _ZERO_STICK = (0.0, 0.0)
 
 
@@ -68,6 +75,11 @@ class WebXRPoseSource:
         # Starts armed: a freshly connected browser may already be holding a grip,
         # and that must not engage teleop from an origin nobody chose.
         self._needs_reengage = True
+
+    @property
+    def dry_run(self) -> bool:
+        """True when every control is forced neutral (VR_DRY_RUN)."""
+        return self._dry_run
 
     def _log(self, level: str, message: str) -> None:
         """Log through whatever logger was injected (a ROS one in the node)."""
@@ -125,6 +137,29 @@ class WebXRPoseSource:
             # sticks must go too -- base and lift obey them without the clutch.
             _open_the_clutch(buttons)
         return transforms, buttons
+
+
+def resolve_max_pose_age_s(raw: Any) -> float:
+    """Validate VR_POSE_MAX_AGE_S, naming it in every failure.
+
+    Raises rather than clamping: a value outside the band means the operator believes
+    something about the staleness cutoff that is not true, and finding that out before
+    the robot moves is the whole point.
+    """
+    if raw is None or str(raw).strip() == "":
+        return DEFAULT_MAX_POSE_AGE_S
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        raise ValueError(
+            f"VR_POSE_MAX_AGE_S must be a number of seconds, got {raw!r}"
+        ) from None
+    if not (MIN_MAX_POSE_AGE_S <= value <= MAX_MAX_POSE_AGE_S):
+        raise ValueError(
+            f"VR_POSE_MAX_AGE_S must be between {MIN_MAX_POSE_AGE_S} and "
+            f"{MAX_MAX_POSE_AGE_S} seconds, got {value!r}"
+        )
+    return value
 
 
 def select_pose_source(env: dict, apk_factory: Callable[[], Any], webxr_factory: Callable[[], Any]):
