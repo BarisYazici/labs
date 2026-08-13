@@ -63,7 +63,8 @@ def test_fresh_frame_passes_through():
     transforms, buttons = source.get_transformations_and_buttons()
     assert set(transforms) == {"l", "r"}
     assert buttons["RG"] is True
-    assert buttons["rightJS"] == (0.4, -0.6)
+    # The payload's -0.6 is "pushed forward"; the y negation makes it +0.6 here.
+    assert buttons["rightJS"] == (0.4, 0.6)
 
 
 def test_no_frame_yet_is_safe():

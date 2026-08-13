@@ -64,10 +64,16 @@ With defaults:
    - Move right controller **away from you** → z decreases
    - **Squeeze grip** → RG=1
    - **Pull trigger** → trig R rises
-   - **Push the stick** → note the sign (write it down)
+   - **Push the stick forward (away from you)** → `JS R` second value goes **positive**
+   - **Push the stick right** → `JS R` first value goes **positive**
    - **Release everything** → RG=0 and stick reads (0.0, 0.0)
 
-5. Test the left controller stick and **write down both stick signs** — the right stick drives the base and the left stick Y-axis drives the lift.
+5. Repeat for the left controller: **push forward → `JS L` second value positive**.
+
+   These signs are asserted, not discovered. WebXR's Gamepad API reports the vertical axis as
+   −1 when pushed up/forward, so `webxr_frames.buttons_from_payload` negates it once to match
+   `base_twist.py`'s "+y is FORWARD" contract and the lift's "+y is up". If forward reads
+   **negative** here, that negation has been lost — stop, do not run the base or the lift.
 
 ## 6. Step 3 — dry run through the real pipeline  
 
@@ -124,7 +130,18 @@ With defaults:
 
 3. Engage the **second arm** once the first arm is proven stable
 
-4. Enable **base and lift last** since they move the whole robot
+4. Enable **base and lift last** since they move the whole robot. Expected, with a clear floor
+   and a hand on the e-stop:
+
+   | Input | Expected motion |
+   |---|---|
+   | right stick **forward** | base drives **forward** |
+   | right stick **right** | base strafes **right** |
+   | left stick **right** | base yaws **right** (clockwise seen from above) |
+   | left stick **forward/up** | spine lift **rises** |
+
+   Anything opposite means the stick sign is wrong: stop and check `webxr_frames.py` rather than
+   compensating in the operator's head.
 
 ## 9. What happens when the browser stops
 

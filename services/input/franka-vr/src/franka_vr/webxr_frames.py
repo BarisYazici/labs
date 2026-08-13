@@ -89,7 +89,13 @@ def buttons_from_payload(hands: dict) -> dict:
         buttons[trig_bool] = bool(hand.get("triggerPressed", trigger >= _TRIGGER_PRESSED_AT))
         buttons[grip_val] = (_scalar(hand.get("squeezeValue")),)
         buttons[click] = bool(hand.get("stickClick"))
-        buttons[stick] = sanitized_stick(hand.get("stick"))
+        # The Gamepad API reports axes[3] as -1 when the stick is pushed UP/forward,
+        # while base_twist.py's contract is "+y is FORWARD" and the spine lift treats
+        # +y as up. Negate the vertical axis exactly ONCE, here -- sanitized_stick is
+        # generic hygiene and must not carry a convention.
+        stick_x, stick_y = sanitized_stick(hand.get("stick"))
+        # `or 0.0` keeps a centred stick reading 0.0 rather than -0.0 in the logs.
+        buttons[stick] = (stick_x, -stick_y or 0.0)
         buttons[face1] = bool(hand.get("face1"))
         buttons[face2] = bool(hand.get("face2"))
 
