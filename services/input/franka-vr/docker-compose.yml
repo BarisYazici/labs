@@ -19,6 +19,12 @@ services:
       # - ZENOH_ROUTER_CONFIG_URI=/workspace/zenoh_router_config.json5  # used only under zenoh
       # Quest over Wi-Fi adb instead of USB: set to the headset IP (see VRPolicy).
       # - OCULUS_READER_IP=192.168.x.x
+      # Pose source selection. `apk` is today's Quest teleop APK over adb; `webxr`
+      # takes poses from the browser page instead (see docs/webxr-teleop-bringup.md).
+      - VR_POSE_SOURCE=${VR_POSE_SOURCE:-apk}
+      - VR_DRY_RUN=${VR_DRY_RUN:-false}
+      - VR_POSE_PORT=${VR_POSE_PORT:-4102}
+      - VR_POSE_MAX_AGE_S=${VR_POSE_MAX_AGE_S:-0.10}
     volumes:
       - /dev:/dev                # Quest USB (adb) passthrough
       - ./config_vr.yml:/workspace/config_vr.yml
@@ -49,6 +55,10 @@ services:
     environment:
       - ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-59}
       - RMW_IMPLEMENTATION=${RMW_IMPLEMENTATION:-rmw_cyclonedds_cpp}
+      - VR_POSE_SOURCE=${VR_POSE_SOURCE:-apk}
+      - VR_DRY_RUN=${VR_DRY_RUN:-false}
+      - VR_POSE_PORT=${VR_POSE_PORT:-4102}
+      - VR_POSE_MAX_AGE_S=${VR_POSE_MAX_AGE_S:-0.10}
     volumes:
       - /dev:/dev
       - ./config_vr.yml:/workspace/config_vr.yml

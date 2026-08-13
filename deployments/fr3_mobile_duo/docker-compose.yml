@@ -62,6 +62,12 @@ services:
     environment:
       <<: [*common-ros-env, *common-app-env]
       OCULUS_READER_IP: ${OCULUS_READER_IP:-}
+      # Pose source selection. `apk` is today's Quest teleop APK over adb; `webxr`
+      # takes poses from the browser page instead (see docs/webxr-teleop-bringup.md).
+      VR_POSE_SOURCE: ${VR_POSE_SOURCE:-apk}
+      VR_DRY_RUN: ${VR_DRY_RUN:-false}
+      VR_POSE_PORT: ${VR_POSE_PORT:-4102}
+      VR_POSE_MAX_AGE_S: ${VR_POSE_MAX_AGE_S:-0.10}
     cpuset: "${FR3_NON_RT_CPUSET:-}"
 
   control-source-mux-left:
