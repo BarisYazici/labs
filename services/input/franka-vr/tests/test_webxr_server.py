@@ -76,7 +76,9 @@ def test_source_sees_a_frame_while_the_connection_is_open():
     seen = {}
 
     async def run():
-        connection = FakeConnection([_message()])
+        # Released first: a fresh connection owes the re-engage handshake a release
+        # before any squeeze can close the clutch.
+        connection = FakeConnection([_message(squeeze=False), _message(squeeze=True)])
         async for raw in connection:
             source.submit(json.loads(raw))
             seen["transforms"], seen["buttons"] = source.get_transformations_and_buttons()

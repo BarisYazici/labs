@@ -49,9 +49,16 @@ def test_default_max_age_is_100ms():
     assert DEFAULT_MAX_POSE_AGE_S == pytest.approx(0.10)
 
 
+def _clear_the_handshake(source):
+    """Show the released grips a freshly connected browser owes us before motion."""
+    source.submit(_payload(squeeze=False))
+    source.get_transformations_and_buttons()
+
+
 def test_fresh_frame_passes_through():
     clock = FakeClock()
     source = WebXRPoseSource(clock=clock)
+    _clear_the_handshake(source)
     source.submit(_payload())
     transforms, buttons = source.get_transformations_and_buttons()
     assert set(transforms) == {"l", "r"}
@@ -106,6 +113,67 @@ def test_dry_run_opens_the_clutch_and_zeroes_the_sticks():
     assert buttons["LG"] is False
     assert buttons["rightJS"] == (0.0, 0.0)
     assert buttons["leftJS"] == (0.0, 0.0)
+
+
+def test_a_first_frame_with_the_grip_held_cannot_engage_teleop():
+    """VRPolicy must ACCEPT the frame (so it holds) but see an open clutch.
+
+    A frame with no transforms would hit `if poses == {}: continue`, which discards
+    our safe buttons too -- so the complete frame is the point.
+    """
+    clock = FakeClock()
+    source = WebXRPoseSource(clock=clock)
+    source.submit(_payload(squeeze=True, stick=(0.9, 0.9)))
+    transforms, buttons = source.get_transformations_and_buttons()
+    assert set(transforms) == {"l", "r"}
+    assert buttons["RG"] is False
+    assert buttons["LG"] is False
+    assert buttons["rightJS"] == (0.0, 0.0)
+    assert buttons["leftJS"] == (0.0, 0.0)
+
+
+def test_a_release_arms_the_clutch_for_the_next_squeeze():
+    clock = FakeClock()
+    source = WebXRPoseSource(clock=clock)
+    source.submit(_payload(squeeze=False))
+    source.get_transformations_and_buttons()
+    source.submit(_payload(squeeze=True))
+    _, buttons = source.get_transformations_and_buttons()
+    assert buttons["RG"] is True
+    assert buttons["LG"] is True
+
+
+def test_a_staleness_gap_forces_a_clean_re_engage():
+    """The squeeze held across the gap must not resume motion from a stale origin."""
+    clock = FakeClock()
+    source = WebXRPoseSource(clock=clock)
+    _clear_the_handshake(source)
+    source.submit(_payload(squeeze=True))
+    assert source.get_transformations_and_buttons()[1]["RG"] is True
+
+    clock.advance(0.11)
+    assert source.get_transformations_and_buttons()[0] == {}
+
+    # Frames are back, but the grip was never released, so the clutch stays open.
+    source.submit(_payload(squeeze=True))
+    transforms, buttons = source.get_transformations_and_buttons()
+    assert set(transforms) == {"l", "r"}
+    assert buttons["RG"] is False
+
+    source.submit(_payload(squeeze=False))
+    source.get_transformations_and_buttons()
+    source.submit(_payload(squeeze=True))
+    assert source.get_transformations_and_buttons()[1]["RG"] is True
+
+
+def test_mark_disconnected_re_arms_the_handshake():
+    clock = FakeClock()
+    source = WebXRPoseSource(clock=clock)
+    _clear_the_handshake(source)
+    source.mark_disconnected()
+    source.submit(_payload(squeeze=True))
+    _, buttons = source.get_transformations_and_buttons()
+    assert buttons["RG"] is False
 
 
 def test_source_satisfies_the_reader_contract():

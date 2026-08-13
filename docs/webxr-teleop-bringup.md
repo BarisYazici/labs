@@ -128,12 +128,22 @@ With defaults:
 
 ## 9. What happens when the browser stops
 
-The staleness cascade:
+- **Pose source** reports no transforms after 0.10 s.
+- **Each arm holds its last target.** `VRPolicy` skips a frame with no transforms, so it stops
+  computing new targets — but it keeps publishing, so the mux and the follower do *not* see a
+  stale source and neither the 0.5 s mux HOLD nor the 0.5 s follower `FAULT_HOLD` fires. The arm
+  stands still because the target stops changing, not because a watchdog tripped.
+- **Base and lift** zero at 0.3 s of stick staleness. This one does fire: the age comes from
+  `VRPolicy`'s last successful read, which stops advancing during a gap.
+- **Re-engage is forced to be clean.** The frame skip also discards the safe buttons, so a grip
+  release cannot be delivered while frames are missing. The pose source therefore latches a
+  re-engage requirement on any gap: when frames return it sends complete poses with the clutch
+  forced open and the sticks zeroed until it sees **both grips actually released**. The arm drops
+  to measured-position HOLD, and your next squeeze re-captures the origin.
 
-- **Pose source** reports no transforms after 0.10 s
-- **Control-source mux** falls back to measured-position HOLD at 0.5 s  
-- **Follower controller** latches `FAULT_HOLD` at 0.5 s
-- **Base and lift** zero at 0.3 s of stick staleness
+  Operationally: **after any dropout, let go of both grips before squeezing again.** Nothing will
+  move until you do — that is the design, not a fault. The log says
+  `release both grips to re-engage`.
 
 **Releasing the grip is always an immediate stop** because the grip is the clutch.
 
