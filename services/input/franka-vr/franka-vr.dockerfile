@@ -31,7 +31,7 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
 # the 2022-era dm_robotics/dm_control stack (which has no py3.12 wheels). Lean set:
 #   numpy<2 + scipy (droid.misc.transformations), mujoco (IK), pure-python-adb (Quest).
 RUN uv pip install --system --break-system-packages \
-    "numpy<2" scipy mujoco pure-python-adb
+    "numpy<2" scipy mujoco pure-python-adb websockets
 
 WORKDIR /workspace
 SHELL ["/bin/bash", "-c"]
