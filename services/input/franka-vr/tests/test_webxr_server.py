@@ -122,14 +122,31 @@ def test_disconnect_marks_the_source_disconnected():
     assert transforms == {}
 
 
-def test_a_new_connection_replaces_the_previous_one():
-    source = WebXRPoseSource()
-    previous = FakeConnection([])
-    replaced = []
+def test_a_superseded_connection_is_ignored_not_closed():
+    """Newest-wins must not be enforced by closing, or the client reconnect loops.
 
-    async def run():
-        await consume_connection(source, FakeConnection([_message()]),
-                                 on_replace=lambda: replaced.append(previous))
+    Closing a superseded connection makes an auto-reconnecting browser reopen a second
+    later, superseding whatever replaced it: measured live at 60 connects per minute
+    with poses arriving ~30 ms in every ~1030 ms, so teleop dropped after ~2 s.
+    """
+    source = RecordingSource()
+    stale = FakeConnection([_message(), _message()])
 
-    asyncio.run(run())
-    assert replaced == [previous]
+    asyncio.run(consume_connection(source, stale, is_current=lambda: False))
+
+    assert source.submitted == [], "a superseded connection must not feed the source"
+    assert not stale.closed, "it must be left alone, not closed"
+
+
+def test_a_superseded_connection_does_not_disarm_the_live_source():
+    """Its disconnect must not blank a source the current connection is still feeding."""
+    source = RecordingSource()
+    asyncio.run(consume_connection(source, FakeConnection([]), is_current=lambda: False))
+    assert source.disconnected == 0
+
+
+def test_the_current_connection_still_feeds_and_disarms():
+    source = RecordingSource()
+    asyncio.run(consume_connection(source, FakeConnection([_message()]), is_current=lambda: True))
+    assert len(source.submitted) == 1
+    assert source.disconnected == 1

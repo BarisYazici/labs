@@ -31,23 +31,33 @@ def resolve_pose_port(raw: Any) -> int:
     return port
 
 
-async def consume_connection(source, connection, on_replace: Callable[[], Any] | None = None) -> None:
+async def consume_connection(source, connection, is_current: Callable[[], bool] | None = None) -> None:
     """Feed one connection's messages into the source until it ends.
 
     Malformed messages are dropped rather than closing the connection: a single
     bad frame from the browser should not cost us the pose stream.
+
+    A superseded connection is ignored, never closed. Closing it makes an
+    auto-reconnecting browser reopen a second later, which supersedes the connection
+    that replaced it, and so on: measured live at 60 connects and 60 replacements per
+    minute, leaving poses arriving for ~30 ms in every ~1030 ms. The stream was
+    permanently stale, so teleop engaged and then dropped after about two seconds.
+
+    `is_current` also guards the disconnect: a stale connection dying must not disarm
+    a source the live connection is still feeding.
     """
-    if on_replace is not None:
-        on_replace()
     try:
         async for raw in connection:
+            if is_current is not None and not is_current():
+                continue
             try:
                 payload = json.loads(raw)
             except (TypeError, ValueError):
                 continue
             source.submit(payload)
     finally:
-        source.mark_disconnected()
+        if is_current is None or is_current():
+            source.mark_disconnected()
 
 
 def start_pose_server(
@@ -59,8 +69,9 @@ def start_pose_server(
 ) -> threading.Thread:
     """Run a websocket server on its own thread, feeding `source`.
 
-    Only one browser is honoured at a time: a second page would otherwise
-    interleave poses from two headsets into one arm command stream.
+    Only the newest browser is honoured, so two pages cannot interleave poses from two
+    headsets into one arm command stream. Superseded connections are ignored rather
+    than closed -- see consume_connection for why closing them starves the stream.
     """
     import websockets  # imported here so unit tests need not install it
 
@@ -88,21 +99,18 @@ def start_pose_server(
     state: dict[str, Any] = {"current": None}
 
     async def handler(connection):
-        previous = state["current"]
+        superseded = state["current"] is not None
         state["current"] = connection
+        if superseded:
+            log("info", "WebXR pose: a newer browser connection took over")
         log("info", "WebXR pose: browser connected")
 
-        def on_replace():
-            if previous is not None and previous is not connection:
-                log("warning", "WebXR pose: a new browser connection replaced the previous one")
-                asyncio.create_task(previous.close())  # noqa: RUF006
-
         try:
-            await consume_connection(source, connection, on_replace=on_replace)
+            await consume_connection(source, connection, is_current=lambda: state["current"] is connection)
         finally:
-            log("info", "WebXR pose: browser disconnected")
             if state["current"] is connection:
                 state["current"] = None
+                log("info", "WebXR pose: browser disconnected")
 
     async def serve():
         async with websockets.serve(handler, host, port, ping_interval=None):
