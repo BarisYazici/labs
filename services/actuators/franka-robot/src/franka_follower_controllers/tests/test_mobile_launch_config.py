@@ -8,6 +8,7 @@ _PKG = Path(__file__).parents[1]
 sys.path.insert(0, str(_PKG / "launch"))
 
 CONFIG = _PKG / "config" / "mobile_follower_controllers.yaml"
+SINGLE_ARM_CONFIG = _PKG / "config" / "follower_controllers.yaml"
 
 EXPECTED_TYPES = {
     "joint_state_broadcaster": "joint_state_broadcaster/JointStateBroadcaster",
@@ -97,6 +98,57 @@ def test_collision_avoidance_carries_an_authority_budget():
         assert "base_column:base_column" in ca["pairs_excluded"]
         assert "base_column:spine_column_yp" in ca["pairs_excluded"]
         assert "base_column:spine_column_yn" in ca["pairs_excluded"]
+
+
+def test_impedance_is_evaluated_at_the_bare_flange_on_both_arms():
+    # Nothing is bolted to either flange on this rig, so the Jacobian that maps
+    # cartesian_stiffness into joint space must be evaluated at the flange. "tcp"
+    # would shift it to panda_hand_tcp = flange + 0.1034 m -- a lever arm through
+    # a link that is not on the robot.
+    cfg = _cfg()
+    for side in ("left", "right"):
+        params = cfg[f"{side}_joint_follower_controller"]["ros__parameters"]
+        assert params["jacobian_frame"] == "flange"
+        # parseJacobianFrame leaves apply_tcp_offset false for "flange", so this
+        # is inert either way; pinned at 0.0 so that restoring the frame for the
+        # Robotiq grippers without also measuring the new offset cannot silently
+        # reinstate the Panda-hand number.
+        assert params["tcp_z_offset"] == 0.0
+
+
+def test_the_shared_single_arm_config_keeps_droid_tcp_parity():
+    # fr3_droid runs a Panda hand and stays on panda_hand_tcp for DROID/polymetis
+    # parity. The bare-flange choice above is mobile-duo-only and must not leak
+    # into the config the single-arm deployment loads.
+    params = yaml.safe_load(SINGLE_ARM_CONFIG.read_text())["/**"]
+    params = params["joint_follower_controller"]["ros__parameters"]
+    assert params["jacobian_frame"] == "tcp"
+    assert params["tcp_z_offset"] == 0.1034
+
+
+def test_the_hand_capsule_still_covers_absent_gripper_hardware():
+    # Phantom padding is the CONSERVATIVE direction and is kept deliberately, so
+    # pin it: shrinking it to "match" the bare flange would remove real margin
+    # the moment the Robotiq grippers are fitted. All four blocks carry the same
+    # capsule (both followers' collision_avoidance and both gravity-comp
+    # self-collision models).
+    cfg = _cfg()
+    blocks = []
+    for side in ("left", "right"):
+        follower = cfg[f"{side}_joint_follower_controller"]["ros__parameters"]
+        blocks.append(follower["collision_avoidance"]["capsules"]["hand"])
+        gc = cfg[f"{side}_safe_gravity_compensation_controller"]["ros__parameters"]
+        blocks.append(gc["capsules"]["hand"])
+    assert len(blocks) == 4
+    for hand in blocks:
+        assert hand == {
+            "frame": "flange",
+            "p_a": [0.0, 0.0, 0.0],
+            "p_b": [0.0, 0.0, 0.10],
+            "radius": 0.09,
+        }
+        # 0.10 m axis + 0.09 m cap = 0.19 m of envelope past the bare flange.
+        assert abs(hand["p_b"][2] + hand["radius"] - 0.19) < 1e-12
 
 
 def test_the_cartesian_box_is_replaced_not_merely_left_on():
@@ -338,3 +390,19 @@ def test_joint_follower_prefers_arm_prefix_over_the_namespace():
 
 def test_joint_follower_header_declares_the_member():
     assert "std::string arm_prefix_;" in _HDR.read_text()
+
+
+def test_flange_is_a_jacobian_frame_the_controller_accepts_without_an_offset():
+    # parseJacobianFrame is FATAL on an unrecognised name, so a config-only frame
+    # change is only safe if the branch exists -- and it has to be one of the
+    # branches that leaves apply_tcp_offset false, or tcp_z_offset would still be
+    # transported into the Jacobian in calculateTauDGains_.
+    src = _SRC.read_text()
+    tcp_branch = src.index('if (frame_name == "tcp") {')
+    flange_branch = src.index('if (frame_name == "flange"')
+    assert tcp_branch < flange_branch
+    assert "apply_tcp_offset = true" in src[tcp_branch:flange_branch]
+    flange_body = src[flange_branch:src.index("}", src.index("return", flange_branch))]
+    assert "apply_tcp_offset" not in flange_body
+    # The transport itself must stay gated on the flag.
+    assert "if (apply_tcp_offset_) {" in src

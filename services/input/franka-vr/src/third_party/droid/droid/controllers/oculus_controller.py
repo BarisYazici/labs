@@ -64,10 +64,25 @@ class VRPolicy:
         # left-hand and right-hand policy. None (default) = construct our own, which
         # is what every single-arm caller does.
         oculus_reader=None,
+        # Which frame the ORIENTATION delta is measured in (see _process_reading).
+        #   False (default): stock DROID. The delta is taken in the frame the
+        #     controller was held in at engage, so the commanded rotation is
+        #     CONJUGATED by that hold -- the same hand rotation reaches the robot
+        #     about a different axis depending on how you gripped.
+        #   True: the delta is taken in the headset (spatial) frame, the same
+        #     reference the translation channel already uses, so it is
+        #     hold-independent. A mirrored dual-arm rig needs this: the operator's
+        #     two hands are held mirrored, so the hold-relative mapping gives the
+        #     two arms mirrored rotation errors.
+        # In spatial mode vr_to_global_mat no longer feeds anything, so the
+        # joystick-press "reset orientation / redefine forward" (RJ/LJ) is a
+        # deliberate no-op -- forward is the headset's, not the controller's.
+        spatial_rotation: bool = False,
     ):
         if rmat_reorder is None:
             rmat_reorder = [-2, -1, -3, 4] if stock_mapping else [-3, -1, 2, 4]
         self.stock_mapping = stock_mapping
+        self.spatial_rotation = bool(spatial_rotation)
         if oculus_reader is not None:
             print(f"[VRPolicy] reusing an injected OculusReader (controller "
                   f"{'right' if right_controller else 'left'})")
@@ -182,10 +197,23 @@ class VRPolicy:
         else:
             vr_pos = self.spatial_coeff * (self.global_to_env_mat @ pose)[:3, 3]
 
-        # ORIENTATION: stays relative to the controller pose captured at engage
-        # (vr_to_global_mat = inverse of that pose), so rotating the controller
-        # rotates the EE by the same delta regardless of the absolute hold.
-        rot_mat = self.global_to_env_mat @ self.vr_to_global_mat @ pose
+        # ORIENTATION: which frame the hand rotation is MEASURED in.
+        # Left-multiplying by vr_to_global_mat (the inverse of the controller pose at
+        # engage) makes the delta come out CONJUGATED by that hold: for a hand
+        # rotation W in the room the command is inv(p) w p, with p the hold and w the
+        # hand rotation, both in the nominal frame. So the same wrist motion drives a
+        # different robot axis depending on how the controller was gripped -- and
+        # because a two-handed operator holds the controllers mirrored, the two arms
+        # of a duo get mirrored rotation errors.
+        # Dropping it measures the rotation in the HEADSET frame instead, exactly as
+        # the translation above does, leaving w on its own: the engage reference is
+        # already supplied by vr_origin, which _calculate_action subtracts through
+        # quat_diff. The cost is that "redefine forward" (RJ/LJ) no longer does
+        # anything, since forward is then the headset's.
+        if self.stock_mapping or not self.spatial_rotation:
+            rot_mat = self.global_to_env_mat @ self.vr_to_global_mat @ pose
+        else:
+            rot_mat = self.global_to_env_mat @ pose
         vr_quat = rmat_to_quat(rot_mat[:3, :3])
 
         vr_gripper = self._state["buttons"]["rightTrig" if self.controller_id == "r" else "leftTrig"][0]

@@ -446,6 +446,29 @@ shared by both arms proves the mount rotation is a general rotation, which a sig
 cannot express. Hardware validation in Task 25 Stage 4 refines these numbers only if they prove
 wrong; re-read `kinematics.yaml` rather than guessing if the description commit ever moves.
 
+### Rotation reference frame (`arm.<key>.spatial_rotation`, both arms `true`)
+
+`VRPolicy` measures the hand **rotation** delta in one of two frames. Stock DROID uses the frame the
+controller was gripped in at engage (`vr_to_global_mat`), which conjugates the command by that hold:
+for a hand rotation `w` in N and a hold `p` in N, the arm is commanded `inv(p) · w · p`, so the same
+wrist motion drives a different axis depending only on how you were holding the controller.
+`spatial_rotation: true` measures it in the **headset** frame instead — the same spatial reference
+the translation channel already uses (`rmat_reorder` and nothing else) — leaving the command as `w`,
+independent of the hold.
+
+The mirrored duo mount needs this because the operator's two hands are held **mirrored**, so a
+hold-relative mapping gives the two arms mirrored errors and the left arm "feels reversed". At a
+plausible ±30° yaw / ±20° roll mirrored hold, the same physical wrist motion is commanded about axes
+that disagree **left vs right** by 56° (hand roll), 71° (pitch) and 40° (yaw) with the flag off, and
+by 0° with it on. `tests/test_vr_rotation_frame.py` pins both.
+
+Two consequences: the headset is now the spatial reference for **rotation as well as translation**,
+so it must stay on and facing the workspace (a doffed or turned headset rotates the whole mapping);
+and the `RJ`/`LJ` joystick-press "reset orientation / redefine forward" becomes a **no-op** in this
+mode, since forward is the headset's, not the controller's. `stock_mapping: true` always wins and
+keeps the DROID-faithful hold-relative rotation, and fr3_droid leaves `spatial_rotation` at its
+`false` default so its validated single-arm feel is byte-identical.
+
 **No values were re-tuned during the Task 20 phase-2 gate.** Steps 6-8, 10 and 11 of that gate
 (per-arm grip engage, motion direction, single-arm parity, base gate, drive-while-engaged) all need a
 physical Quest and could not run — `franka-vr-mobile` exits with `Device not found` and restart-loops
@@ -453,7 +476,59 @@ without one, exactly as Tasks 11/13 recorded. `rmat_reorder` and `base_rotation_
 hold their shipped, description-derived values above; they are confirmed only by construction, not by
 observed motion. This is a **PENDING-HUMAN** item for Task 25 Stage 4.
 
+### Impedance Jacobian frame (`jacobian_frame`, both arms `flange`)
+
+This rig has **no grippers fitted** — both arms end at the bare FR3 flange, and the Robotiq units
+are a later bolt-on. So `mobile_follower_controllers.yaml` evaluates the 1 kHz impedance Jacobian at
+`jacobian_frame: "flange"` with `tcp_z_offset: 0.0`, for both `left_` and `right_joint_follower_controller`.
+
+fr3_droid stays on the DROID/polymetis parity setting (`jacobian_frame: "tcp"`, `tcp_z_offset: 0.1034`,
+i.e. `panda_hand_tcp` = flange + 0.1034 m) in the shared `follower_controllers.yaml`, and that file is
+untouched. The 0.1034 m offset only makes sense with a Panda hand on the flange; with nothing fitted it
+maps `cartesian_stiffness: [750, 750, 750, 15, 15, 15]` through a lever arm that is not on the robot.
+`parseJacobianFrame` leaves `apply_tcp_offset` false for `"flange"`, so `tcp_z_offset` is never read —
+it is pinned at `0.0` rather than deleted so the restore stays a local, two-line edit and so flipping
+the frame back cannot silently reinstate the Panda-hand number.
+
+**This changes the impedance feel and is PENDING-HUMAN re-validation.** `Kp = Jᵀ Kx J` is a different
+matrix at the flange than at flange + 0.1034 m, so both tracking stiffness and the wrist's apparent
+inertia shift. Re-run the grip-follow step plus a slow wrist-only sweep on hardware before trusting the
+gains; nothing in sim exercises this (see "Verified in simulation").
+
+Restore recipe when the Robotiq grippers go on — per arm, both keys:
+
+```yaml
+jacobian_frame: "tcp"
+tcp_z_offset: <measured flange -> Robotiq jaw-centre distance, metres>
+```
+
+Do **not** reuse `0.1034`: that is the Panda hand's `flange->panda_hand_tcp` offset and carries no
+information about Robotiq geometry. Measure the fitted adapter + gripper stack on the rig.
+
+Separately, the `hand` collision capsule (`frame: "flange"`, `p_b: [0, 0, 0.10]`, `radius: 0.09`, in all
+four capsule tables) is *already* sized for a gripper: it covers 0.19 m past the bare flange and begins
+repelling 0.24 m out with `activation_distance: 0.05`. That is left exactly as-is — padding around empty
+air is the conservative direction and can never let a real contact through, at the cost of some midline
+reach between the two arms. Retune it against the measured Robotiq envelope when the grippers are
+fitted, not before.
+
 ## Known limitations (robot-day)
+
+- **Each arm's Desk end-effector frame is robot-side state that nothing here can set.** Teleop IK
+  controls the **flange** (`franka_ik`'s `wrist_site` sits on `fr3_link8`, zero offset), but the pose
+  it closes the loop on is `O_T_EE` = flange · `F_T_EE`, and `F_T_EE` comes from Franka Desk. It
+  survives reboots and is per-robot, so the two arms can silently disagree. A non-zero offset `d` is
+  a lever arm the loop cannot see: reorienting the wrist swings the measured point by up to `2d`
+  while the flange stays put, and the P-law chases a displacement that never happened. This rig's
+  recorded Desk value was `flange + 0.174 m`, which is **0.35 m** of phantom travel at the bound;
+  a stock Franka Hand's `0.1034 m` is 0.21 m. Only the translation matters — a constant EE-frame
+  rotation (the Hand's −45°) cancels exactly in the world-relative `quat_diff`.
+
+  With no tool fitted, set **both** arms' Desk end-effector to none/identity. `franka_vr` now reads
+  `f_t_ee` off each arm's `FrankaRobotState` and logs it on first state message (and on change): an
+  `info` line when it is zero, a `warning` naming the offset and the phantom travel when it is not,
+  plus a separate `warning` when the two arms disagree. Check that line at bring-up before judging
+  how tracking feels — it is the one failure mode here that no config file in the repo records.
 
 - **Collision thresholds are unverified in sim.** `libfranka-sim`'s `SetCollisionBehavior` handler
   (`franka_sim_server.py` ~688-712) parses and ACKs the per-arm `SetFullCollisionBehavior` call

@@ -35,6 +35,12 @@ franka_vr:
         pos_action_gain: 5.0
         rot_action_gain: 2.0
         gripper_action_gain: 3.0
+        # Measure the hand ROTATION in the headset frame, the same spatial reference
+        # translation already uses. Left false (stock DROID), the delta is measured in
+        # the frame the controller was gripped in, so the command is conjugated by that
+        # hold -- and since the operator's two hands are held mirrored on this duo, the
+        # two arms get mirrored rotation errors. Keep the headset facing the workspace.
+        spatial_rotation: true
       right:
         vr_controller: "right"
         source_topic: /right/source/vr/joint_states
@@ -54,6 +60,8 @@ franka_vr:
         pos_action_gain: 5.0
         rot_action_gain: 2.0
         gripper_action_gain: 3.0
+        # Both hands, or the two arms disagree with each other on every wrist motion.
+        spatial_rotation: true
 
     base:
       enabled: true

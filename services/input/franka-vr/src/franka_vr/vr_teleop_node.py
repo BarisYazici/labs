@@ -54,6 +54,8 @@ from franka_vr.arm_pipeline import (
     ArmPipelineConfig,
     apply_base_rotation,
     base_rotation_matrix,
+    f_t_ee_cross_arm_warning,
+    f_t_ee_warning,
     legacy_arm_config,
     resolve_rmat_reorder,
     rotate_pose_from_nominal,
@@ -203,6 +205,7 @@ class _ArmPipeline:
             rot_action_gain=cfg.rot_action_gain,
             gripper_action_gain=cfg.gripper_action_gain,
             oculus_reader=oculus_reader,
+            spatial_rotation=cfg.spatial_rotation,
         )
         #  Mount correction, BOTH directions. R takes this arm's base frame into the
         #  nominal frame N (the platform base_link that rmat_reorder maps the headset
@@ -224,6 +227,11 @@ class _ArmPipeline:
         self.dq = np.zeros(7)
         self.gripper_pct = 0.0
         self.have_state = False
+        #  This arm's Desk flange->EE transform as reported by the robot, and the last
+        #  value already logged. Cached as a plain tuple so the check on the tick thread
+        #  is a comparison, not a transform: it is static while the robot is up.
+        self.f_t_ee = None
+        self.f_t_ee_seen = None
 
         self.pub_control = node.create_publisher(JointState, cfg.source_topic, RT_QOS)
         self.pub_engaged = node.create_publisher(Bool, cfg.engaged_topic, RT_QOS)
@@ -247,10 +255,19 @@ class _ArmPipeline:
         cart = pose_to_xyz_euler([p.x, p.y, p.z], [o.x, o.y, o.z, o.w])
         q = np.array(msg.measured_joint_state.position[:7], dtype=float)
         dq = np.array(msg.measured_joint_state.velocity[:7], dtype=float)
+        #  Carried through because O_T_EE above is measured at flange * F_T_EE while the
+        #  IK controls the flange; VRTeleopNode._check_end_effector_frames turns a
+        #  non-identity value into a log line instead of a mystery in the tracking feel.
+        f = msg.f_t_ee.pose
+        f_t_ee = (
+            f.position.x, f.position.y, f.position.z,
+            f.orientation.x, f.orientation.y, f.orientation.z, f.orientation.w,
+        )
         with self.lock:
             self.cart = cart
             self.q = q
             self.dq = dq
+            self.f_t_ee = f_t_ee
             self.have_state = True
 
     def _on_gripper(self, msg):
@@ -654,6 +671,38 @@ class VRTeleopNode(Node):
             self._arms, self,
             lambda msg: self.get_logger().error(msg, throttle_duration_sec=5.0),
         )
+        self._check_end_effector_frames()
+
+    def _check_end_effector_frames(self):
+        """Report each arm's Desk flange->EE offset, and any disagreement between arms.
+
+        Touches the logger only when a value CHANGES, so steady state costs one tuple
+        comparison per arm per tick. Worth doing every run rather than once at startup:
+        F_T_EE can be changed in Desk while this node is up.
+        """
+        changed = False
+        for arm in self._arms:
+            with arm.lock:
+                f_t_ee = arm.f_t_ee
+            if f_t_ee is None or f_t_ee == arm.f_t_ee_seen:
+                continue
+            arm.f_t_ee_seen = f_t_ee
+            changed = True
+            warning = f_t_ee_warning(arm.cfg.key, f_t_ee)
+            if warning is None:
+                self.get_logger().info(
+                    "arm '%s': Desk flange->EE offset is zero -- teleop IK and the "
+                    "measured pose agree on the flange." % arm.cfg.key
+                )
+            else:
+                self.get_logger().warning(warning)
+        if not changed:
+            return
+        cross = f_t_ee_cross_arm_warning(
+            [(arm.cfg.key, arm.f_t_ee_seen) for arm in self._arms]
+        )
+        if cross is not None:
+            self.get_logger().warning(cross)
 
     def _log_dry_run(self, now):
         """Dry-run only: each hand's raw pose and the same pose in that arm's frame.
@@ -736,6 +785,7 @@ class VRTeleopNode(Node):
             pos_action_gain=float(p("pos_action_gain", 5.0)),
             rot_action_gain=float(p("rot_action_gain", 2.0)),
             gripper_action_gain=float(p("gripper_action_gain", 3.0)),
+            spatial_rotation=bool(p("spatial_rotation", False)),
         )
 
     def _tick_base(self, vr_infos, now):

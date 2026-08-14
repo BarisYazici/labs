@@ -97,6 +97,25 @@ class MujocoIKSolver:
         # DLS / nullspace / joint-limit params (stock ControlParams).
         self.regularization_weight = 1e-2          # lambda^2 in the DLS solve
         self.nullspace_gain = 0.025
+        #  Stock DROID's reference posture, and deliberately kept even though two of
+        #  its components are OUTSIDE the FR3's joint ranges: j4 is [-3.0421, -0.1518]
+        #  and j6 is [0.5445, 4.5169], so a zero reference is 0.15 and 0.54 rad out of
+        #  range respectively. It came from a Panda, whose j6 range ([-0.0175, 3.7525])
+        #  does include zero.
+        #
+        #  That reads like a bug and is not one, because the reference is never tracked
+        #  componentwise: a 6-D task on a 7-DOF arm leaves a nullspace of dimension
+        #  exactly 1 (measured: trace(I - J+J) = 1.000 at both the ready pose and a
+        #  near-wrist-singular config), so only the projection of (q_ref - q) onto that
+        #  single redundant direction survives, and an out-of-range component produces
+        #  no pull toward that limit. Measured: clamping the reference into range moves
+        #  the settled posture at the ready pose by <= 0.003 rad, and over 40 random
+        #  starts the share that settle inside the 0.3 rad limit-avoidance band is
+        #  identical either way (19/40 both). Elsewhere in the workspace the two
+        #  references do give materially different postures (up to 0.8 rad), with no
+        #  evidence that either is better -- so this stays at the stock value that
+        #  QPIKSolver.effective_nullspace_gain was identified against. Retune it only
+        #  against a real task on hardware, never by making it "look feasible".
         self.nullspace_joint_position_reference = np.zeros(7)
         self.minimum_distance_from_joint_position_limit = 0.3
         self.joint_position_limit_velocity_scale = 0.95
