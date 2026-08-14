@@ -82,10 +82,27 @@ class WebXRPoseSource:
         return self._dry_run
 
     def _log(self, level: str, message: str) -> None:
-        """Log through whatever logger was injected (a ROS one in the node)."""
-        emit = getattr(self._logger, level, None) if self._logger is not None else None
-        if emit is not None:
-            emit(message)
+        """Log through whatever logger was injected (a ROS one in the node).
+
+        Each severity gets its OWN call site because rclpy caches severity per caller
+        source location: funnelling info and warning through one `emit(message)` line
+        raises "Logger severity cannot be changed between calls." on the second
+        severity to use it.
+
+        And nothing here may propagate. This runs on VRPolicy's 50 Hz reader thread,
+        where an escaping exception kills the thread, so no pose is ever read again and
+        the arm holds its last target with no fault anywhere -- observed live as "the
+        connection to the arms was gone".
+        """
+        if self._logger is None:
+            return
+        try:
+            if level == "warning":
+                self._logger.warning(message)
+            else:
+                self._logger.info(message)
+        except Exception:  # noqa: BLE001 - logging must never break pose reading
+            pass
 
     def submit(self, payload: dict) -> None:
         """Store one decoded frame, timestamped on receipt.

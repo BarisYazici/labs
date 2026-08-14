@@ -258,3 +258,82 @@ def test_select_pose_source_defaults_to_apk():
 def test_select_pose_source_honours_webxr():
     assert select_pose_source({"VR_POSE_SOURCE": "webxr"}, lambda: "apk", lambda: "webxr") == "webxr"
     assert select_pose_source({"VR_POSE_SOURCE": "WebXR"}, lambda: "apk", lambda: "webxr") == "webxr"
+
+
+class SeverityLockedLogger:
+    """Reproduces rclpy's constraint: a call site may not change severity.
+
+    rclpy caches severity per caller source location, so routing info and warning
+    through one shared line raises on the second severity. The real failure was worse
+    than a lost log line: it escaped into VRPolicy's reader thread and stopped all pose
+    reading, so the arm held its last target with no fault reported anywhere.
+    """
+
+    def __init__(self):
+        self.seen = []
+        self._locked = None
+
+    def _check(self, severity, message):
+        if self._locked is not None and self._locked != severity:
+            raise ValueError("Logger severity cannot be changed between calls.")
+        self._locked = severity
+        self.seen.append((severity, message))
+
+    def info(self, message):
+        self._check("info", message)
+
+    def warning(self, message):
+        self._check("warning", message)
+
+
+def test_logging_failure_never_breaks_pose_reading():
+    clock = FakeClock()
+    logger = SeverityLockedLogger()
+    source = WebXRPoseSource(clock=clock, logger=logger)
+
+    # Arm the handshake via a staleness gap, which logs a warning...
+    source.submit(_payload(squeeze=True))
+    clock.advance(0.2)
+    assert source.get_transformations_and_buttons() == ({}, SAFE_BUTTONS)
+
+    # ...then clear it with a release, which logs at a DIFFERENT severity. A shared
+    # call site raises here, and that exception used to reach the reader thread.
+    source.submit(_payload(squeeze=False))
+    transforms, buttons = source.get_transformations_and_buttons()
+    assert set(transforms) == {"l", "r"}
+    assert buttons["RG"] is False
+
+    # And the clutch handshake still works after the logger misbehaved.
+    source.submit(_payload(squeeze=True))
+    _, buttons = source.get_transformations_and_buttons()
+    assert buttons["RG"] is True
+
+
+def test_both_severities_are_routed_to_their_own_logger_method():
+    clock = FakeClock()
+
+    class Recorder:
+        def __init__(self):
+            self.calls = []
+
+        def info(self, message):
+            self.calls.append(("info", message))
+
+        def warning(self, message):
+            self.calls.append(("warning", message))
+
+    logger = Recorder()
+    source = WebXRPoseSource(clock=clock, logger=logger)
+
+    # The source starts armed, so reaching the warning needs the realistic sequence:
+    # release to clear the handshake (info), engage, then lose the stream (warning).
+    source.submit(_payload(squeeze=False))
+    source.get_transformations_and_buttons()
+    source.submit(_payload(squeeze=True))
+    source.get_transformations_and_buttons()
+    clock.advance(0.2)
+    source.get_transformations_and_buttons()
+
+    severities = [severity for severity, _ in logger.calls]
+    assert "info" in severities, "clearing the handshake must inform"
+    assert "warning" in severities, "losing the stream while engaged must warn"

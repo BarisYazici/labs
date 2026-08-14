@@ -68,11 +68,22 @@ def start_pose_server(
         #  No logger must not mean silence: this thread's failures are otherwise
         #  invisible, which is how a bind error came to leave the node running with a
         #  source that could never receive a frame.
-        emit = getattr(logger, level, None) if logger is not None else None
-        if emit is None:
+        #
+        #  One call site per severity, and never propagate: rclpy caches severity per
+        #  caller source location, so a shared `emit(message)` line raises on the second
+        #  severity, and an exception here would take down the intake thread.
+        if logger is None:
             print(f"[franka_vr] {message}")
-        else:
-            emit(message)
+            return
+        try:
+            if level == "warning":
+                logger.warning(message)
+            elif level == "error":
+                logger.error(message)
+            else:
+                logger.info(message)
+        except Exception:  # noqa: BLE001 - logging must never break the pose intake
+            print(f"[franka_vr] {message}")
 
     state: dict[str, Any] = {"current": None}
 
