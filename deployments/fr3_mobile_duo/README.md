@@ -476,6 +476,42 @@ without one, exactly as Tasks 11/13 recorded. `rmat_reorder` and `base_rotation_
 hold their shipped, description-derived values above; they are confirmed only by construction, not by
 observed motion. This is a **PENDING-HUMAN** item for Task 25 Stage 4.
 
+### Impedance Jacobian frame (`jacobian_frame`, both arms `flange`)
+
+This rig has **no grippers fitted** — both arms end at the bare FR3 flange, and the Robotiq units
+are a later bolt-on. So `mobile_follower_controllers.yaml` evaluates the 1 kHz impedance Jacobian at
+`jacobian_frame: "flange"` with `tcp_z_offset: 0.0`, for both `left_` and `right_joint_follower_controller`.
+
+fr3_droid stays on the DROID/polymetis parity setting (`jacobian_frame: "tcp"`, `tcp_z_offset: 0.1034`,
+i.e. `panda_hand_tcp` = flange + 0.1034 m) in the shared `follower_controllers.yaml`, and that file is
+untouched. The 0.1034 m offset only makes sense with a Panda hand on the flange; with nothing fitted it
+maps `cartesian_stiffness: [750, 750, 750, 15, 15, 15]` through a lever arm that is not on the robot.
+`parseJacobianFrame` leaves `apply_tcp_offset` false for `"flange"`, so `tcp_z_offset` is never read —
+it is pinned at `0.0` rather than deleted so the restore stays a local, two-line edit and so flipping
+the frame back cannot silently reinstate the Panda-hand number.
+
+**This changes the impedance feel and is PENDING-HUMAN re-validation.** `Kp = Jᵀ Kx J` is a different
+matrix at the flange than at flange + 0.1034 m, so both tracking stiffness and the wrist's apparent
+inertia shift. Re-run the grip-follow step plus a slow wrist-only sweep on hardware before trusting the
+gains; nothing in sim exercises this (see "Verified in simulation").
+
+Restore recipe when the Robotiq grippers go on — per arm, both keys:
+
+```yaml
+jacobian_frame: "tcp"
+tcp_z_offset: <measured flange -> Robotiq jaw-centre distance, metres>
+```
+
+Do **not** reuse `0.1034`: that is the Panda hand's `flange->panda_hand_tcp` offset and carries no
+information about Robotiq geometry. Measure the fitted adapter + gripper stack on the rig.
+
+Separately, the `hand` collision capsule (`frame: "flange"`, `p_b: [0, 0, 0.10]`, `radius: 0.09`, in all
+four capsule tables) is *already* sized for a gripper: it covers 0.19 m past the bare flange and begins
+repelling 0.24 m out with `activation_distance: 0.05`. That is left exactly as-is — padding around empty
+air is the conservative direction and can never let a real contact through, at the cost of some midline
+reach between the two arms. Retune it against the measured Robotiq envelope when the grippers are
+fitted, not before.
+
 ## Known limitations (robot-day)
 
 - **Collision thresholds are unverified in sim.** `libfranka-sim`'s `SetCollisionBehavior` handler
