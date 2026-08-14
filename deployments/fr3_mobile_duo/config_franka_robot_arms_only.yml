@@ -1,0 +1,70 @@
+# ARMS-ONLY bring-up: both FR3v2 arms on real FCI, with the TMR base deliberately
+# not connected. For when the base is out of service but the arms are needed for
+# teleop or feel testing.
+#
+# WHY IT IS SHAPED LIKE THIS. A base that is powered but not serving FCI accepts
+# the TCP connection on 1337 and then never completes libfranka's handshake, so
+# `Initialize hardware 'TmrHardware'` blocks forever. TmrHardware initialises
+# FIRST, so /controller_manager/list_controllers never appears, every spawner times
+# out after 30 s, NO controller is ever loaded, and controller_coordinator/get_ready
+# fails with "Failed to transition to READY". The arms are never even attempted.
+#
+# Letting that component fail FAST is not enough, and this was measured: pointing
+# the base at a refusing port gets "libfranka: Connection to FCI refused" in 1 ms,
+# but ros2_control's ResourceManager treats ANY component that fails to initialize
+# as a failure of the WHOLE description ("Could not load and initialize hardware
+# ... try to publish robot description again") and still never serves
+# list_controllers. The base component has to be REPLACED, not made to fail.
+#
+# `mock_base_hardware: true` makes the launch file swap that one component's plugin
+# for mock_components/GenericSystem after the xacro is expanded, leaving both arms
+# on real FCI. It is not a xacro mapping because the upstream xacro applies one
+# `use_fake_hardware` to all three components -- `mock_hardware: true` would mock
+# the arms too and nothing real would move.
+#
+# Select with:  FRANKA_ROBOT_CONFIG=config_franka_robot_arms_only.yml task start
+#
+# CONSEQUENCES, all expected:
+#   * the base cannot be driven. GenericSystem mirrors commands into states, so the
+#     base and spine joints still publish on /joint_states and their TF frames stay
+#     populated -- the values are simply not real. Arm collision avoidance is
+#     unaffected either way: it uses the static per-arm mount_transform and a
+#     static conservative spine capsule, and takes no lift feedback by design.
+#   * `swerve_enabled: false` so swerve_drive_controller is left out of the spawner
+#     list -- there is no point driving a mocked base, and it shares one spawner
+#     call with joint_state_broadcaster and both franka_robot_state_broadcasters.
+#   * pair this with base.enabled/lift.enabled false in config_vr.yml so the
+#     sticks do not publish cmd_vel or spine goals into a stack that has neither.
+#
+# Restore real base operation by going back to config_franka_robot.yml.
+
+BASE:
+  robot_ip: "172.16.16.10"
+  mock_hardware: false
+  # Mock ONLY this component; both arms stay on real FCI. See the header.
+  mock_base_hardware: true
+  swerve_enabled: false
+  hw_thread_priority: 50
+  joint_state_rate: 30
+
+LEFT:
+  arm_id: "fr3v2"
+  robot_ip: "172.16.16.12"
+  active_controller_names:
+    - franka_robot_state_broadcaster
+  controller_names:
+    - safe_gravity_compensation_controller
+    - joint_follower_controller
+  target_topic_name: "/left/follower/vr/joint_states"
+  sync_after_activation: true
+
+RIGHT:
+  arm_id: "fr3v2"
+  robot_ip: "172.16.16.11"
+  active_controller_names:
+    - franka_robot_state_broadcaster
+  controller_names:
+    - safe_gravity_compensation_controller
+    - joint_follower_controller
+  target_topic_name: "/right/follower/vr/joint_states"
+  sync_after_activation: true

@@ -406,3 +406,86 @@ def test_flange_is_a_jacobian_frame_the_controller_accepts_without_an_offset():
     assert "apply_tcp_offset" not in flange_body
     # The transport itself must stay gated on the flag.
     assert "if (apply_tcp_offset_) {" in src
+
+
+#  Minimal stand-in for the shape mock_base_component transforms: the base's
+#  ros2_control component as the upstream xacro renders it, plus one arm component
+#  that must come through untouched.
+_DUO_URDF = """<?xml version="1.0"?>
+<robot name="mobile_fr3_duo_v0_2">
+  <ros2_control is_async="True" name="TmrHardware" type="system">
+    <properties>
+      <async manage_overruns="false" thread_priority="50"/>
+    </properties>
+    <hardware>
+      <param name="version">1.1.0</param>
+      <plugin>franka_hardware/FrankaHardwareInterface</plugin>
+      <param name="robot_ip">172.16.16.10</param>
+    </hardware>
+    <joint name="swerve_joint"><command_interface name="velocity"/></joint>
+  </ros2_control>
+  <ros2_control is_async="True" name="left_FrankaHardwareInterface" type="system">
+    <hardware>
+      <plugin>franka_hardware/FrankaHardwareInterface</plugin>
+      <param name="robot_ip">172.16.16.12</param>
+    </hardware>
+  </ros2_control>
+</robot>
+"""
+
+
+def _components(xml_text):
+    from xml.etree import ElementTree
+    root = ElementTree.fromstring(xml_text)
+    return {e.get("name"): e for e in root.iter("ros2_control")}
+
+
+def test_mock_base_component_swaps_only_the_base_plugin():
+    """Both arms must stay on real FCI -- that is the whole point of arms-only."""
+    out = _components(mf.mock_base_component(_DUO_URDF))
+    base = out["TmrHardware"].find("hardware")
+    assert base.find("plugin").text == "mock_components/GenericSystem"
+    # GenericSystem rejects parameters it does not know, so robot_ip et al must go.
+    assert base.findall("param") == []
+    # The arm component is untouched, including its real robot_ip.
+    arm = out["left_FrankaHardwareInterface"].find("hardware")
+    assert arm.find("plugin").text == "franka_hardware/FrankaHardwareInterface"
+    assert arm.find("param").get("name") == "robot_ip"
+
+
+def test_mock_base_component_drops_the_async_thread_for_the_mocked_base():
+    """A detached 1 kHz RT thread for an FCI link that no longer exists."""
+    out = _components(mf.mock_base_component(_DUO_URDF))
+    assert out["TmrHardware"].get("is_async") is None
+    assert out["TmrHardware"].findall("properties") == []
+    # ...and the arm keeps its async block.
+    assert out["left_FrankaHardwareInterface"].get("is_async") == "True"
+
+
+def test_mock_base_component_preserves_the_base_joints():
+    """GenericSystem mirrors commands to states, so the joints must survive."""
+    out = _components(mf.mock_base_component(_DUO_URDF))
+    assert [j.get("name") for j in out["TmrHardware"].iter("joint")] == ["swerve_joint"]
+
+
+def test_mock_base_component_refuses_an_unrecognised_description():
+    """Fail loud rather than ship a half-transformed URDF to a 1 kHz torque loop."""
+    import pytest
+    with pytest.raises(RuntimeError, match="exactly one"):
+        mf.mock_base_component('<robot name="x"><ros2_control name="Other" type="system"/></robot>')
+
+
+def test_arms_only_config_mocks_the_base_and_keeps_real_arm_ips():
+    deployment = _PKG.parents[4] / "deployments" / "fr3_mobile_duo"
+    arms_only = yaml.safe_load((deployment / "config_franka_robot_arms_only.yml").read_text())
+    default = yaml.safe_load((deployment / "config_franka_robot.yml").read_text())
+
+    assert arms_only["BASE"]["mock_base_hardware"] is True
+    # NOT the global mock flag -- that one would mock the arms too.
+    assert arms_only["BASE"]["mock_hardware"] is False
+    assert arms_only["BASE"]["swerve_enabled"] is False
+    for arm in ("LEFT", "RIGHT"):
+        assert arms_only[arm]["robot_ip"] == default[arm]["robot_ip"]
+        assert arms_only[arm]["controller_names"] == default[arm]["controller_names"]
+    # The default config must NOT carry the mock: a real base is the normal case.
+    assert default["BASE"].get("mock_base_hardware", False) is False

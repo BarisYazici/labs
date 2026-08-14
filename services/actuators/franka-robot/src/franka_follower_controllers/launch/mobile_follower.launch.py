@@ -32,6 +32,7 @@ import base64
 from collections import namedtuple
 import os
 from typing import Any
+from xml.etree import ElementTree
 
 from launch.actions import DeclareLaunchArgument, ExecuteProcess, OpaqueFunction
 from launch.substitutions import FindExecutable, LaunchConfiguration, PathJoinSubstitution
@@ -138,6 +139,67 @@ def build_xacro_mappings(config: dict[str, Any]) -> dict[str, str]:
         # SCHED_FIFO 98 control thread so the HW threads never preempt it.
         'thread_priority': str(int(base.get('hw_thread_priority', 50))),
     }
+
+
+#  ros2_control component name the upstream xacro gives the TMR base. Substituting
+#  this one component is how an arms-only bring-up survives a base that is out of
+#  service; see mock_base_component and config_franka_robot_arms_only.yml.
+TMR_COMPONENT_NAME = 'TmrHardware'
+MOCK_PLUGIN = 'mock_components/GenericSystem'
+
+
+def mock_base_component(robot_description: str) -> str:
+    """Swap the TMR base's hardware plugin for a mock, leaving both arms real.
+
+    Needed because a base that is powered but not serving FCI does not merely fail
+    -- ros2_control's ResourceManager treats ANY component that fails to initialize
+    as a failure of the whole description ("Could not load and initialize hardware
+    ... try to publish robot description again"), so /controller_manager/list_controllers
+    never appears, every spawner times out, and NO arm controller is ever loaded.
+    Removing the base's real connection is therefore the only way to reach the arms.
+
+    A mock rather than a deletion: mock_components/GenericSystem mirrors commands
+    into states, so the base and spine joints keep publishing on /joint_states and
+    their TF frames stay populated instead of silently holding a default pose.
+
+    The upstream xacro applies one `use_fake_hardware` flag to all three components,
+    which would mock the arms too, and it has no per-component switch -- hence the
+    surgery here instead of a mapping. It is deliberately narrow: exactly one
+    component may match, and anything else raises rather than shipping a
+    half-transformed description to a 1 kHz torque loop.
+    """
+    root = ElementTree.fromstring(robot_description)
+    matches = [
+        element for element in root.iter('ros2_control')
+        if element.get('name') == TMR_COMPONENT_NAME
+    ]
+    if len(matches) != 1:
+        raise RuntimeError(
+            f'expected exactly one ros2_control component named '
+            f'{TMR_COMPONENT_NAME!r}, found {len(matches)}. The upstream xacro '
+            f'changed shape; re-check mock_base_component before running arms-only.'
+        )
+    component = matches[0]
+
+    #  The async block describes a detached real-time read/write thread for an FCI
+    #  link that no longer exists. A mock needs neither, and leaving it would spawn
+    #  a 1 kHz thread to mirror values to itself.
+    component.attrib.pop('is_async', None)
+    for properties in component.findall('properties'):
+        component.remove(properties)
+
+    hardware = component.find('hardware')
+    if hardware is None:
+        raise RuntimeError(
+            f'{TMR_COMPONENT_NAME} has no <hardware> element to replace'
+        )
+    #  Drop every franka-specific param (robot_ip, rate limits, version...) along
+    #  with the plugin: GenericSystem rejects parameters it does not know.
+    for child in list(hardware):
+        hardware.remove(child)
+    ElementTree.SubElement(hardware, 'plugin').text = MOCK_PLUGIN
+
+    return ElementTree.tostring(root, encoding='unicode')
 
 
 def build_spawn_plan(config: dict[str, Any]) -> list[SpawnEntry]:
@@ -321,6 +383,8 @@ def _launch_setup(context) -> list[LaunchDescriptionEntity]:
 
     mappings = build_xacro_mappings(config)
     robot_description = xacro.process_file(urdf_path, mappings=mappings).toprettyxml(indent='  ')
+    if bool(_section(config, BASE_KEY).get('mock_base_hardware', False)):
+        robot_description = mock_base_component(robot_description)
 
     #  ros2_control_node reads these as plain node parameters (upstream does the
     #  same); they are Python lists here, not the literal strings the xacro needs.
