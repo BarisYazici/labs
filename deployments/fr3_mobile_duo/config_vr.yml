@@ -64,7 +64,11 @@ franka_vr:
         spatial_rotation: true
 
     base:
-      enabled: true
+      # ARMS-ONLY teleop: the right stick no longer publishes cmd_vel. The gate below
+      # opens the moment BOTH arms reach FOLLOWING, i.e. exactly when an arm-feel test
+      # starts, so a stick nudge would drive the platform. Set back to true for
+      # drive-while-engaged work; the wheels stay up as a hardware component either way.
+      enabled: false
       cmd_vel_topic: /swerve_drive_controller/cmd_vel
       frame_id: base_link
       gate_state_topics:
@@ -79,7 +83,10 @@ franka_vr:
       input_timeout_s: 0.3
 
     lift:
-      enabled: true
+      # ARMS-ONLY teleop: the left stick no longer issues spine goals. Set back to true
+      # to jog the lift; leaving it false also silences the "spine action server not
+      # ready" warnings when the stack is started without the `spine` profile.
+      enabled: false
       action_name: /franka_spine_node/move_absolute
       position_service: /franka_spine_node/get_position
       deadzone: 0.3

@@ -3,6 +3,9 @@ version: '3'
 vars:
   PROFILES: robot,teleop,spine,ui
   BASE_PROFILES: robot,teleop
+  # Arms-only: no `spine` profile, since config_franka_robot_arms_only.yml pairs with
+  # lift.enabled=false in config_vr.yml and there is nothing to jog.
+  ARMS_PROFILES: robot,teleop,ui
 
 tasks:
   # Each later task APPENDS its own image to this list as it creates it, so this
@@ -47,6 +50,16 @@ tasks:
     deps: [_preflight]
     cmds:
       - FRANKA_ROBOT_CONFIG=config_franka_robot_base_only.yml COMPOSE_PROFILES={{.BASE_PROFILES}} docker compose up -d
+
+  start-arms:
+    desc: "Arms-only: both FR3v2 arms on real FCI with the TMR base mocked (base out of service)"
+    deps: [_preflight]
+    cmds:
+      # A base that is powered but not serving FCI blocks controller_manager init
+      # forever, and letting that component fail instead makes ros2_control discard
+      # the WHOLE description -- either way no arm controller is ever loaded. This
+      # config mocks that one component; see its header for the measured detail.
+      - FRANKA_ROBOT_CONFIG=config_franka_robot_arms_only.yml COMPOSE_PROFILES={{.ARMS_PROFILES}} docker compose up -d
 
   start-ui:
     desc: "Start only the operator UI stack (postgres + migrate + data-collection + UI + recorder)"
