@@ -188,6 +188,16 @@
       cartesian_stiffness: [750.0, 750.0, 750.0, 15.0, 15.0, 15.0]
       cartesian_damping: [37.0, 37.0, 37.0, 2.0, 2.0, 2.0]
       safety_controller_active: true
+      # The DROID cartesian workspace box is DISABLED on this rig. It is an
+      # axis-aligned volume in the ARM'S OWN base frame, derived on the upright
+      # single-arm fr3_droid station; here each arm base is rotated ~52 deg off
+      # the carriage vertical (see the mount rpy below), so the same six numbers
+      # slice diagonally through the reachable workspace and guard nothing that
+      # is physically there. The two hazards that ARE there -- the other arm and
+      # the spine column -- are covered by collision_avoidance below instead.
+      # cartesian_pos_upper/lower are left in place, unused, so re-enabling the
+      # box for a bring-up A/B is a one-line flip.
+      cartesian_box_active: false
       cartesian_pos_upper: [1.0, 0.4, 1.0]
       cartesian_pos_lower: [0.1, -0.4, -0.05]
       joint_pos_upper: [2.80, 1.66, 2.80, -0.17, 2.80, 4.52, 2.80]
@@ -199,6 +209,165 @@
       safety_stiffness_cartesian_pos: 200.0
       safety_stiffness_joint_pos: 50.0
       safety_stiffness_joint_vel: 20.0
+
+      # --------------------------------------------------------------------
+      # Capsule collision avoidance (replaces the box above).
+      # Gains are the self-collision gains this file already ships for
+      # safe_gravity_compensation_controller (k_selfcol / d_active / kd_selfcol)
+      # -- the same reflex, applied across bodies instead of within one arm.
+      # --------------------------------------------------------------------
+      collision_avoidance:
+        enabled: true
+        stiffness: 200.0
+        activation_distance: 0.05
+        damping: 20.0
+        # Authority budget on the SUMMED torque. capsuleReflex saturates each PAIR
+        # at k*2*d_active = 20 N, but this world has 96 pairs and a swept-
+        # configuration study over the real FR3 kinematics found 49 active at once,
+        # 780 N summed and 303 Nm on a single joint -- enough to rail the
+        # torque_limits clamp above and decouple the command from the teleop
+        # target, which is the shape that trips the FCI torque-discontinuity
+        # reflex. scale then a per-joint cap bounds it: the EFFECTIVE ceiling is
+        # scale * tau_max = [4, 4, 4, 4, 0.6, 0.6, 0.6] Nm, i.e. at most ~5% of
+        # torque_limits, so the repeller is a firm nudge and never an override.
+        # Both numbers are SafeGravityCompensationController's shipped
+        # safety_scale / tau_safety_max -- the only values on this rig with any
+        # hardware time behind them.
+        scale: 0.2
+        tau_max: [20.0, 20.0, 20.0, 20.0, 3.0, 3.0, 3.0]
+
+        # This arm's own capsules -- the identical 9-capsule FR3 model the
+        # left_safe_gravity_compensation_controller block below carries (see the
+        # derivation comment there). Duplicated verbatim rather than anchored,
+        # matching how this file already duplicates every other per-arm table.
+        capsule_names:
+          - base_column
+          - shoulder
+          - upper_arm
+          - elbow
+          - forearm
+          - wrist1
+          - wrist2
+          - wrist3
+          - hand
+        capsules:
+          base_column: {frame: "joint1", p_a: [0.0, 0.0, -0.333], p_b: [0.0, 0.0, 0.0], radius: 0.09}
+          shoulder:    {frame: "joint2", p_a: [0.0, 0.0, -0.07],  p_b: [0.0, 0.0, 0.07], radius: 0.085}
+          upper_arm:   {frame: "joint2", p_a: [0.0, 0.0, 0.0],    p_b: [0.0, -0.316, 0.0], radius: 0.08}
+          elbow:       {frame: "joint3", p_a: [0.0, 0.0, 0.0],    p_b: [0.0825, 0.0, 0.0], radius: 0.08}
+          forearm:     {frame: "joint4", p_a: [0.0, 0.0, 0.0],    p_b: [-0.0825, 0.384, 0.0], radius: 0.075}
+          wrist1:      {frame: "joint5", p_a: [0.0, 0.0, -0.05],  p_b: [0.0, 0.0, 0.05], radius: 0.06}
+          wrist2:      {frame: "joint6", p_a: [0.0, 0.0, 0.0],    p_b: [0.088, 0.0, 0.0], radius: 0.07}
+          wrist3:      {frame: "joint7", p_a: [0.0, 0.0, -0.03],  p_b: [0.0, 0.0, 0.09], radius: 0.075}
+          hand:        {frame: "flange", p_a: [0.0, 0.0, 0.0],    p_b: [0.0, 0.0, 0.10], radius: 0.09}
+
+        # This arm's base pose in the carriage (mount_link) frame. Source:
+        # franka_description @ 72baf5b,
+        # robots/fr3_duo/fr3_duo_mount/kinematics.yaml, `left.kinematic`.
+        # rpy is the URDF convention R = Rz(yaw) Ry(pitch) Rx(roll); read
+        # verbatim, never re-derived (the same numbers feed
+        # config_vr.yml's arm.left.base_rotation_rpy -- see the README's
+        # "Tuned values" section).
+        mount_transform:
+          xyz: [0.0369, 0.05018, 0.050885]
+          rpy: [-0.89334809, -0.17456074, -0.46334506]
+
+        cross_arm:
+          # NOTE: `enabled` is deliberately NOT set here. It is deployment-owned,
+          # like target_joint_states_topic_name: mobile_follower.launch.py emits it
+          # into its generated runtime parameter file from the `cross_arm_collision`
+          # launch argument (default true), so `cross_arm_collision:=false` gives a
+          # single-arm degraded mode when the sibling FR3 is powered off. It cannot
+          # live in both files -- a duplicated key would resolve non-deterministically
+          # (the static YAML arrives as controller parameter_overrides, which rclcpp
+          # applies AFTER the spawner's --params-file). Controller default is false,
+          # so a hand-run controller_manager gets the safe direction.
+          # FULL interface prefix of the sibling arm, i.e. what the hardware
+          # exports as "<prefix>/robot_model" + "/robot_state".
+          other_arm_prefix: "right_fr3v2"
+          # capsule_names left unset on purpose: both arms are FR3v2, so the
+          # controller reuses this arm's table verbatim for the sibling.
+          other_mount_transform:
+            xyz: [0.0369, -0.05018, 0.050885]
+            rpy: [0.89334809, -0.17456074, 0.46334506]
+
+        # ---- Static obstacle: the franka_spine column -----------------------
+        # Endpoints are in the MOUNT_LINK frame (the carriage the arms ride).
+        #
+        # Placement, derived from robots/mobile_fr3_duo_v0_2/mobile_fr3_duo_v0_2.xacro:
+        #   base_link --(fixed, xyz 0.138289 0 0.350)--> franka_spine
+        #   franka_spine --(prismatic z, origin xyz 0.266711 0 0.1, h in [0, 0.85])--> franka_spine_support
+        #   franka_spine_support --(identity)--> mount_link
+        # so a point p expressed in the franka_spine link frame maps to
+        #   p_mount = p_spine - (0.266711, 0, 0.1 + h).
+        # The base_link->franka_spine offset never enters: the carriage hangs off
+        # the spine link itself, not off base_link.
+        #
+        # Extent, from the collision mesh
+        # meshes/accessories/franka_spine/collision/franka_spine.stl (binary STL,
+        # 92 triangles) whose bounding box in the franka_spine frame is
+        #   x [-0.12329, 0.14921]  (0.2725 wide)
+        #   y [-0.15050, 0.15050]  (0.3010 wide)
+        #   z [ 0.0,     1.11100]  (1.111 tall)
+        # In mount_link that is
+        #   x [-0.39000, -0.11750]   (axis centre x = -0.25375)
+        #   y [-0.15050,  0.15050]
+        #   z [-(0.1+h),  1.011-h]
+        # and the union over the WHOLE h in [0, 0.85] travel is z [-0.95, 1.011].
+        # The full-travel union is deliberate: the real spine firmware has no
+        # reliable height feed (get_position 404s; the action server only streams
+        # feedback while it is moving), so a repeller that trusted a height would
+        # be worse than one that assumes the column is everywhere it can be. The
+        # cost is workspace behind the arms at high lift, which is not used.
+        # Endpoints are extended by one activation_distance (0.05) past that
+        # union so the hemispherical caps cover the swept top/bottom faces:
+        # z [-0.95 - 0.05, 1.011 + 0.05] = [-1.000, 1.061].
+        #
+        # Cross-section: the 0.2725 x 0.3010 box is close to square, so a SINGLE
+        # capsule would need the half-diagonal radius 0.20301, whose front
+        # surface would land at x = -0.0507 -- 0.088 m from the arm bases, i.e.
+        # permanently inside the base capsules. Two parallel capsules offset
+        # along y instead give the minimal covering radius:
+        #   offset c = b/4 = 0.07525,  r = hypot(a/2, c) = hypot(0.13625, 0.07525) = 0.15565
+        # (balanced so the mid-face points (+-a/2, 0) and the corners
+        # (+-a/2, +-b/2) are equidistant from the nearer axis). Rounded UP to the
+        # shipped 0.156, which is what the numbers below mean: front surface at
+        # x = -0.25375 + 0.156 = -0.09775, i.e. 0.01975 m proud of the true face
+        # at -0.11750, and the nearest arm capsule (base_column) clears it by
+        # 0.046 m.
+        obstacle_names:
+          - spine_column_yp
+          - spine_column_yn
+        obstacles:
+          spine_column_yp:
+            p_a: [-0.25375, 0.07525, -1.000]
+            p_b: [-0.25375, 0.07525, 1.061]
+            radius: 0.156
+          spine_column_yn:
+            p_a: [-0.25375, -0.07525, -1.000]
+            p_b: [-0.25375, -0.07525, 1.061]
+            radius: 0.156
+
+        # "own_capsule:other_body". Every entry here is a pair whose contact
+        # could only ever contribute ZERO torque while permanently latching as
+        # active and pinning the ~/collision_state min_gap diagnostic at a
+        # constant, uninformative value.
+        #
+        # base_column spans the joint1 rotation axis, so every point on it is
+        # invariant under q1 and its point Jacobian is identically zero.
+        #   - vs the spine column: it genuinely sits ~0.046 m away, inside
+        #     activation_distance, so this would latch on every cycle forever.
+        #   - vs the SIBLING arm's base_column: both are rigid on the same
+        #     carriage, so their gap is pose-independent at -0.0796 m -- i.e.
+        #     permanently "penetrating" by construction (the padded capsules
+        #     overlap where the real hardware does not). Left in, it would peg
+        #     min_gap at -0.0796 for the life of the controller and destroy the
+        #     one number an operator has to judge the repeller by.
+        pairs_excluded:
+          - "base_column:spine_column_yp"
+          - "base_column:spine_column_yn"
+          - "base_column:base_column"
+
       # target_joint_states_topic_name and sync_after_activation are supplied by
       # mobile_follower.launch.py's generated param file (deployment-owned).
 
@@ -217,6 +386,9 @@
       cartesian_stiffness: [750.0, 750.0, 750.0, 15.0, 15.0, 15.0]
       cartesian_damping: [37.0, 37.0, 37.0, 2.0, 2.0, 2.0]
       safety_controller_active: true
+      # See the left block: the DROID box is upright-rig geometry and is replaced
+      # here by collision_avoidance.
+      cartesian_box_active: false
       cartesian_pos_upper: [1.0, 0.4, 1.0]
       cartesian_pos_lower: [0.1, -0.4, -0.05]
       joint_pos_upper: [2.80, 1.66, 2.80, -0.17, 2.80, 4.52, 2.80]
@@ -228,6 +400,91 @@
       safety_stiffness_cartesian_pos: 200.0
       safety_stiffness_joint_pos: 50.0
       safety_stiffness_joint_vel: 20.0
+
+      # --------------------------------------------------------------------
+      # Capsule collision avoidance. Mirror of the left block: same gains, same
+      # capsule table, the two mount transforms swapped. Each controller applies
+      # only ITS OWN half of an arm-vs-arm pair; the pair is closed by this and
+      # the left instance running the same math from opposite ends.
+      # --------------------------------------------------------------------
+      collision_avoidance:
+        enabled: true
+        stiffness: 200.0
+        activation_distance: 0.05
+        damping: 20.0
+        # Authority budget on the SUMMED torque. capsuleReflex saturates each PAIR
+        # at k*2*d_active = 20 N, but this world has 96 pairs and a swept-
+        # configuration study over the real FR3 kinematics found 49 active at once,
+        # 780 N summed and 303 Nm on a single joint -- enough to rail the
+        # torque_limits clamp above and decouple the command from the teleop
+        # target, which is the shape that trips the FCI torque-discontinuity
+        # reflex. scale then a per-joint cap bounds it: the EFFECTIVE ceiling is
+        # scale * tau_max = [4, 4, 4, 4, 0.6, 0.6, 0.6] Nm, i.e. at most ~5% of
+        # torque_limits, so the repeller is a firm nudge and never an override.
+        # Both numbers are SafeGravityCompensationController's shipped
+        # safety_scale / tau_safety_max -- the only values on this rig with any
+        # hardware time behind them.
+        scale: 0.2
+        tau_max: [20.0, 20.0, 20.0, 20.0, 3.0, 3.0, 3.0]
+
+        capsule_names:
+          - base_column
+          - shoulder
+          - upper_arm
+          - elbow
+          - forearm
+          - wrist1
+          - wrist2
+          - wrist3
+          - hand
+        capsules:
+          base_column: {frame: "joint1", p_a: [0.0, 0.0, -0.333], p_b: [0.0, 0.0, 0.0], radius: 0.09}
+          shoulder:    {frame: "joint2", p_a: [0.0, 0.0, -0.07],  p_b: [0.0, 0.0, 0.07], radius: 0.085}
+          upper_arm:   {frame: "joint2", p_a: [0.0, 0.0, 0.0],    p_b: [0.0, -0.316, 0.0], radius: 0.08}
+          elbow:       {frame: "joint3", p_a: [0.0, 0.0, 0.0],    p_b: [0.0825, 0.0, 0.0], radius: 0.08}
+          forearm:     {frame: "joint4", p_a: [0.0, 0.0, 0.0],    p_b: [-0.0825, 0.384, 0.0], radius: 0.075}
+          wrist1:      {frame: "joint5", p_a: [0.0, 0.0, -0.05],  p_b: [0.0, 0.0, 0.05], radius: 0.06}
+          wrist2:      {frame: "joint6", p_a: [0.0, 0.0, 0.0],    p_b: [0.088, 0.0, 0.0], radius: 0.07}
+          wrist3:      {frame: "joint7", p_a: [0.0, 0.0, -0.03],  p_b: [0.0, 0.0, 0.09], radius: 0.075}
+          hand:        {frame: "flange", p_a: [0.0, 0.0, 0.0],    p_b: [0.0, 0.0, 0.10], radius: 0.09}
+
+        # franka_description @ 72baf5b,
+        # robots/fr3_duo/fr3_duo_mount/kinematics.yaml, `right.kinematic`.
+        # rpy convention R = Rz(yaw) Ry(pitch) Rx(roll).
+        mount_transform:
+          xyz: [0.0369, -0.05018, 0.050885]
+          rpy: [0.89334809, -0.17456074, 0.46334506]
+
+        cross_arm:
+          # `enabled` is deployment-owned; see the left block's note.
+          other_arm_prefix: "left_fr3v2"
+          other_mount_transform:
+            xyz: [0.0369, 0.05018, 0.050885]
+            rpy: [-0.89334809, -0.17456074, -0.46334506]
+
+        # Same spine-column pair as the left arm; see that block for the full
+        # xacro-chain / STL-bbox derivation. The numbers are mount_link-frame and
+        # therefore identical for both arms -- each controller transforms them
+        # into its own base frame with its own mount_transform.
+        obstacle_names:
+          - spine_column_yp
+          - spine_column_yn
+        obstacles:
+          spine_column_yp:
+            p_a: [-0.25375, 0.07525, -1.000]
+            p_b: [-0.25375, 0.07525, 1.061]
+            radius: 0.156
+          spine_column_yn:
+            p_a: [-0.25375, -0.07525, -1.000]
+            p_b: [-0.25375, -0.07525, 1.061]
+            radius: 0.156
+
+        # See the left block for why each of these three can only ever contribute
+        # zero torque while pinning the min_gap diagnostic.
+        pairs_excluded:
+          - "base_column:spine_column_yp"
+          - "base_column:spine_column_yn"
+          - "base_column:base_column"
 
   left_safe_gravity_compensation_controller:
     ros__parameters:

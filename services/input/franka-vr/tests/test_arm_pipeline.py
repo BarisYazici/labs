@@ -3,6 +3,7 @@ import sys
 
 import numpy as np
 import pytest
+from scipy.spatial.transform import Rotation
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "src"))
 
@@ -12,8 +13,14 @@ from franka_vr.arm_pipeline import (  # noqa: E402
     base_rotation_matrix,
     legacy_arm_config,
     resolve_rmat_reorder,
+    rotate_pose_from_nominal,
+    rotate_pose_to_nominal,
     tick_all_arms,
 )
+
+#  franka_description @ 72baf5b robots/fr3_duo/fr3_duo_mount/kinematics.yaml,
+#  left arm. Shipped verbatim in deployments/fr3_mobile_duo/config_vr.yml.
+MOBILE_DUO_LEFT_RPY = (-0.89334809, -0.17456074, -0.46334506)
 
 
 def _cfg(**overrides):
@@ -151,6 +158,110 @@ def test_legacy_config_reproduces_the_exact_fr3_droid_topic_set():
     assert cfg.rmat_reorder == (-3, -1, 2, 4)
     assert cfg.base_rotation_rpy == (0.0, 0.0, 0.0)
     assert (cfg.pos_action_gain, cfg.rot_action_gain, cfg.gripper_action_gain) == (5.0, 2.0, 3.0)
+
+
+def test_pose_rotation_with_the_identity_is_a_no_op():
+    """fr3_droid's identity mount must leave a pose bit-for-bit alone."""
+    pose = np.array([0.4, -0.1, 0.3, 0.2, -0.4, 1.1])
+    eye = np.eye(3)
+    assert np.allclose(rotate_pose_to_nominal(pose, eye), pose, atol=1e-12)
+    assert np.allclose(rotate_pose_from_nominal(pose, eye), pose, atol=1e-12)
+
+
+def test_pose_rotation_round_trips_through_the_nominal_frame():
+    r = base_rotation_matrix(MOBILE_DUO_LEFT_RPY)
+    for pose in (
+        np.array([0.4, -0.1, 0.3, 0.2, -0.4, 1.1]),
+        np.array([-0.2, 0.55, 0.02, -2.9, 0.7, 0.3]),
+        np.zeros(6),
+    ):
+        back = rotate_pose_from_nominal(rotate_pose_to_nominal(pose, r), r)
+        assert np.allclose(back[:3], pose[:3], atol=1e-12)
+        # Euler round-trips through matrices, so compare the ROTATIONS, not the
+        # triples -- scipy returns the canonical branch, which need not be the
+        # input triple when the input is outside it.
+        assert np.allclose(
+            Rotation.from_euler("xyz", back[3:]).as_matrix(),
+            Rotation.from_euler("xyz", pose[3:]).as_matrix(),
+            atol=1e-12,
+        )
+
+
+def test_a_ninety_degree_yaw_mount_matches_the_hand_computed_pose():
+    """R = Rz(90 deg) = [[0,-1,0],[1,0,0],[0,0,1]], so p_N = [-y, x, z]."""
+    r = base_rotation_matrix((0.0, 0.0, np.pi / 2))
+    out = rotate_pose_to_nominal(np.array([1.0, 2.0, 3.0, 0.0, 0.0, 0.1]), r)
+    assert np.allclose(out[:3], [-2.0, 1.0, 3.0], atol=1e-12)
+    # Yaws compose about the shared +z: 0.1 rad in the arm frame reads as
+    # pi/2 + 0.1 in the nominal frame.
+    assert np.allclose(out[3:], [0.0, 0.0, np.pi / 2 + 0.1], atol=1e-12)
+    back = rotate_pose_from_nominal(out, r)
+    assert np.allclose(back, [1.0, 2.0, 3.0, 0.0, 0.0, 0.1], atol=1e-12)
+
+
+#  Miniature of the position half of the real loop, used by the two tests below.
+#  Mirrors VRPolicy._calculate_action (pos_action = target_offset - robot_offset,
+#  * pos_action_gain, _limit_velocity, clip to [-1,1]) followed by
+#  MujocoIKSolver.cartesian_velocity_to_delta (renormalize, * max_lin_delta) on a
+#  pure-integrator plant that lives, like the real arm, in the ARM frame.
+_POS_ACTION_GAIN = 5.0      # VRPolicy default
+_MAX_LIN_DELTA = 0.075      # MujocoIKSolver.max_lin_delta, metres per control step
+
+
+def _closed_loop_arm_displacement(rot, hand_delta_n, steps, pre_rotate_feedback):
+    p_arm = np.zeros(3)
+    for _ in range(steps):
+        #  The ONLY difference between the fixed and the old wiring: which frame the
+        #  robot's cartesian feedback is in when VRPolicy subtracts it.
+        robot_offset = rot @ p_arm if pre_rotate_feedback else p_arm
+        action = _POS_ACTION_GAIN * (hand_delta_n - robot_offset)
+        norm = np.linalg.norm(action)
+        if norm > 1.0:
+            action = action / norm
+        action = np.clip(action, -1.0, 1.0)
+        #  The real apply_base_rotation, on the real 7-vec shape.
+        action_arm = apply_base_rotation(np.concatenate([action, np.zeros(4)]), rot.T)[:3]
+        norm = np.linalg.norm(action_arm)
+        if norm > 1.0:
+            action_arm = action_arm / norm
+        p_arm = p_arm + action_arm * _MAX_LIN_DELTA
+    return p_arm
+
+
+def test_the_teleop_loop_converges_to_the_commanded_hand_delta():
+    """Frame-consistency of the whole correction, end to end.
+
+    A 0.2 m hand delta commanded in the nominal frame must move the arm by
+    R^T @ delta in ITS OWN frame -- i.e. by exactly the commanded delta once
+    re-expressed in the nominal frame. That only holds when the robot feedback is
+    pre-rotated into N before VRPolicy differences it.
+    """
+    r = base_rotation_matrix(MOBILE_DUO_LEFT_RPY)
+    hand_delta_n = np.array([0.2, 0.0, 0.0])
+
+    p_arm = _closed_loop_arm_displacement(r, hand_delta_n, 300, pre_rotate_feedback=True)
+
+    assert np.allclose(p_arm, r.T @ hand_delta_n, atol=1e-9)
+    assert np.allclose(r @ p_arm, hand_delta_n, atol=1e-9)
+
+
+def test_the_old_post_vrpolicy_only_wiring_does_not_land_there():
+    """Regression fence: rotating ONLY after the subtraction cancels the correction.
+
+    With the arm-frame pose fed straight to VRPolicy, R^T multiplies the whole
+    (target - robot) difference, so steady state is R^T(delta - p_arm) = 0, i.e. the
+    arm moves by the raw nominal-frame NUMBERS in its own frame and the mount
+    rotation has done nothing. Anyone who rewires it back must fail this test.
+    """
+    r = base_rotation_matrix(MOBILE_DUO_LEFT_RPY)
+    hand_delta_n = np.array([0.2, 0.0, 0.0])
+
+    p_arm = _closed_loop_arm_displacement(r, hand_delta_n, 300, pre_rotate_feedback=False)
+
+    #  It converges -- to the WRONG place: the correction has degenerated to a no-op.
+    assert np.allclose(p_arm, hand_delta_n, atol=1e-9)
+    #  ~9.8 cm off the frame-consistent answer for this mount.
+    assert np.linalg.norm(p_arm - r.T @ hand_delta_n) > 0.05
 
 
 class _FakeArm:

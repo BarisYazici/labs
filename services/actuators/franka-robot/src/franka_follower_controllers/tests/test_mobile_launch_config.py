@@ -64,6 +64,47 @@ def test_static_config_omits_the_runtime_only_keys():
         params = cfg[f"{side}_joint_follower_controller"]["ros__parameters"]
         assert "target_joint_states_topic_name" not in params
         assert "sync_after_activation" not in params
+        # collision_avoidance.cross_arm.enabled is deployment-owned too: it drives
+        # which state interfaces the follower CLAIMS, and a claimed-but-unavailable
+        # interface makes the controller_manager reject the activation outright. It
+        # must live in exactly one file -- duplicated, the static YAML would win
+        # (parameter_overrides are applied after the spawner's --params-file) and
+        # cross_arm_collision:=false would be silently ignored.
+        assert "enabled" not in params["collision_avoidance"]["cross_arm"]
+        # ... while the geometry it needs when enabled stays static.
+        assert params["collision_avoidance"]["cross_arm"]["other_arm_prefix"]
+        assert params["collision_avoidance"]["cross_arm"]["other_mount_transform"]
+
+
+def test_collision_avoidance_carries_an_authority_budget():
+    # Per-pair saturation (k * 2 * d_active) does not bound the sum over ~96
+    # pairs, so both budget knobs must be set explicitly rather than left to the
+    # controller defaults.
+    cfg = _cfg()
+    for side in ("left", "right"):
+        ca = cfg[f"{side}_joint_follower_controller"]["ros__parameters"]["collision_avoidance"]
+        assert ca["enabled"] is True
+        assert 0.0 < ca["scale"] <= 1.0
+        assert len(ca["tau_max"]) == 7
+        assert all(v > 0.0 for v in ca["tau_max"])
+        # Effective ceiling must stay well under the follower's own torque_limits,
+        # or the repeller could rail the command away from the teleop target.
+        limits = cfg[f"{side}_joint_follower_controller"]["ros__parameters"]["torque_limits"]
+        for cap, limit in zip(ca["tau_max"], limits):
+            assert cap * ca["scale"] < 0.1 * limit
+        # The two rigid-by-construction pairs that can only ever contribute zero
+        # torque while pinning the min_gap diagnostic.
+        assert "base_column:base_column" in ca["pairs_excluded"]
+        assert "base_column:spine_column_yp" in ca["pairs_excluded"]
+        assert "base_column:spine_column_yn" in ca["pairs_excluded"]
+
+
+def test_the_cartesian_box_is_replaced_not_merely_left_on():
+    cfg = _cfg()
+    for side in ("left", "right"):
+        params = cfg[f"{side}_joint_follower_controller"]["ros__parameters"]
+        assert params["cartesian_box_active"] is False
+        assert params["safety_controller_active"] is True
 
 
 def test_swerve_limits_are_conservative_and_symmetric():
@@ -193,7 +234,50 @@ def test_runtime_parameter_block_carries_only_deployment_owned_keys():
     assert left == {
         "target_joint_states_topic_name": "/left/follower/vr/joint_states",
         "sync_after_activation": True,
+        "collision_avoidance": {"cross_arm": {"enabled": True}},
     }
+
+
+def test_cross_arm_collision_defaults_on_and_can_be_turned_off_for_both_arms():
+    # Single-arm degraded mode: with a sibling FR3 powered off, its robot_model
+    # state interfaces never appear, and the controller_manager refuses to activate
+    # ANY controller that lists an unavailable interface -- so this switch is what
+    # keeps one dead arm from grounding the other.
+    for requested in (True, False):
+        block = mf.build_runtime_parameter_block(_sample_config(), requested)["/**"]
+        assert set(block) == {"left_joint_follower_controller", "right_joint_follower_controller"}
+        for name in block:
+            params = block[name]["ros__parameters"]
+            assert params["collision_avoidance"]["cross_arm"]["enabled"] is requested
+            # Nested, not a dotted scalar key: rcl_yaml_param_parser builds
+            # parameter names from YAML nesting, so a flat
+            # "collision_avoidance.cross_arm.enabled" key would not resolve.
+            assert "collision_avoidance.cross_arm.enabled" not in params
+
+
+def test_cross_arm_collision_launch_argument_is_declared_with_a_safe_default():
+    described = {
+        entity.name: entity
+        for entity in mf.generate_launch_description().entities
+        if hasattr(entity, "name") and hasattr(entity, "default_value")
+    }
+    assert "cross_arm_collision" in described
+    assert described["cross_arm_collision"].default_value[0].text == "true"
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("true", True), ("True", True), ("1", True), ("yes", True),
+    ("false", False), ("False", False), ("0", False), ("no", False),
+])
+def test_bool_argument_parses_the_accepted_spellings(text, expected):
+    assert mf.parse_bool_argument(text, "cross_arm_collision") is expected
+
+
+def test_bool_argument_rejects_a_typo_instead_of_defaulting_to_false():
+    # A `value.lower() == "true"` check would read "fasle" as false and silently
+    # drop a safety feature.
+    with pytest.raises(ValueError, match="cross_arm_collision"):
+        mf.parse_bool_argument("fasle", "cross_arm_collision")
 
 
 def test_runtime_parameter_block_requires_an_absolute_target_topic():

@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include "franka_follower_controllers/collision_avoidance.hpp"
 #include "franka_follower_controllers/motion_generator.hpp"
 #include <Eigen/Eigen>
 #include <controller_interface/controller_interface.hpp>
@@ -183,7 +184,71 @@ protected:
   // the log every 1 kHz cycle.
   std::map<std::string, bool> active_safety_constraints_;
 
+  // --- Capsule collision avoidance (fr3_mobile_duo) ---------------------------
+  // The cartesian box above is a DROID/polymetis artefact of an upright, single-
+  // arm rig: an axis-aligned box in the arm's own base frame. On the fr3_duo
+  // carriage each arm is bolted at ~52 deg off the carriage vertical facing the
+  // other arm, so that box describes neither the reachable workspace nor the two
+  // hazards that actually exist (the other arm, and the spine column standing
+  // behind both). cartesian_box_active_ therefore gates ONLY the box -- the joint
+  // position/velocity reflexes stay unconditional, exactly as before -- and the
+  // capsule repeller below replaces it. Default true + collision disabled keeps
+  // fr3_droid bit-identical without touching its YAML.
+  bool cartesian_box_active_{true};
+  bool collision_avoidance_enabled_{false};
+  // Config asked for the cross-arm half. cross_arm_active_ is what the RT path
+  // actually honours: it drops to false if the other arm's model interfaces
+  // could not be assigned at activation, so the arm keeps its spine-column
+  // protection instead of refusing to run.
+  bool collision_cross_arm_requested_{false};
+  bool cross_arm_active_{false};
+  bool cross_arm_assign_fault_{false};   // edge-trigger, logs once
+  bool cross_arm_read_fault_{false};     // edge-trigger for a non-finite other-arm read
+  bool collision_nan_fault_{false};      // edge-trigger for a non-finite collision torque
+  // Second robot model, bound to <other_arm_prefix>/robot_model + /robot_state.
+  // ros2_control STATE interfaces are non-exclusive and this deployment runs ONE
+  // controller_manager over all three hardware components, so a controller may
+  // read the sibling arm's model (joint_state_broadcaster already spans all
+  // three). Only ever constructed when the cross-arm half is configured.
+  std::unique_ptr<franka_semantic_components::FrankaRobotModel> franka_robot_model_other_;
+  collision_avoidance::CollisionWorld collision_world_;
+  // Authority budget on the SUMMED repulsion torque. capsuleReflex saturates each
+  // PAIR, but this world has ~97 pairs and dozens can be active at once, so the
+  // sum needs its own bound -- same "(3) scale, (4) clamp" stage
+  // SafeGravityCompensationController applies to its safety torque. Defaults
+  // match that controller's safety_scale / tau_safety_max.
+  double collision_scale_{0.2};
+  // Zero-initialised rather than left indeterminate: configureCollisionAvoidance_
+  // always fills it before the feature can run, so if this value were ever read it
+  // would mean a path that skipped configure -- and a zero cap is the safe
+  // direction (no repulsion) rather than a garbage torque bound.
+  Vector7d collision_tau_max_{Vector7d::Zero()};
+  // Per-frame scratch, refreshed in place each cycle (no allocation). Only the
+  // frames the capsule tables actually reference are written.
+  collision_avoidance::FramePoses own_frame_poses_;
+  collision_avoidance::FrameJacobians own_frame_jacobians_;
+  collision_avoidance::FramePoses other_frame_poses_;
+  // Low-rate telemetry for the repeller (10 Hz, cycle-gated), on its OWN topic:
+  // ~/state carries the coordinator's FOLLOWING/HOLDING contract and must not be
+  // multiplexed. Same RT discipline as
+  // SafeGravityCompensationController::publishSafetyState_ -- non-blocking
+  // trylock plus snprintf into a preallocated buffer, no heap on the RT thread.
+  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr collision_state_publisher_;
+  std::shared_ptr<realtime_tools::RealtimePublisher<std_msgs::msg::String>>
+    collision_state_rt_publisher_;
+  std::array<char, 160> collision_state_buf_;
+  uint64_t collision_cycle_count_{0};
+
   Vector7d computeSafetyTorque_();
+  // Reads the collision_avoidance.* parameter tree and builds collision_world_.
+  // Returns false on a config error (fails the configure transition rather than
+  // activating a repeller that silently protects nothing).
+  bool configureCollisionAvoidance_();
+  // Adds the capsule repulsion torque into `safety_torque`. No-op when the
+  // feature is disabled, which is why fr3_droid's torque is untouched.
+  void addCollisionAvoidanceTorque_(Vector7d & safety_torque);
+  // 10 Hz repeller telemetry on ~/collision_state. RT-safe (trylock + snprintf).
+  void publishCollisionState_(double min_gap, size_t active_contacts, double max_abs_tau);
   void computeSafetyReflex_(
     const Eigen::Ref<const Eigen::VectorXd> & values,
     const Eigen::Ref<const Eigen::VectorXd> & lower_limit,

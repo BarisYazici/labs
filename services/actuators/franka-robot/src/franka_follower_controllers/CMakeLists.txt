@@ -93,6 +93,21 @@ if(BUILD_TESTING)
           Eigen3
   )
 
+  # Cross-body capsule repulsion: the carriage transform math, the static-obstacle
+  # placement and the RT no-allocation contract. Eigen-only, like the header it
+  # covers (no rclcpp, no libfranka), so it runs standalone too.
+  ament_add_gtest(test_collision_avoidance test/test_collision_avoidance.cpp)
+  target_include_directories(
+          test_collision_avoidance
+          PUBLIC
+          include
+          ${EIGEN3_INCLUDE_DIRS}
+  )
+  ament_target_dependencies(
+          test_collision_avoidance
+          Eigen3
+  )
+
   # Guards the W3 MotionGenerator reset()/constructor bit-identity (RT no-heap
   # refactor). Compiles motion_generator.cpp directly; needs rclcpp for
   # rclcpp::Duration.

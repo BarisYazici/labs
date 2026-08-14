@@ -9,6 +9,12 @@ from dataclasses import dataclass
 import math
 
 import numpy as np
+#  Same euler convention as the rest of the teleop chain: scipy EXTRINSIC "xyz".
+#  franka_ik.pose_to_xyz_euler / xyz_euler_to_pos_quat and droid.misc.transformations
+#  (euler_to_quat / quat_to_euler) all use it, so a pose may cross between them
+#  untouched. Imported here rather than through franka_ik so this module stays
+#  importable with nothing but numpy+scipy on the path (the host test suite).
+from scipy.spatial.transform import Rotation
 
 #  DROID's original tracker->robot axis map (recorded-dataset faithful) and the
 #  labs corrected map. Mirrored in VRPolicy.__init__ (oculus_controller.py:63);
@@ -68,6 +74,42 @@ def apply_base_rotation(action7, rot_t):
     action[:3] = rot_t @ action[:3]
     action[3:6] = rot_t @ action[3:6]
     return action
+
+
+def rotate_pose_to_nominal(cart6, rot):
+    """Re-express an ARM-frame pose ``[x,y,z, ex,ey,ez]`` in the NOMINAL frame N.
+
+    N is the platform ``base_link``: the upright frame that ``rmat_reorder`` maps the
+    headset into, and the frame VRPolicy's hand deltas live in. ``rot`` is R from
+    ``base_rotation_matrix(base_rotation_rpy)``, i.e. the arm base expressed in N, so
+    ``p_N = R @ p_A`` and ``Rot_N = R @ Rot_A``. The platform is assumed LEVEL -- base
+    tilt (uneven floor, suspension sag) is not modelled anywhere in this stack.
+
+    WHY this exists: VRPolicy subtracts the robot's cartesian offset from the VR hand
+    offset. The hand offset is in N, so the robot offset must be too, or the difference
+    mixes two frames and the R^T applied to the resulting action over-rotates the
+    feedback term (steady state degenerates to a no-op; at mount angles >= 90 deg the
+    error dynamics go marginal/divergent).
+
+    Euler in and out is scipy EXTRINSIC "xyz", matching ``pose_to_xyz_euler``.
+    """
+    c = np.asarray(cart6, dtype=float)
+    r = np.asarray(rot, dtype=float)
+    euler = Rotation.from_matrix(
+        r @ Rotation.from_euler("xyz", c[3:6]).as_matrix()
+    ).as_euler("xyz")
+    return np.concatenate([r @ c[:3], euler])
+
+
+def rotate_pose_from_nominal(cart6, rot):
+    """Inverse of ``rotate_pose_to_nominal``: NOMINAL frame N -> this arm's base frame.
+
+    Takes the SAME ``rot`` (R, arm base expressed in N) and applies R^T internally, so
+    callers never have to decide which of R / R^T a given direction needs. Used on
+    anything VRPolicy produced in N that must be published against an ``<arm>_link0``
+    ``frame_id``.
+    """
+    return rotate_pose_to_nominal(cart6, np.asarray(rot, dtype=float).T)
 
 
 def tick_all_arms(arms, node, log_error):
