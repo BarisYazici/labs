@@ -3,6 +3,7 @@ import sys
 
 import numpy as np
 import pytest
+import yaml
 from scipy.spatial.transform import Rotation
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "src"))
@@ -21,6 +22,10 @@ from franka_vr.arm_pipeline import (  # noqa: E402
 #  franka_description @ 72baf5b robots/fr3_duo/fr3_duo_mount/kinematics.yaml,
 #  left arm. Shipped verbatim in deployments/fr3_mobile_duo/config_vr.yml.
 MOBILE_DUO_LEFT_RPY = (-0.89334809, -0.17456074, -0.46334506)
+
+MOBILE_DUO_CONFIG_VR = (
+    Path(__file__).parents[4] / "deployments" / "fr3_mobile_duo" / "config_vr.yml"
+)
 
 
 def _cfg(**overrides):
@@ -137,6 +142,18 @@ def test_gains_are_per_arm_and_validated():
             _cfg(pos_action_gain=bad)
 
 
+def test_spatial_rotation_defaults_to_the_stock_hold_relative_frame():
+    """An arm that says nothing keeps stock DROID's rotation reference."""
+    assert _cfg().spatial_rotation is False
+
+
+def test_the_shipped_duo_arms_both_ask_for_the_spatial_rotation_frame():
+    """Both hands, or the duo gets mirrored rotation errors between the arms."""
+    params = yaml.safe_load(MOBILE_DUO_CONFIG_VR.read_text())["franka_vr"]["ros__parameters"]
+    for key in ("left", "right"):
+        assert params["arm"][key]["spatial_rotation"] is True
+
+
 def test_legacy_config_reproduces_the_exact_fr3_droid_topic_set():
     cfg = legacy_arm_config(
         namespace="fr3",
@@ -158,6 +175,7 @@ def test_legacy_config_reproduces_the_exact_fr3_droid_topic_set():
     assert cfg.rmat_reorder == (-3, -1, 2, 4)
     assert cfg.base_rotation_rpy == (0.0, 0.0, 0.0)
     assert (cfg.pos_action_gain, cfg.rot_action_gain, cfg.gripper_action_gain) == (5.0, 2.0, 3.0)
+    assert cfg.spatial_rotation is False
 
 
 def test_pose_rotation_with_the_identity_is_a_no_op():

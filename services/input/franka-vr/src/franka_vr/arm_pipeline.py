@@ -162,6 +162,13 @@ class ArmPipelineConfig:
     pos_action_gain: float = 5.0
     rot_action_gain: float = 2.0
     gripper_action_gain: float = 3.0
+    #  Frame the VR rotation delta is measured in (VRPolicy._process_reading).
+    #  False (default) = stock DROID's controller-at-engage frame, which conjugates the
+    #  command by however the controller is held. True = the headset frame, the same
+    #  spatial reference the translation channel uses, so the mapping is hold-independent.
+    #  A mirrored duo mount needs True: the two hands are held mirrored, so hold-relative
+    #  rotation gives the two arms mirrored errors.
+    spatial_rotation: bool = False
 
     _TOPIC_FIELDS = (
         'source_topic', 'engaged_topic', 'action_topic', 'cartesian_topic',
@@ -249,4 +256,7 @@ def legacy_arm_config(
         pos_action_gain=5.0,
         rot_action_gain=2.0,
         gripper_action_gain=3.0,
+        # Stock rotation reference: fr3_droid keeps its validated hold-relative feel
+        # byte-identically. Only the mirrored duo mount needs the spatial frame.
+        spatial_rotation=False,
     )

@@ -33,6 +33,16 @@ def test_right_controller_is_still_the_first_positional_argument():
     assert [a.arg for a in init.args.args][:2] == ["self", "right_controller"]
 
 
+def test_init_accepts_spatial_rotation_defaulting_to_stock_behaviour():
+    """The rotation-reference flag must be opt-in, so fr3_droid's feel is untouched."""
+    init = _init_node()
+    names = [a.arg for a in init.args.args]
+    assert "spatial_rotation" in names
+    offset = len(names) - len(init.args.defaults)
+    default = init.args.defaults[names.index("spatial_rotation") - offset]
+    assert isinstance(default, ast.Constant) and default.value is False
+
+
 def test_an_injected_reader_short_circuits_reader_construction():
     src = _SRC.read_text()
     assert "if oculus_reader is not None:" in src

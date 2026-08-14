@@ -446,6 +446,29 @@ shared by both arms proves the mount rotation is a general rotation, which a sig
 cannot express. Hardware validation in Task 25 Stage 4 refines these numbers only if they prove
 wrong; re-read `kinematics.yaml` rather than guessing if the description commit ever moves.
 
+### Rotation reference frame (`arm.<key>.spatial_rotation`, both arms `true`)
+
+`VRPolicy` measures the hand **rotation** delta in one of two frames. Stock DROID uses the frame the
+controller was gripped in at engage (`vr_to_global_mat`), which conjugates the command by that hold:
+for a hand rotation `w` in N and a hold `p` in N, the arm is commanded `inv(p) · w · p`, so the same
+wrist motion drives a different axis depending only on how you were holding the controller.
+`spatial_rotation: true` measures it in the **headset** frame instead — the same spatial reference
+the translation channel already uses (`rmat_reorder` and nothing else) — leaving the command as `w`,
+independent of the hold.
+
+The mirrored duo mount needs this because the operator's two hands are held **mirrored**, so a
+hold-relative mapping gives the two arms mirrored errors and the left arm "feels reversed". At a
+plausible ±30° yaw / ±20° roll mirrored hold, the same physical wrist motion is commanded about axes
+that disagree **left vs right** by 56° (hand roll), 71° (pitch) and 40° (yaw) with the flag off, and
+by 0° with it on. `tests/test_vr_rotation_frame.py` pins both.
+
+Two consequences: the headset is now the spatial reference for **rotation as well as translation**,
+so it must stay on and facing the workspace (a doffed or turned headset rotates the whole mapping);
+and the `RJ`/`LJ` joystick-press "reset orientation / redefine forward" becomes a **no-op** in this
+mode, since forward is the headset's, not the controller's. `stock_mapping: true` always wins and
+keeps the DROID-faithful hold-relative rotation, and fr3_droid leaves `spatial_rotation` at its
+`false` default so its validated single-arm feel is byte-identical.
+
 **No values were re-tuned during the Task 20 phase-2 gate.** Steps 6-8, 10 and 11 of that gate
 (per-arm grip engage, motion direction, single-arm parity, base gate, drive-while-engaged) all need a
 physical Quest and could not run — `franka-vr-mobile` exits with `Device not found` and restart-loops

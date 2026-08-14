@@ -151,6 +151,7 @@ class _ArmPipeline:
             rot_action_gain=cfg.rot_action_gain,
             gripper_action_gain=cfg.gripper_action_gain,
             oculus_reader=oculus_reader,
+            spatial_rotation=cfg.spatial_rotation,
         )
         #  Mount correction, BOTH directions. R takes this arm's base frame into the
         #  nominal frame N (the platform base_link that rmat_reorder maps the headset
@@ -639,6 +640,7 @@ class VRTeleopNode(Node):
             pos_action_gain=float(p("pos_action_gain", 5.0)),
             rot_action_gain=float(p("rot_action_gain", 2.0)),
             gripper_action_gain=float(p("gripper_action_gain", 3.0)),
+            spatial_rotation=bool(p("spatial_rotation", False)),
         )
 
     def _tick_base(self, vr_infos, now):
