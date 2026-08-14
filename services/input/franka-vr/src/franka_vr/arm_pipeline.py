@@ -112,6 +112,73 @@ def rotate_pose_from_nominal(cart6, rot):
     return rotate_pose_to_nominal(cart6, np.asarray(rot, dtype=float).T)
 
 
+#  Franka Desk flange->EE tolerance. 1 mm is well inside the noise of a measured
+#  tool offset while still catching every value that matters: the smallest stock
+#  offset (a Franka Hand) is 103.4 mm, and this rig's recorded Desk value was 174 mm.
+F_T_EE_POS_TOL_M = 1e-3
+
+
+def f_t_ee_translation_m(f_t_ee):
+    """Length of the flange->EE translation in an ``(x,y,z,qx,qy,qz,qw)`` tuple.
+
+    Only the TRANSLATION can hurt the teleop loop. A constant EE-frame ROTATION
+    cancels identically, because ``quat_diff`` is world-relative: with
+    ``Rot_EE = Rot_flange @ C`` the offset ``C`` drops out of
+    ``quat_diff(Rot_EE(t), Rot_EE(0))``. So the stock Franka Hand's -45 deg is
+    harmless on its own; the 103.4 mm that comes with it is not.
+    """
+    return math.sqrt(sum(float(v) * float(v) for v in f_t_ee[:3]))
+
+
+def f_t_ee_warning(key, f_t_ee):
+    """Warn text when this arm's Desk tool offset will fight teleop, else None.
+
+    VRPolicy measures every position error at ``O_T_EE`` = flange * F_T_EE, while the
+    IK controls the FLANGE (``wrist_site`` sits on ``fr3_link8``). A non-zero F_T_EE
+    translation ``d`` is therefore a lever arm the loop cannot see: reorienting the
+    wrist swings the measured point by up to ``2d`` while the controlled point stays
+    put, and the P-law chases a displacement that never happened. F_T_EE lives in the
+    robot's firmware, is set in Franka Desk, survives reboots, and NOTHING in this
+    repo can read it back into config -- so the only defence is to say out loud what
+    the robot is reporting.
+    """
+    offset = f_t_ee_translation_m(f_t_ee)
+    if offset <= F_T_EE_POS_TOL_M:
+        return None
+    return (
+        f"arm '{key}': Franka Desk reports a flange->EE offset of {offset * 1e3:.1f} mm "
+        f"(xyz={tuple(round(float(v), 4) for v in f_t_ee[:3])}). Teleop IK controls the "
+        f"FLANGE, so reorienting the wrist moves the MEASURED point by up to "
+        f"{2 * offset * 1e3:.0f} mm while the controlled point stays put, and tracking "
+        f"chases the difference. With no tool fitted, set this arm's Desk end-effector "
+        f"to none/identity; with a tool fitted, expect this much phantom translation."
+    )
+
+
+def f_t_ee_cross_arm_warning(per_arm):
+    """Warn text when two arms disagree about their tool offset, else None.
+
+    ``per_arm`` is a sequence of ``(key, f_t_ee_or_None)``. This is the divergence that
+    reads as "one arm tracks worse than the other": the arms are separate FCI robots
+    with independent Desk state, so one can carry a tool offset the other does not, and
+    no config file in this repo would show it.
+    """
+    known = [(key, value) for key, value in per_arm if value is not None]
+    if len(known) < 2:
+        return None
+    offsets = [f_t_ee_translation_m(value) for _, value in known]
+    if max(offsets) - min(offsets) <= F_T_EE_POS_TOL_M:
+        return None
+    detail = ", ".join(
+        f"{key}={offset * 1e3:.1f} mm" for (key, _), offset in zip(known, offsets)
+    )
+    return (
+        f"arms disagree about their Desk flange->EE offset ({detail}). The arms will "
+        f"track differently from each other for this reason alone. Set every arm's Desk "
+        f"end-effector to the SAME frame as the tool actually fitted."
+    )
+
+
 def tick_all_arms(arms, node, log_error):
     """Tick every arm pipeline, isolating one arm's exception from the rest.
 

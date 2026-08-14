@@ -12,6 +12,9 @@ from franka_vr.arm_pipeline import (  # noqa: E402
     ArmPipelineConfig,
     apply_base_rotation,
     base_rotation_matrix,
+    f_t_ee_cross_arm_warning,
+    f_t_ee_translation_m,
+    f_t_ee_warning,
     legacy_arm_config,
     resolve_rmat_reorder,
     rotate_pose_from_nominal,
@@ -313,3 +316,68 @@ def test_tick_all_arms_isolates_one_arms_exception_from_the_rest():
     assert right.ticks == 1                 # still called despite left's exception
     assert len(errors) == 1
     assert "left" in errors[0]              # the failing arm's key is identifiable
+
+
+#  Identity flange->EE, i.e. no tool frame set in Desk: the teleop loop's measured
+#  point then coincides with the flange the IK controls.
+IDENTITY_F_T_EE = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+#  This rig's Desk value, recovered from recorded hardware episodes by
+#  tools/derive_tcp_transform.py: a pure 0.174 m translation along the flange z.
+MEASURED_DROID_F_T_EE = (0.0, 0.0, 0.174, 0.0, 0.0, 0.0, 1.0)
+#  Stock Franka Hand: Rz(-45 deg) and 0.1034 m. The rotation is harmless (it cancels
+#  in the world-relative quat_diff); the translation is not.
+FRANKA_HAND_F_T_EE = (0.0, 0.0, 0.1034, 0.0, 0.0, -0.3826834, 0.9238795)
+
+
+def test_identity_flange_to_ee_raises_no_warning():
+    assert f_t_ee_warning("left", IDENTITY_F_T_EE) is None
+
+
+def test_a_pure_rotation_offset_raises_no_warning():
+    """Only the translation can hurt the loop, so a rotation-only offset is quiet.
+
+    quat_diff is world-relative, so a constant EE-frame rotation C cancels out of
+    quat_diff(Rot_flange @ C, Rot_flange0 @ C) exactly.
+    """
+    rot_only = (0.0, 0.0, 0.0) + FRANKA_HAND_F_T_EE[3:]
+    assert f_t_ee_translation_m(rot_only) == 0.0
+    assert f_t_ee_warning("left", rot_only) is None
+
+
+def test_the_rigs_recorded_desk_offset_warns_with_the_phantom_travel():
+    warning = f_t_ee_warning("left", MEASURED_DROID_F_T_EE)
+    assert warning is not None
+    assert "left" in warning
+    assert "174.0 mm" in warning                 # the offset itself
+    assert "348 mm" in warning                   # the 2d phantom-translation bound
+
+
+def test_a_franka_hand_offset_warns_despite_its_harmless_rotation():
+    warning = f_t_ee_warning("right", FRANKA_HAND_F_T_EE)
+    assert warning is not None and "103.4 mm" in warning
+
+
+def test_matching_offsets_across_arms_raise_no_cross_arm_warning():
+    for value in (IDENTITY_F_T_EE, MEASURED_DROID_F_T_EE):
+        assert f_t_ee_cross_arm_warning([("left", value), ("right", value)]) is None
+
+
+def test_one_arm_carrying_a_tool_offset_the_other_lacks_is_flagged():
+    """The asymmetry that reads as 'one arm tracks worse than the other'.
+
+    Two separate FCI robots with independent Desk state, and no config file in the
+    repo records either value -- so nothing else would ever surface this.
+    """
+    warning = f_t_ee_cross_arm_warning(
+        [("left", MEASURED_DROID_F_T_EE), ("right", IDENTITY_F_T_EE)]
+    )
+    assert warning is not None
+    assert "left=174.0 mm" in warning and "right=0.0 mm" in warning
+
+
+def test_cross_arm_check_waits_until_both_arms_have_reported():
+    """A single-arm stack, and the window before the second arm's first state msg."""
+    assert f_t_ee_cross_arm_warning([("fr3", IDENTITY_F_T_EE)]) is None
+    assert f_t_ee_cross_arm_warning(
+        [("left", MEASURED_DROID_F_T_EE), ("right", None)]
+    ) is None

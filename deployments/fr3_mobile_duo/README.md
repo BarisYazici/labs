@@ -514,6 +514,22 @@ fitted, not before.
 
 ## Known limitations (robot-day)
 
+- **Each arm's Desk end-effector frame is robot-side state that nothing here can set.** Teleop IK
+  controls the **flange** (`franka_ik`'s `wrist_site` sits on `fr3_link8`, zero offset), but the pose
+  it closes the loop on is `O_T_EE` = flange · `F_T_EE`, and `F_T_EE` comes from Franka Desk. It
+  survives reboots and is per-robot, so the two arms can silently disagree. A non-zero offset `d` is
+  a lever arm the loop cannot see: reorienting the wrist swings the measured point by up to `2d`
+  while the flange stays put, and the P-law chases a displacement that never happened. This rig's
+  recorded Desk value was `flange + 0.174 m`, which is **0.35 m** of phantom travel at the bound;
+  a stock Franka Hand's `0.1034 m` is 0.21 m. Only the translation matters — a constant EE-frame
+  rotation (the Hand's −45°) cancels exactly in the world-relative `quat_diff`.
+
+  With no tool fitted, set **both** arms' Desk end-effector to none/identity. `franka_vr` now reads
+  `f_t_ee` off each arm's `FrankaRobotState` and logs it on first state message (and on change): an
+  `info` line when it is zero, a `warning` naming the offset and the phantom travel when it is not,
+  plus a separate `warning` when the two arms disagree. Check that line at bring-up before judging
+  how tracking feels — it is the one failure mode here that no config file in the repo records.
+
 - **Collision thresholds are unverified in sim.** `libfranka-sim`'s `SetCollisionBehavior` handler
   (`franka_sim_server.py` ~688-712) parses and ACKs the per-arm `SetFullCollisionBehavior` call
   the launch file makes at bring-up, but does not enforce the thresholds against anything in the
